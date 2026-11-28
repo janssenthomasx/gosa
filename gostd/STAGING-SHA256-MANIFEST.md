@@ -7,8 +7,8 @@ commit ab47e7d6 (archive/tar, archive/zip, compress/bzip2 + manifests),
 compress/flate landed in commit eb789b79, compress/gzip landed in
 commit 090d08c8, compress/lzw landed in commit 5f338e07, compress/zlib landed in
 commit 01da638c, container/heap landed in commit f09db1d6,
-container/list landed in commit 6ab07366, and container/ring
-landing with this batch. Per-package MANIFEST-*.md files remain as sub-manifests;
+container/list landed in commit 6ab07366, container/ring landed in
+commit 2c218ed2, and crypto landing with this batch. Per-package MANIFEST-*.md files remain as sub-manifests;
 this file governs. Entries are the sha256 of the files as they stood in
 xiaohuoche pre-push staging
 (`~/workspace/task170-work/corpus-landing-170/staging/gostd/` for the
@@ -47,6 +47,8 @@ bb3f7588f45d77c02370b8c222e93cab95f230420e8ca291922db869ce076a9f  gostd/containe
 aa4ccf8ac5e084dd7c149be2a9aa2ef66e89f194a996096716beae9701c11674  gostd/container_ring.sla
 788a68eefe137af77032716cb304a213cd6ce77b9bf0547cfbd57c2a3856c437  gostd/context.sla
 ca86bb699f1e248717362db52386466e76efbbffc8e1da9f458efe155d301d00  gostd/crc32.sla
+eb4454dfe7dde06fc62c96b05ac12c511849f5ad5038585e9daa7c165817915f  gostd/crypto.sla
+724d0c7f30b4441c7631bc8563d834c0f43f637a5e3d9a8169e999b37f5995ed  gostd/MANIFEST-crypto.md
 a7081ecdfd684cb6798462ba35639cd2cd312a9468a909e5b92f6bb31d382937  gostd/encoding_json.sla
 c87396cfa65eb99756cc266645850274886841bb4353f0393745afac7fdaa56d  gostd/errors.sla
 8949d15af6141f9fbee6c40b275f9e30bd46790554e1d5b98ee374aaf69aa8e0  gostd/flag.sla
@@ -93,3 +95,4 @@ Updated 2026-11-29 ~02:2x CST per Muse relay 21528 (heap batch release): added t
 Updated 2026-11-29 ~03:0x CST per Muse relay 21609 (list batch release): added the 2 container/list files landing with this batch; the other 53 lines unchanged. Total 55 files. Pushed to gosa main in the same commit as the list files.
 
 Updated 2026-11-29 ~03:1x CST per Muse relay 21647 (ring batch release; 21651: push executed by xiaohuoche himself per standing convention, main session does not push on his behalf): added the 2 container/ring files landing with this batch; the other 55 lines unchanged. Total 57 files. Pushed to gosa main in the same commit as the ring files.
+Updated 2026-11-29 ~03:3x CST per Muse relay 21692 (crypto batch: DONE report + unified manifest on disk, release on Muse's three-condition check — old head 2c218ed2): added the 2 crypto files landing with this batch; the other 57 lines unchanged. Total 59 files. Pushed to gosa main in the same commit as the crypto files.

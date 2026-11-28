@@ -1,0 +1,962 @@
+// crypto -- Go 1.27.2 crypto package ported to SLA.
+//
+// Oracle: Go 1.27.2 src/crypto/crypto.go (296 lines, one non-test
+// file). crypto is an interface-definition package: Hash and its
+// const block, the hash registry (RegisterHash / New / Available),
+// the Signer / MessageSigner / SignerOpts / Decrypter / Decapsulator
+// / Encapsulator interfaces, and the SignMessage helper. It owns no
+// hash algorithm itself; the algorithms land with their own packages
+// (crypto/md5, crypto/sha256, ...).
+//
+// MODEL (same discipline as hash.sla + sort.sla -- no Interface
+// type in SLA, so interfaces lower to value types + fn values):
+//   - Hash is i64; the const block is GO_CRYPTO_* i64 consts
+//     (MD4 = 1 .. MLDSAMu = 20, maxHash = 21, Go's iota order).
+//   - Strings are Vec<u8> (corpus-wide); Hash.String() is
+//     go_crypto_hash_string. The "unknown hash value N" default
+//     uses go_strconv_itoa (strconv.sla, sibling in the splice).
+//   - PublicKey / PrivateKey / DecrypterOpts are GosVal (fmt.sla),
+//     the corpus `any`. A key is an opaque GosVal the frontend
+//     lowers from the concrete key type.
+//   - The hash registry has no global in the corpus (no statics),
+//     so it is a caller-held value: GosCryptoRegistry holds
+//     parallel ids + ctors Vecs. RegisterHash stores the
+//     constructor fn (probes probe_crypto_fnfield2 /
+//     probe_crypto_fnvec: fn-typed struct fields and Vec<fn>
+//     both check rc=0; a stored fn is called through a let
+//     binding -- `b.ctor()` does NOT parse, `let f = b.ctor;
+//     f()` does). Re-registering overwrites, as in Go.
+//   - SignerOpts is GosCryptoSignerOpts { kind, hash }: kind 0
+//     is a plain Hash (HashFunc returns the hash itself, Go's
+//     Hash.HashFunc); other kinds are future frontend-lowered
+//     opts whose HashFunc value rides in `hash`.
+//   - Signer / MessageSigner / Decrypter / Decapsulator /
+//     Encapsulator are method sets (documented below); the
+//     frontend lowers each to named fns over GosVal keys with
+//     the result structs defined here. gostd owns one piece of
+//     orchestration: go_crypto_sign_message, Go's SignMessage
+//     (MessageSigner branch, then the hash-and-sign branch).
+//     The sign fns take (key, rand, digest, opts); rand is a
+//     GosVal carrying the io.Reader the frontend lowers.
+//   - (value, error) returns use the io.sla shape: a struct
+//     with an `err: ptr` field, nil = go_errors_nil().
+//   - hashUnavailableError is a typed GosError with live
+//     target id 900145 (errors.Is matches on it); its message
+//     is built by go_crypto_hash_unavailable_error_string.
+//   - The Do-closure rule (ring probes) applies to the sign
+//     fns too: only NAMED fns can be passed as fn arguments.
+//
+// INTERFACE METHOD SETS (Go, crypto/crypto.go):
+//   Hash       = HashFunc() Hash + String() string
+//                + Size() int + New() hash.Hash
+//                + Available() bool
+//   PublicKey  = any (all stdlib keys implement Equal(x) bool)
+//   PrivateKey = any (all stdlib keys implement Public() +
+//                Equal(x) bool, plus Signer / Decrypter)
+//   Signer     = Public() PublicKey
+//                + Sign(rand, digest, opts) (sig, err)
+//   MessageSigner = Signer
+//                + SignMessage(rand, msg, opts) (sig, err)
+//   SignerOpts = HashFunc() Hash
+//   Decrypter  = Public() PublicKey
+//                + Decrypt(rand, msg, opts) (plain, err)
+//   DecrypterOpts = any
+//   Decapsulator = Encapsulator() Encapsulator
+//                + Decapsulate(ciphertext) (sharedKey, err)
+//   Encapsulator = Bytes() []byte
+//                + Encapsulate() (sharedKey, ciphertext)
+//
+// Codes: panics 77508-77511 LIVE (77508 Size of unknown hash;
+// 77509 New of unavailable hash; 77510 RegisterHash of unknown
+// hash; 77511 RegisterHash of MLDSAMu). Error target id 900145
+// LIVE (hashUnavailableError); 900146-900149 reserved. Checked
+// corpus-wide free before claiming (staging + wave2 + wave1b,
+// 2026-11-29).
+//
+// Pointer discipline (probes + ring/list, see
+// WAVE2-CONTAINER-RING-170.md): field stores consume the RHS
+// pointer local; fn arguments are borrows; a plain
+// `let p = r;` alias MOVES the pointer local (use an identity
+// helper for live aliases); `let mut x = <struct literal>`
+// does NOT parse (use `let g = ...; g.tag = ...;`);
+// closures cannot be passed as fn arguments (named fns only);
+// an `if` block used as a statement ends with `};`; no tilde
+// anywhere (not even in comments); no at-extern lines; no
+// e-notation floats.
+
+@import "sa_std/vec.sa";
+
+// ---------- Hash consts (Go iota order, MD4 = 1) ----------
+
+const GO_CRYPTO_MD4: i64 = 1;
+const GO_CRYPTO_MD5: i64 = 2;
+const GO_CRYPTO_SHA1: i64 = 3;
+const GO_CRYPTO_SHA224: i64 = 4;
+const GO_CRYPTO_SHA256: i64 = 5;
+const GO_CRYPTO_SHA384: i64 = 6;
+const GO_CRYPTO_SHA512: i64 = 7;
+const GO_CRYPTO_MD5SHA1: i64 = 8;
+const GO_CRYPTO_RIPEMD160: i64 = 9;
+const GO_CRYPTO_SHA3_224: i64 = 10;
+const GO_CRYPTO_SHA3_256: i64 = 11;
+const GO_CRYPTO_SHA3_384: i64 = 12;
+const GO_CRYPTO_SHA3_512: i64 = 13;
+const GO_CRYPTO_SHA512_224: i64 = 14;
+const GO_CRYPTO_SHA512_256: i64 = 15;
+const GO_CRYPTO_BLAKE2S_256: i64 = 16;
+const GO_CRYPTO_BLAKE2B_256: i64 = 17;
+const GO_CRYPTO_BLAKE2B_384: i64 = 18;
+const GO_CRYPTO_BLAKE2B_512: i64 = 19;
+const GO_CRYPTO_MLDSA_MU: i64 = 20;
+const GO_CRYPTO_MAX_HASH: i64 = 21;
+
+// ---------- Hash name literals (fmt.sla __go_fmt_lit_* idiom) ----------
+
+fn __go_crypto_lit_md4() -> Vec<u8> {
+    let s = Vec::new();
+    s.push(77u8);
+    s.push(68u8);
+    s.push(52u8);
+    return s;
+}
+
+fn __go_crypto_lit_md5() -> Vec<u8> {
+    let s = Vec::new();
+    s.push(77u8);
+    s.push(68u8);
+    s.push(53u8);
+    return s;
+}
+
+fn __go_crypto_lit_sha1() -> Vec<u8> {
+    let s = Vec::new();
+    s.push(83u8);
+    s.push(72u8);
+    s.push(65u8);
+    s.push(45u8);
+    s.push(49u8);
+    return s;
+}
+
+fn __go_crypto_lit_sha224() -> Vec<u8> {
+    let s = Vec::new();
+    s.push(83u8);
+    s.push(72u8);
+    s.push(65u8);
+    s.push(45u8);
+    s.push(50u8);
+    s.push(50u8);
+    s.push(52u8);
+    return s;
+}
+
+fn __go_crypto_lit_sha256() -> Vec<u8> {
+    let s = Vec::new();
+    s.push(83u8);
+    s.push(72u8);
+    s.push(65u8);
+    s.push(45u8);
+    s.push(50u8);
+    s.push(53u8);
+    s.push(54u8);
+    return s;
+}
+
+fn __go_crypto_lit_sha384() -> Vec<u8> {
+    let s = Vec::new();
+    s.push(83u8);
+    s.push(72u8);
+    s.push(65u8);
+    s.push(45u8);
+    s.push(51u8);
+    s.push(56u8);
+    s.push(52u8);
+    return s;
+}
+
+fn __go_crypto_lit_sha512() -> Vec<u8> {
+    let s = Vec::new();
+    s.push(83u8);
+    s.push(72u8);
+    s.push(65u8);
+    s.push(45u8);
+    s.push(53u8);
+    s.push(49u8);
+    s.push(50u8);
+    return s;
+}
+
+fn __go_crypto_lit_md5sha1() -> Vec<u8> {
+    let s = Vec::new();
+    s.push(77u8);
+    s.push(68u8);
+    s.push(53u8);
+    s.push(43u8);
+    s.push(83u8);
+    s.push(72u8);
+    s.push(65u8);
+    s.push(49u8);
+    return s;
+}
+
+fn __go_crypto_lit_ripemd160() -> Vec<u8> {
+    let s = Vec::new();
+    s.push(82u8);
+    s.push(73u8);
+    s.push(80u8);
+    s.push(69u8);
+    s.push(77u8);
+    s.push(68u8);
+    s.push(45u8);
+    s.push(49u8);
+    s.push(54u8);
+    s.push(48u8);
+    return s;
+}
+
+fn __go_crypto_lit_sha3_224() -> Vec<u8> {
+    let s = Vec::new();
+    s.push(83u8);
+    s.push(72u8);
+    s.push(65u8);
+    s.push(51u8);
+    s.push(45u8);
+    s.push(50u8);
+    s.push(50u8);
+    s.push(52u8);
+    return s;
+}
+
+fn __go_crypto_lit_sha3_256() -> Vec<u8> {
+    let s = Vec::new();
+    s.push(83u8);
+    s.push(72u8);
+    s.push(65u8);
+    s.push(51u8);
+    s.push(45u8);
+    s.push(50u8);
+    s.push(53u8);
+    s.push(54u8);
+    return s;
+}
+
+fn __go_crypto_lit_sha3_384() -> Vec<u8> {
+    let s = Vec::new();
+    s.push(83u8);
+    s.push(72u8);
+    s.push(65u8);
+    s.push(51u8);
+    s.push(45u8);
+    s.push(51u8);
+    s.push(56u8);
+    s.push(52u8);
+    return s;
+}
+
+fn __go_crypto_lit_sha3_512() -> Vec<u8> {
+    let s = Vec::new();
+    s.push(83u8);
+    s.push(72u8);
+    s.push(65u8);
+    s.push(51u8);
+    s.push(45u8);
+    s.push(53u8);
+    s.push(49u8);
+    s.push(50u8);
+    return s;
+}
+
+fn __go_crypto_lit_sha512_224() -> Vec<u8> {
+    let s = Vec::new();
+    s.push(83u8);
+    s.push(72u8);
+    s.push(65u8);
+    s.push(45u8);
+    s.push(53u8);
+    s.push(49u8);
+    s.push(50u8);
+    s.push(47u8);
+    s.push(50u8);
+    s.push(50u8);
+    s.push(52u8);
+    return s;
+}
+
+fn __go_crypto_lit_sha512_256() -> Vec<u8> {
+    let s = Vec::new();
+    s.push(83u8);
+    s.push(72u8);
+    s.push(65u8);
+    s.push(45u8);
+    s.push(53u8);
+    s.push(49u8);
+    s.push(50u8);
+    s.push(47u8);
+    s.push(50u8);
+    s.push(53u8);
+    s.push(54u8);
+    return s;
+}
+
+fn __go_crypto_lit_blake2s_256() -> Vec<u8> {
+    let s = Vec::new();
+    s.push(66u8);
+    s.push(76u8);
+    s.push(65u8);
+    s.push(75u8);
+    s.push(69u8);
+    s.push(50u8);
+    s.push(115u8);
+    s.push(45u8);
+    s.push(50u8);
+    s.push(53u8);
+    s.push(54u8);
+    return s;
+}
+
+fn __go_crypto_lit_blake2b_256() -> Vec<u8> {
+    let s = Vec::new();
+    s.push(66u8);
+    s.push(76u8);
+    s.push(65u8);
+    s.push(75u8);
+    s.push(69u8);
+    s.push(50u8);
+    s.push(98u8);
+    s.push(45u8);
+    s.push(50u8);
+    s.push(53u8);
+    s.push(54u8);
+    return s;
+}
+
+fn __go_crypto_lit_blake2b_384() -> Vec<u8> {
+    let s = Vec::new();
+    s.push(66u8);
+    s.push(76u8);
+    s.push(65u8);
+    s.push(75u8);
+    s.push(69u8);
+    s.push(50u8);
+    s.push(98u8);
+    s.push(45u8);
+    s.push(51u8);
+    s.push(56u8);
+    s.push(52u8);
+    return s;
+}
+
+fn __go_crypto_lit_blake2b_512() -> Vec<u8> {
+    let s = Vec::new();
+    s.push(66u8);
+    s.push(76u8);
+    s.push(65u8);
+    s.push(75u8);
+    s.push(69u8);
+    s.push(50u8);
+    s.push(98u8);
+    s.push(45u8);
+    s.push(53u8);
+    s.push(49u8);
+    s.push(50u8);
+    return s;
+}
+
+// "ML-DSA mu message representative" with mu as UTF-8
+// (206, 188), exactly as in Go's crypto.go.
+fn __go_crypto_lit_mldsa_mu() -> Vec<u8> {
+    let s = Vec::new();
+    s.push(77u8);
+    s.push(76u8);
+    s.push(45u8);
+    s.push(68u8);
+    s.push(83u8);
+    s.push(65u8);
+    s.push(32u8);
+    s.push(206u8);
+    s.push(188u8);
+    s.push(32u8);
+    s.push(109u8);
+    s.push(101u8);
+    s.push(115u8);
+    s.push(115u8);
+    s.push(97u8);
+    s.push(103u8);
+    s.push(101u8);
+    s.push(32u8);
+    s.push(114u8);
+    s.push(101u8);
+    s.push(112u8);
+    s.push(114u8);
+    s.push(101u8);
+    s.push(115u8);
+    s.push(101u8);
+    s.push(110u8);
+    s.push(116u8);
+    s.push(97u8);
+    s.push(116u8);
+    s.push(105u8);
+    s.push(118u8);
+    s.push(101u8);
+    return s;
+}
+
+fn __go_crypto_lit_unknown_hash_value() -> Vec<u8> {
+    let s = Vec::new();
+    s.push(117u8);
+    s.push(110u8);
+    s.push(107u8);
+    s.push(110u8);
+    s.push(111u8);
+    s.push(119u8);
+    s.push(110u8);
+    s.push(32u8);
+    s.push(104u8);
+    s.push(97u8);
+    s.push(115u8);
+    s.push(104u8);
+    s.push(32u8);
+    s.push(118u8);
+    s.push(97u8);
+    s.push(108u8);
+    s.push(117u8);
+    s.push(101u8);
+    s.push(32u8);
+    return s;
+}
+
+fn __go_crypto_lit_unavailable() -> Vec<u8> {
+    let s = Vec::new();
+    s.push(99u8);
+    s.push(114u8);
+    s.push(121u8);
+    s.push(112u8);
+    s.push(116u8);
+    s.push(111u8);
+    s.push(58u8);
+    s.push(32u8);
+    s.push(114u8);
+    s.push(101u8);
+    s.push(113u8);
+    s.push(117u8);
+    s.push(101u8);
+    s.push(115u8);
+    s.push(116u8);
+    s.push(101u8);
+    s.push(100u8);
+    s.push(32u8);
+    s.push(104u8);
+    s.push(97u8);
+    s.push(115u8);
+    s.push(104u8);
+    s.push(32u8);
+    s.push(102u8);
+    s.push(117u8);
+    s.push(110u8);
+    s.push(99u8);
+    s.push(116u8);
+    s.push(105u8);
+    s.push(111u8);
+    s.push(110u8);
+    s.push(32u8);
+    s.push(117u8);
+    s.push(110u8);
+    s.push(97u8);
+    s.push(118u8);
+    s.push(97u8);
+    s.push(105u8);
+    s.push(108u8);
+    s.push(97u8);
+    s.push(98u8);
+    s.push(108u8);
+    s.push(101u8);
+    s.push(58u8);
+    s.push(32u8);
+    return s;
+}
+
+// Append src onto dst (fmt.sla __go_fmt_append idiom: dst is a
+// Vec param and push mutates the caller's Vec).
+fn __go_crypto_append(dst: Vec<u8>, src: Vec<u8>) -> void {
+    let i = 0;
+    while i < len(src) {
+        dst.push(src[i]);
+        i = i + 1;
+    }
+    return;
+}
+
+// ---------- Hash.String / Size / HashFunc ----------
+
+// Hash.String(): the name table, Go's switch verbatim; the
+// default appends the decimal value (strconv.Itoa).
+fn go_crypto_hash_string(h: i64) -> Vec<u8> {
+    if h == GO_CRYPTO_MD4 {
+        return __go_crypto_lit_md4();
+    };
+    if h == GO_CRYPTO_MD5 {
+        return __go_crypto_lit_md5();
+    };
+    if h == GO_CRYPTO_SHA1 {
+        return __go_crypto_lit_sha1();
+    };
+    if h == GO_CRYPTO_SHA224 {
+        return __go_crypto_lit_sha224();
+    };
+    if h == GO_CRYPTO_SHA256 {
+        return __go_crypto_lit_sha256();
+    };
+    if h == GO_CRYPTO_SHA384 {
+        return __go_crypto_lit_sha384();
+    };
+    if h == GO_CRYPTO_SHA512 {
+        return __go_crypto_lit_sha512();
+    };
+    if h == GO_CRYPTO_MD5SHA1 {
+        return __go_crypto_lit_md5sha1();
+    };
+    if h == GO_CRYPTO_RIPEMD160 {
+        return __go_crypto_lit_ripemd160();
+    };
+    if h == GO_CRYPTO_SHA3_224 {
+        return __go_crypto_lit_sha3_224();
+    };
+    if h == GO_CRYPTO_SHA3_256 {
+        return __go_crypto_lit_sha3_256();
+    };
+    if h == GO_CRYPTO_SHA3_384 {
+        return __go_crypto_lit_sha3_384();
+    };
+    if h == GO_CRYPTO_SHA3_512 {
+        return __go_crypto_lit_sha3_512();
+    };
+    if h == GO_CRYPTO_SHA512_224 {
+        return __go_crypto_lit_sha512_224();
+    };
+    if h == GO_CRYPTO_SHA512_256 {
+        return __go_crypto_lit_sha512_256();
+    };
+    if h == GO_CRYPTO_BLAKE2S_256 {
+        return __go_crypto_lit_blake2s_256();
+    };
+    if h == GO_CRYPTO_BLAKE2B_256 {
+        return __go_crypto_lit_blake2b_256();
+    };
+    if h == GO_CRYPTO_BLAKE2B_384 {
+        return __go_crypto_lit_blake2b_384();
+    };
+    if h == GO_CRYPTO_BLAKE2B_512 {
+        return __go_crypto_lit_blake2b_512();
+    };
+    if h == GO_CRYPTO_MLDSA_MU {
+        return __go_crypto_lit_mldsa_mu();
+    };
+    let s = __go_crypto_lit_unknown_hash_value();
+    __go_crypto_append(s, go_strconv_itoa(h));
+    return s;
+}
+
+// digestSizes table (Go's var, keyed by Hash). -1 means the
+// id has no entry; Size() only calls it for 0 < h < maxHash,
+// where every id is covered.
+fn __go_crypto_digest_size(h: i64) -> i64 {
+    if h == GO_CRYPTO_MD4 {
+        return 16;
+    };
+    if h == GO_CRYPTO_MD5 {
+        return 16;
+    };
+    if h == GO_CRYPTO_SHA1 {
+        return 20;
+    };
+    if h == GO_CRYPTO_SHA224 {
+        return 28;
+    };
+    if h == GO_CRYPTO_SHA256 {
+        return 32;
+    };
+    if h == GO_CRYPTO_SHA384 {
+        return 48;
+    };
+    if h == GO_CRYPTO_SHA512 {
+        return 64;
+    };
+    if h == GO_CRYPTO_MD5SHA1 {
+        return 36;
+    };
+    if h == GO_CRYPTO_RIPEMD160 {
+        return 20;
+    };
+    if h == GO_CRYPTO_SHA3_224 {
+        return 28;
+    };
+    if h == GO_CRYPTO_SHA3_256 {
+        return 32;
+    };
+    if h == GO_CRYPTO_SHA3_384 {
+        return 48;
+    };
+    if h == GO_CRYPTO_SHA3_512 {
+        return 64;
+    };
+    if h == GO_CRYPTO_SHA512_224 {
+        return 28;
+    };
+    if h == GO_CRYPTO_SHA512_256 {
+        return 32;
+    };
+    if h == GO_CRYPTO_BLAKE2S_256 {
+        return 32;
+    };
+    if h == GO_CRYPTO_BLAKE2B_256 {
+        return 32;
+    };
+    if h == GO_CRYPTO_BLAKE2B_384 {
+        return 48;
+    };
+    if h == GO_CRYPTO_BLAKE2B_512 {
+        return 64;
+    };
+    if h == GO_CRYPTO_MLDSA_MU {
+        return 64;
+    };
+    return -1;
+}
+
+// Hash.Size(): digest length in bytes. Panics 77508 on an
+// unknown hash ("crypto: Size of unknown hash function").
+fn go_crypto_hash_size(h: i64) -> i64 {
+    let size = -1;
+    if h > 0 && h < GO_CRYPTO_MAX_HASH {
+        size = __go_crypto_digest_size(h);
+    };
+    if size < 0 {
+        panic(77508);
+    };
+    return size;
+}
+
+// Hash.HashFunc(): a Hash implements SignerOpts by returning
+// itself.
+fn go_crypto_hash_func(h: i64) -> i64 {
+    return h;
+}
+
+// ---------- hash registry ----------
+
+// Go's package-level `hashes` table, lowered to a caller-held
+// value (the corpus has no globals; the frontend holds one
+// registry per program, like the single std logger). ids and
+// ctors stay parallel; a re-registration overwrites, as in Go.
+struct GosCryptoRegistry {
+    ids: Vec<i64>,
+    ctors: Vec<fn() -> GosHashBox>,
+}
+
+fn go_crypto_new_registry() -> GosCryptoRegistry {
+    return GosCryptoRegistry { ids: Vec::new(), ctors: Vec::new() };
+}
+
+// Index of h in the registry, or -1.
+fn __go_crypto_registry_find(reg: &GosCryptoRegistry, h: i64) -> i64 {
+    let i = 0;
+    while i < len(reg.ids) {
+        if reg.ids[i] == h {
+            return i;
+        };
+        i = i + 1;
+    }
+    return -1;
+}
+
+// RegisterHash: record ctor as the constructor for h.
+// Panics 77510 on an unknown hash (h == 0 or h >= maxHash)
+// and 77511 on MLDSAMu, exactly as Go does.
+fn go_crypto_register_hash(reg: &GosCryptoRegistry, h: i64, ctor: fn() -> GosHashBox) -> void {
+    if h == 0 {
+        panic(77510);
+    };
+    if h >= GO_CRYPTO_MAX_HASH {
+        panic(77510);
+    };
+    if h == GO_CRYPTO_MLDSA_MU {
+        panic(77511);
+    };
+    let idx = __go_crypto_registry_find(reg, h);
+    if idx < 0 {
+        reg.ids.push(h);
+        reg.ctors.push(ctor);
+    } else {
+        reg.ctors[idx] = ctor;
+    };
+    return;
+}
+
+// Hash.Available(): the hash is linked into the program
+// (registered in this registry).
+fn go_crypto_hash_available(reg: &GosCryptoRegistry, h: i64) -> bool {
+    if h >= GO_CRYPTO_MAX_HASH {
+        return false;
+    };
+    return __go_crypto_registry_find(reg, h) >= 0;
+}
+
+// Hash.New(): a fresh hash instance. Panics 77509 when the
+// hash is not registered ("crypto: requested hash function
+// unavailable"). The stored ctor is called through a let
+// binding -- a direct `reg.ctors[idx]()` call does not parse
+// (probe_crypto_fnfield: Undefined call).
+fn go_crypto_hash_new(reg: &GosCryptoRegistry, h: i64) -> GosHashBox {
+    let idx = -1;
+    if h > 0 && h < GO_CRYPTO_MAX_HASH {
+        idx = __go_crypto_registry_find(reg, h);
+    };
+    if idx < 0 {
+        panic(77509);
+    };
+    let ctor = reg.ctors[idx];
+    return ctor();
+}
+
+// ---------- hashUnavailableError ----------
+
+// Go's hashUnavailableError type: the error SignMessage
+// returns when opts.HashFunc() names an unregistered hash.
+// It is a typed GosError with live target id 900145, so
+// errors.Is matches on it (errors.sla convention).
+fn go_crypto_hash_unavailable_error_string(h: i64) -> Vec<u8> {
+    let s = __go_crypto_lit_unavailable();
+    __go_crypto_append(s, go_crypto_hash_string(h));
+    return s;
+}
+
+fn go_crypto_hash_unavailable_error(h: i64) -> ptr {
+    return go_errors_new_with_id(go_crypto_hash_unavailable_error_string(h), 900145);
+}
+
+// ---------- SignerOpts ----------
+
+// SignerOpts lowered to a value: kind 0 is a plain Hash
+// (HashFunc returns `hash`); other kinds are future
+// frontend-lowered opts whose HashFunc value rides in
+// `hash`. A Hash value wraps with go_crypto_signer_opts_hash.
+struct GosCryptoSignerOpts {
+    kind: i64,
+    hash: i64,
+}
+
+fn go_crypto_signer_opts_hash(h: i64) -> GosCryptoSignerOpts {
+    return GosCryptoSignerOpts { kind: 0, hash: h };
+}
+
+fn go_crypto_signer_opts_hash_func(opts: &GosCryptoSignerOpts) -> i64 {
+    return opts.hash;
+}
+
+// ---------- interface result shapes ----------
+
+// (signature []byte, err error) -- Sign / SignMessage.
+struct GosCryptoSignResult {
+    sig: Vec<u8>,
+    err: ptr,
+}
+
+// (plaintext []byte, err error) -- Decrypter.Decrypt.
+// Frontend lowering target; no gostd fn constructs it
+// (crypto.go defines no decrypt helper).
+struct GosCryptoDecryptResult {
+    plain: Vec<u8>,
+    err: ptr,
+}
+
+// (sharedKey, ciphertext []byte) -- Encapsulator.Encapsulate.
+// Frontend lowering target; no gostd fn constructs it.
+struct GosCryptoEncapsulateResult {
+    shared_key: Vec<u8>,
+    ciphertext: Vec<u8>,
+}
+
+// ---------- SignMessage ----------
+
+// Go's SignMessage(signer, rand, msg, opts):
+//   - if the signer implements MessageSigner (has_sign_message),
+//     its SignMessage is called directly, with no hashing;
+//   - otherwise msg is hashed with opts.HashFunc() (when the
+//     hash is nonzero) and signed with Sign; an unregistered
+//     hash returns hashUnavailableError (target id 900145).
+// The signer is lowered to two named fns over the opaque key
+// (GosVal): sign and sign_message; the caller passes a named
+// no-op for sign_message when has_sign_message is false.
+// rand is a GosVal carrying the io.Reader the frontend lowers.
+// The early return is flow-checked: the key/rand/msg/opts
+// values are consumed on exactly one path (probe_crypto_flow).
+fn go_crypto_sign_message(
+    key: GosVal,
+    rand: GosVal,
+    msg: Vec<u8>,
+    opts: GosCryptoSignerOpts,
+    reg: &GosCryptoRegistry,
+    sign: fn(GosVal, GosVal, Vec<u8>, GosCryptoSignerOpts) -> GosCryptoSignResult,
+    sign_message: fn(GosVal, GosVal, Vec<u8>, GosCryptoSignerOpts) -> GosCryptoSignResult,
+    has_sign_message: bool,
+) -> GosCryptoSignResult {
+    if has_sign_message {
+        return sign_message(key, rand, msg, opts);
+    };
+    let hash = go_crypto_signer_opts_hash_func(&opts);
+    let digest = Vec::new();
+    if hash == 0 {
+        digest = msg;
+    } else {
+        if !go_crypto_hash_available(reg, hash) {
+            return GosCryptoSignResult { sig: Vec::new(), err: go_crypto_hash_unavailable_error(hash) };
+        };
+        let hb = go_crypto_hash_new(reg, hash);
+        go_hash_box_write(&hb, msg);
+        digest = go_hash_box_sum(&hb, Vec::new());
+    };
+    return sign(key, rand, digest, opts);
+}
+
+// ---------- demos (check-verified only) ----------
+
+// Test-double constructors for the registry demo: fnv boxes
+// registered under a Hash id exercise the registry mechanics
+// only. The registry is algorithm-agnostic; the real SHA-256
+// implementation lands with crypto/sha256. The offset basis
+// is Go's fnv 32-bit offset (2166136261).
+fn __go_crypto_demo_new_fnv32a() -> GosHashBox {
+    return go_hash_new_box_fnv(11, 2166136261u64, 0u64);
+}
+
+fn __go_crypto_demo_new_fnv32() -> GosHashBox {
+    return go_hash_new_box_fnv(10, 2166136261u64, 0u64);
+}
+
+fn __go_crypto_demo_msg_abc() -> Vec<u8> {
+    let s = Vec::new();
+    s.push(97u8);
+    s.push(98u8);
+    s.push(99u8);
+    return s;
+}
+
+// Demo signer: returns the digest as the signature.
+fn __go_crypto_demo_sign(key: GosVal, rand: GosVal, digest: Vec<u8>, opts: GosCryptoSignerOpts) -> GosCryptoSignResult {
+    return GosCryptoSignResult { sig: digest, err: go_errors_nil() };
+}
+
+// Demo message signer: returns a fixed one-byte signature.
+fn __go_crypto_demo_sign_message(key: GosVal, rand: GosVal, msg: Vec<u8>, opts: GosCryptoSignerOpts) -> GosCryptoSignResult {
+    let sig = Vec::new();
+    sig.push(9u8);
+    return GosCryptoSignResult { sig: sig, err: go_errors_nil() };
+}
+
+// Hash table demo: every digest size sums to 752; HashFunc
+// is the identity; the String() lengths pin the name table
+// (SHA-256 is 7 bytes, ML-DSA mu is 31 bytes in UTF-8,
+// unknown 99 is 21, unknown 0 is 20).
+fn go_crypto_demo_hash_table() -> bool {
+    let total = 0;
+    let h = 1;
+    while h < GO_CRYPTO_MAX_HASH {
+        total = total + go_crypto_hash_size(h);
+        h = h + 1;
+    }
+    if total != 752 {
+        return false;
+    };
+    if go_crypto_hash_func(GO_CRYPTO_SHA256) != GO_CRYPTO_SHA256 {
+        return false;
+    };
+    if len(go_crypto_hash_string(GO_CRYPTO_SHA256)) != 7 {
+        return false;
+    };
+    if len(go_crypto_hash_string(GO_CRYPTO_MLDSA_MU)) != 31 {
+        return false;
+    };
+    if len(go_crypto_hash_string(99)) != 21 {
+        return false;
+    };
+    if len(go_crypto_hash_string(0)) != 20 {
+        return false;
+    };
+    return true;
+}
+
+// Registry + SignMessage demo: register, overwrite,
+// New/Available, and all three SignMessage branches
+// (MessageSigner direct, hash-and-sign, hash == 0), plus
+// the unavailable-hash error (target id 900145).
+fn go_crypto_demo_registry_sign() -> bool {
+    let reg = go_crypto_new_registry();
+    if go_crypto_hash_available(&reg, GO_CRYPTO_SHA256) {
+        return false;
+    };
+    go_crypto_register_hash(&reg, GO_CRYPTO_SHA256, __go_crypto_demo_new_fnv32a);
+    if !go_crypto_hash_available(&reg, GO_CRYPTO_SHA256) {
+        return false;
+    };
+    let hb = go_crypto_hash_new(&reg, GO_CRYPTO_SHA256);
+    if hb.kind != 11 {
+        return false;
+    };
+    go_hash_box_write(&hb, __go_crypto_demo_msg_abc());
+    let sum = go_hash_box_sum(&hb, Vec::new());
+    if len(sum) != 4 {
+        return false;
+    };
+    // Re-registering overwrites (Go semantics).
+    go_crypto_register_hash(&reg, GO_CRYPTO_SHA256, __go_crypto_demo_new_fnv32);
+    let hb2 = go_crypto_hash_new(&reg, GO_CRYPTO_SHA256);
+    if hb2.kind != 10 {
+        return false;
+    };
+    // Hash-and-sign branch: sig is the digest of "abc".
+    let r = go_crypto_sign_message(go_val_nil(), go_val_nil(), __go_crypto_demo_msg_abc(), go_crypto_signer_opts_hash(GO_CRYPTO_SHA256), &reg, __go_crypto_demo_sign, __go_crypto_demo_sign_message, false);
+    if r.err != go_errors_nil() {
+        return false;
+    };
+    let hb3 = go_crypto_hash_new(&reg, GO_CRYPTO_SHA256);
+    go_hash_box_write(&hb3, __go_crypto_demo_msg_abc());
+    let expected = go_hash_box_sum(&hb3, Vec::new());
+    if !go_bytes_equal(r.sig, expected) {
+        return false;
+    };
+    // MessageSigner branch: no hashing, fixed signature.
+    let r2 = go_crypto_sign_message(go_val_nil(), go_val_nil(), __go_crypto_demo_msg_abc(), go_crypto_signer_opts_hash(GO_CRYPTO_SHA256), &reg, __go_crypto_demo_sign, __go_crypto_demo_sign_message, true);
+    if r2.err != go_errors_nil() {
+        return false;
+    };
+    if len(r2.sig) != 1 {
+        return false;
+    };
+    if r2.sig[0] != 9 {
+        return false;
+    };
+    // Hash == 0 branch: the message passes through unsigned.
+    let r3 = go_crypto_sign_message(go_val_nil(), go_val_nil(), __go_crypto_demo_msg_abc(), go_crypto_signer_opts_hash(0), &reg, __go_crypto_demo_sign, __go_crypto_demo_sign_message, false);
+    if r3.err != go_errors_nil() {
+        return false;
+    };
+    if !go_bytes_equal(r3.sig, __go_crypto_demo_msg_abc()) {
+        return false;
+    };
+    // Unavailable hash: empty signature, typed error 900145.
+    if len(go_crypto_hash_unavailable_error_string(GO_CRYPTO_MD5)) != 48 {
+        return false;
+    };
+    let r4 = go_crypto_sign_message(go_val_nil(), go_val_nil(), __go_crypto_demo_msg_abc(), go_crypto_signer_opts_hash(GO_CRYPTO_MD5), &reg, __go_crypto_demo_sign, __go_crypto_demo_sign_message, false);
+    if len(r4.sig) != 0 {
+        return false;
+    };
+    if r4.err == go_errors_nil() {
+        return false;
+    };
+    let node = __go_err_node(r4.err);
+    if (*node).target_id != 900145 {
+        return false;
+    };
+    return true;
+}
