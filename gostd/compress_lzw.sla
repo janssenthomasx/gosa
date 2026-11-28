@@ -1,0 +1,988 @@
+// compress/lzw.sla — Go 1.27.2 compress/lzw ported to SLA.
+//
+// Oracle: box 25027 /usr/local/go/src/compress/lzw (Go 1.27.2),
+// mirrored under workspace/task170-work/wave2-oracle/compress_lzw/
+// (2 files: reader.go, writer.go). Splice position 34 in the task-170
+// corpus (after splice33_gzip.sla). This file is one compilation unit
+// with the corpus; it is not a standalone program.
+//
+// API map (Go -> SLA):
+//   lzw.NewReader(src, order, litWidth) -> go_lzw_new_reader(src, order, lit_width)
+//   (*Reader).Read / Close / Reset     -> go_lzw_reader_read / _close / _reset
+//   lzw.NewWriter(order, litWidth)     -> go_lzw_new_writer(order, lit_width)
+//   (*Writer).Write / Close / Reset    -> go_lzw_writer_write / _close / _reset
+//   writer output bytes                -> go_lzw_writer_bytes (no Go equivalent;
+//                                        the output IS w.out, see D1)
+//   go_lzw_demo_roundtrip()            -> lzw roundtrips (LSB + MSB) + error paths
+//
+// Model (same as the other wave-2 packages):
+//   - No streaming IO: the reader reads from a supplied Vec<u8>
+//     (src + pos); the writer accumulates the whole compressed stream
+//     in w.out, exposed by go_lzw_writer_bytes. No bufio, no
+//     io.Reader/Writer.
+//   - The reader's bit-reading function (readLSB/readMSB in Go) is a
+//     dispatch on r.order (0 = LSB, 1 = MSB); same for the writer's
+//     writeLSB/writeMSB. Go's func fields have no SLA equivalent.
+//   - Codes are i64 in the reader (clear/eof/hi/overflow/last) and
+//     u64 in the writer (hi/overflow/savedCode/table entries); bit
+//     math is done in u64 with casts at the boundaries, as in flate.
+//     The reader's suffix/prefix/output arrays are fixed-size Vecs
+//     (4096/4096/8192), pre-filled with zeros at construction, as in
+//     Go; the writer's hash table is a fixed-size Vec<u64> (16384),
+//     pre-filled with zeros.
+//   - Errors are GosError handles via go_errors_new_with_id; the
+//     splice builder rewrites `ptr` to *GosError.
+//   - The reader's toRead slice is a separate Vec<u8> (to_read) plus
+//     a drain index (to_read_pos); decode() copies output[0..o] into
+//     it, exactly as Go aliases output[:o].
+//
+// Divergences (D0-D8):
+//   D0: Reader/Writer Reset take no destination (Go Reset switches
+//       the underlying reader/writer); the SLA reader/writer own
+//       their buffers, so Reset clears state and takes the new src
+//       (reader) or nothing (writer) instead.
+//   D1: The writer output is accumulated in w.out and exposed by
+//       go_lzw_writer_bytes; Go writes to the underlying io.Writer.
+//   D2: The reader/writer take src as &Vec<u8> (a copy is stored,
+//       as in gzip); Go takes an io.Reader/io.Writer.
+//   D3: Reader.Read takes (buf, off, n) like the corpus flate/gzip
+//       readers (Go takes a []byte slice).
+//   D4: No bufio: readLSB/readMSB pull bytes straight from the input
+//       Vec<u8> at r.pos; a short read returns io.EOF, which decode()
+//       converts to io.ErrUnexpectedEOF, exactly as in Go.
+//   D5: incHi's errOutOfCodes sentinel is an i64 status (0 = ok,
+//       1 = out of codes) instead of a sentinel error value: the
+//       writer's bit writes into w.out cannot fail in SLA, so incHi
+//       has no other failure mode. The caller swallows 1 exactly as
+//       Go swallows errOutOfCodes.
+//   D6: Go's `panic("unreachable")` in decode (hi > overflow) is
+//       panic(77486); see the codes section.
+//   D7: The writer validates input bytes against 1<<litWidth the
+//       same way Go does (skipped when litWidth == 8, where
+//       maxLit == 0xff); the byte-too-large error is target 900113.
+//   D8: The demo is check-verified only, not executed (build-exe is
+//       blocked by (lxxii)/(lxxiii)); it covers an LSB roundtrip, an
+//       MSB roundtrip, a litWidth-2 roundtrip, and five error paths.
+//
+// Panic codes claimed (corpus-wide free check 2026-11-29 01:2x CST):
+//   77486 live — decode hi > overflow ("unreachable", Go reader.go).
+//   Reserved: 77487-77490.
+// Error target ids claimed (same free check):
+//   900110 "lzw: invalid code",
+//   900111 "lzw: unknown order",
+//   900112 "lzw: litWidth %d out of range",
+//   900113 "lzw: input byte too large for the litWidth",
+//   900114 "lzw: reader/writer is closed".
+//   Reserved: 900115-900119.
+//   (Continuing the sequence after gzip: panics 77483-77485 reserved;
+//   target ids 900100-900104 live, 900105-900109 reserved.)
+//
+// Counts: see MANIFEST-compress_lzw.md.
+
+@import "sa_std/vec.sa";
+
+// ---------- order + format constants ----------
+
+const GO_LZW_LSB: i64 = 0;
+const GO_LZW_MSB: i64 = 1;
+const GO_LZW_MAX_WIDTH: i64 = 12;
+const GO_LZW_INVALID_CODE: i64 = 65535;
+const GO_LZW_FLUSH_BUFFER: i64 = 4096;
+const GO_LZW_OUTPUT_SIZE: i64 = 8192;
+const GO_LZW_TABLE_SIZE: i64 = 16384;
+const GO_LZW_TABLE_MASK: u64 = 16383;
+const GO_LZW_MAX_CODE: u64 = 4095;
+const GO_LZW_WRITER_INVALID_CODE: u64 = 4294967295;
+
+// ---------- structs ----------
+
+struct GosLzwReader {
+    src: Vec<u8>,
+    pos: i64,
+    bits: u64,
+    n_bits: i64,
+    width: i64,
+    order: i64,
+    lit_width: i64,
+    err: ptr,
+    clear: i64,
+    eof: i64,
+    hi: i64,
+    overflow: i64,
+    last: i64,
+    suffix: Vec<u8>,
+    prefix: Vec<i64>,
+    output: Vec<u8>,
+    o: i64,
+    to_read: Vec<u8>,
+    to_read_pos: i64,
+}
+
+struct GosLzwReaderResult {
+    r: GosLzwReader,
+    err: ptr,
+}
+
+struct GosLzwCodeResult {
+    code: i64,
+    err: ptr,
+}
+
+struct GosLzwWriter {
+    out: Vec<u8>,
+    lit_width: i64,
+    order: i64,
+    n_bits: i64,
+    width: i64,
+    bits: u64,
+    hi: u64,
+    overflow: u64,
+    saved_code: u64,
+    err: ptr,
+    table: Vec<u64>,
+}
+
+struct GosLzwWriterResult {
+    w: GosLzwWriter,
+    err: ptr,
+}
+
+// ---------- predicates ----------
+
+fn __go_lzw_is_nil(e: ptr) -> bool {
+    return e == go_errors_nil();
+}
+
+fn __go_lzw_is_eof(e: ptr) -> bool {
+    return go_errors_is(e, go_io_eof());
+}
+
+// ---------- Vec<u8> helpers ----------
+
+fn __go_lzw_vec_slice_u8(v: &Vec<u8>, lo: i64, hi: i64) -> Vec<u8> {
+    let out = Vec::new();
+    let i = lo;
+    while i < hi {
+        out.push(v[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn __go_lzw_vec_append(dst: &Vec<u8>, src: &Vec<u8>) -> void {
+    let i = 0;
+    while i < len(src) {
+        dst.push(src[i]);
+        i = i + 1;
+    }
+}
+
+fn __go_lzw_vec_eq(a: &Vec<u8>, b: &Vec<u8>) -> bool {
+    if len(a) != len(b) {
+        return false;
+    };
+    let i = 0;
+    while i < len(a) {
+        if a[i] != b[i] {
+            return false;
+        };
+        i = i + 1;
+    }
+    return true;
+}
+
+// Fixed-size zero-filled Vec<u8> of n slots (reader suffix/output).
+fn __go_lzw_zeros_u8(n: i64) -> Vec<u8> {
+    let out = Vec::new();
+    let i = 0;
+    while i < n {
+        out.push(0u8);
+        i = i + 1;
+    }
+    return out;
+}
+
+// Fixed-size zero-filled Vec<i64> of n slots (reader prefix).
+fn __go_lzw_zeros_i64(n: i64) -> Vec<i64> {
+    let out = Vec::new();
+    let i = 0;
+    while i < n {
+        out.push(0);
+        i = i + 1;
+    }
+    return out;
+}
+
+// Fixed-size zero-filled Vec<u64> of n slots (writer hash table).
+fn __go_lzw_zeros_u64(n: i64) -> Vec<u64> {
+    let out = Vec::new();
+    let i = 0;
+    while i < n {
+        out.push(0u64);
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---------- errors ----------
+
+// "lzw: invalid code" (target 900110).
+fn __go_lzw_err_invalid_code() -> ptr {
+    let msg = Vec::new();
+    msg.push(108u8); msg.push(122u8); msg.push(119u8); msg.push(58u8); msg.push(32u8); msg.push(105u8); msg.push(110u8); msg.push(118u8);
+    msg.push(97u8); msg.push(108u8); msg.push(105u8); msg.push(100u8); msg.push(32u8); msg.push(99u8); msg.push(111u8); msg.push(100u8);
+    msg.push(101u8);
+    return go_errors_new_with_id(msg, (900110 as i64));
+}
+
+// "lzw: unknown order" (target 900111).
+fn __go_lzw_err_unknown_order() -> ptr {
+    let msg = Vec::new();
+    msg.push(108u8); msg.push(122u8); msg.push(119u8); msg.push(58u8); msg.push(32u8); msg.push(117u8); msg.push(110u8); msg.push(107u8);
+    msg.push(110u8); msg.push(111u8); msg.push(119u8); msg.push(110u8); msg.push(32u8); msg.push(111u8); msg.push(114u8); msg.push(100u8);
+    msg.push(101u8); msg.push(114u8);
+    return go_errors_new_with_id(msg, (900111 as i64));
+}
+
+// "lzw: litWidth <n> out of range" (target 900112).
+fn __go_lzw_err_lit_width(lit_width: i64) -> ptr {
+    let msg = Vec::new();
+    msg.push(108u8); msg.push(122u8); msg.push(119u8); msg.push(58u8); msg.push(32u8); msg.push(108u8); msg.push(105u8); msg.push(116u8);
+    msg.push(87u8); msg.push(105u8); msg.push(100u8); msg.push(116u8); msg.push(104u8); msg.push(32u8);
+    let digits = go_strconv_itoa(lit_width);
+    __go_lzw_vec_append(&msg, &digits);
+    msg.push(32u8); msg.push(111u8); msg.push(117u8); msg.push(116u8); msg.push(32u8); msg.push(111u8); msg.push(102u8); msg.push(32u8);
+    msg.push(114u8); msg.push(97u8); msg.push(110u8); msg.push(103u8); msg.push(101u8);
+    return go_errors_new_with_id(msg, (900112 as i64));
+}
+
+// "lzw: input byte too large for the litWidth" (target 900113).
+fn __go_lzw_err_byte_too_large() -> ptr {
+    let msg = Vec::new();
+    msg.push(108u8); msg.push(122u8); msg.push(119u8); msg.push(58u8); msg.push(32u8); msg.push(105u8); msg.push(110u8); msg.push(112u8);
+    msg.push(117u8); msg.push(116u8); msg.push(32u8); msg.push(98u8); msg.push(121u8); msg.push(116u8); msg.push(101u8); msg.push(32u8);
+    msg.push(116u8); msg.push(111u8); msg.push(111u8); msg.push(32u8); msg.push(108u8); msg.push(97u8); msg.push(114u8); msg.push(103u8);
+    msg.push(101u8); msg.push(32u8); msg.push(102u8); msg.push(111u8); msg.push(114u8); msg.push(32u8); msg.push(116u8); msg.push(104u8);
+    msg.push(101u8); msg.push(32u8); msg.push(108u8); msg.push(105u8); msg.push(116u8); msg.push(87u8); msg.push(105u8); msg.push(100u8);
+    msg.push(116u8); msg.push(104u8);
+    return go_errors_new_with_id(msg, (900113 as i64));
+}
+
+// "lzw: reader/writer is closed" (target 900114).
+fn __go_lzw_err_closed() -> ptr {
+    let msg = Vec::new();
+    msg.push(108u8); msg.push(122u8); msg.push(119u8); msg.push(58u8); msg.push(32u8); msg.push(114u8); msg.push(101u8); msg.push(97u8);
+    msg.push(100u8); msg.push(101u8); msg.push(114u8); msg.push(47u8); msg.push(119u8); msg.push(114u8); msg.push(105u8); msg.push(116u8);
+    msg.push(101u8); msg.push(114u8); msg.push(32u8); msg.push(105u8); msg.push(115u8); msg.push(32u8); msg.push(99u8); msg.push(108u8);
+    msg.push(111u8); msg.push(115u8); msg.push(101u8); msg.push(100u8);
+    return go_errors_new_with_id(msg, (900114 as i64));
+}
+
+// "lzw demo: mismatch" (plain error, no target id).
+fn __go_lzw_demo_mismatch_err() -> ptr {
+    let msg = Vec::new();
+    msg.push(108u8); msg.push(122u8); msg.push(119u8); msg.push(32u8); msg.push(100u8); msg.push(101u8); msg.push(109u8); msg.push(111u8);
+    msg.push(58u8); msg.push(32u8); msg.push(109u8); msg.push(105u8); msg.push(115u8); msg.push(109u8); msg.push(97u8); msg.push(116u8);
+    msg.push(99u8); msg.push(104u8);
+    return go_errors_new(msg);
+}
+
+// ---------- reader ----------
+
+// __go_lzw_new_reader_struct builds a reader over a copy of src; the
+// fixed-size arrays are pre-filled with zeros, exactly as Go's zero
+// values. init() is applied by the caller (new/reset).
+fn __go_lzw_new_reader_struct(src: &Vec<u8>) -> GosLzwReader {
+    return GosLzwReader { src: __go_lzw_vec_slice_u8(src, 0, len(src)), pos: 0, bits: 0u64, n_bits: 0, width: 0, order: 0, lit_width: 0, err: go_errors_nil(), clear: 0, eof: 0, hi: 0, overflow: 0, last: GO_LZW_INVALID_CODE, suffix: __go_lzw_zeros_u8(4096), prefix: __go_lzw_zeros_i64(4096), output: __go_lzw_zeros_u8(8192), o: 0, to_read: Vec::new(), to_read_pos: 0 };
+}
+
+// Reader.init: validates order and litWidth, then sets the decoder
+// state (Go reader.go init). Returns the init error (also stored in
+// r.err); the return value lets the caller build the result struct
+// without reading r.err after moving r into it (UseAfterMove).
+fn __go_lzw_reader_init(r: &GosLzwReader, src: &Vec<u8>, order: i64, lit_width: i64) -> ptr {
+    if order != GO_LZW_LSB && order != GO_LZW_MSB {
+        r.err = __go_lzw_err_unknown_order();
+        return r.err;
+    };
+    if lit_width < 2 || lit_width > 8 {
+        r.err = __go_lzw_err_lit_width(lit_width);
+        return r.err;
+    };
+    r.src = __go_lzw_vec_slice_u8(src, 0, len(src));
+    r.pos = 0;
+    r.bits = 0u64;
+    r.n_bits = 0;
+    r.order = order;
+    r.lit_width = lit_width;
+    r.err = go_errors_nil();
+    r.width = 1 + lit_width;
+    r.clear = (1u64 << (lit_width as u64)) as i64;
+    r.eof = r.clear + 1;
+    r.hi = r.clear + 1;
+    r.overflow = (1u64 << ((lit_width + 1) as u64)) as i64;
+    r.last = GO_LZW_INVALID_CODE;
+    r.o = 0;
+    r.to_read = Vec::new();
+    r.to_read_pos = 0;
+    return go_errors_nil();
+}
+
+// lzw.NewReader(src, order, litWidth).
+fn go_lzw_new_reader(src: &Vec<u8>, order: i64, lit_width: i64) -> GosLzwReaderResult {
+    let r = __go_lzw_new_reader_struct(src);
+    let e = __go_lzw_reader_init(&r, src, order, lit_width);
+    return GosLzwReaderResult { r: r, err: e };
+}
+
+// (*Reader).Reset clears the state and reuses the reader for a new
+// stream (Go Reset: *r = Reader{} then init).
+fn go_lzw_reader_reset(r: &GosLzwReader, src: &Vec<u8>, order: i64, lit_width: i64) -> void {
+    __go_lzw_reader_init(r, src, order, lit_width);
+}
+
+// (*Reader).Close: any future Read returns the closed error (Go Close
+// sets r.err = errClosed and returns nil).
+fn go_lzw_reader_close(r: &GosLzwReader) -> ptr {
+    r.err = __go_lzw_err_closed();
+    return go_errors_nil();
+}
+
+// readLSB returns the next code for "Least Significant Bits first"
+// data (Go Reader.readLSB). A short read returns io.EOF.
+fn __go_lzw_reader_read_lsb(r: &GosLzwReader) -> GosLzwCodeResult {
+    while r.n_bits < r.width {
+        if r.pos >= (len(r.src) as i64) {
+            return GosLzwCodeResult { code: 0, err: go_io_eof() };
+        };
+        let x = r.src[r.pos];
+        r.pos = r.pos + 1;
+        r.bits = r.bits | ((x as u64) << (r.n_bits as u64));
+        r.n_bits = r.n_bits + 8;
+    }
+    let mask = (1u64 << (r.width as u64)) - 1u64;
+    let code = r.bits & mask;
+    r.bits = r.bits >> (r.width as u64);
+    r.n_bits = r.n_bits - r.width;
+    return GosLzwCodeResult { code: (code as i64), err: go_errors_nil() };
+}
+
+// readMSB returns the next code for "Most Significant Bits first"
+// data (Go Reader.readMSB). A short read returns io.EOF. The bit
+// accumulator is masked to 32 bits after each left shift, matching
+// Go's uint32 wrap (without the mask, stale bits above bit 31 would
+// pollute later codes).
+fn __go_lzw_reader_read_msb(r: &GosLzwReader) -> GosLzwCodeResult {
+    while r.n_bits < r.width {
+        if r.pos >= (len(r.src) as i64) {
+            return GosLzwCodeResult { code: 0, err: go_io_eof() };
+        };
+        let x = r.src[r.pos];
+        r.pos = r.pos + 1;
+        r.bits = r.bits | ((x as u64) << (24u64 - (r.n_bits as u64)));
+        r.n_bits = r.n_bits + 8;
+    }
+    let code = r.bits >> (32u64 - (r.width as u64));
+    r.bits = (r.bits << (r.width as u64)) & 4294967295u64;
+    r.n_bits = r.n_bits - r.width;
+    return GosLzwCodeResult { code: (code as i64), err: go_errors_nil() };
+}
+
+// Dispatch on r.order (Go's read func field has no SLA equivalent).
+fn __go_lzw_reader_read_code(r: &GosLzwReader) -> GosLzwCodeResult {
+    if r.order == GO_LZW_LSB {
+        return __go_lzw_reader_read_lsb(r);
+    };
+    return __go_lzw_reader_read_msb(r);
+}
+
+// Small i64 min (Go's copy takes min(dst, src) lengths).
+fn __go_lzw_min_i64(a: i64, b: i64) -> i64 {
+    if a < b {
+        return a;
+    };
+    return b;
+}
+
+// decode decompresses bytes from r and leaves them in r.to_read
+// (Go Reader.decode). A short code read sets r.err to
+// io.ErrUnexpectedEOF; the EOF code sets r.err to io.EOF; an
+// out-of-range code sets the invalid-code error.
+fn __go_lzw_reader_decode(r: &GosLzwReader) -> void {
+    while true {
+        let cr = __go_lzw_reader_read_code(r);
+        if !__go_lzw_is_nil(cr.err) {
+            let e = cr.err;
+            if go_errors_is(e, go_io_eof()) {
+                e = go_io_err_unexpected_eof();
+            };
+            r.err = e;
+            break;
+        };
+        let code = cr.code;
+        if code < r.clear {
+            // Literal code: one output byte; save what hi expands to.
+            r.output[r.o] = code as u8;
+            r.o = r.o + 1;
+            if r.last != GO_LZW_INVALID_CODE {
+                r.suffix[r.hi] = code as u8;
+                r.prefix[r.hi] = r.last;
+            };
+        } else if code == r.clear {
+            // Clear code: reset the width/hi state, skip the
+            // last/hi update below (Go `continue`).
+            r.width = 1 + r.lit_width;
+            r.hi = r.eof;
+            r.overflow = (1u64 << (r.width as u64)) as i64;
+            r.last = GO_LZW_INVALID_CODE;
+            continue;
+        } else if code == r.eof {
+            r.err = go_io_eof();
+            break;
+        } else if code <= r.hi {
+            // Non-literal code: walk the prefix chain right-to-left
+            // into the tail of output, then copy to output[o:].
+            let c = code;
+            let i = (len(r.output) as i64) - 1;
+            if code == r.hi && r.last != GO_LZW_INVALID_CODE {
+                // code == hi expands to the last expansion followed
+                // by the head of the last expansion.
+                c = r.last;
+                while c >= r.clear {
+                    c = r.prefix[c];
+                }
+                r.output[i] = c as u8;
+                i = i - 1;
+                c = r.last;
+            };
+            while c >= r.clear {
+                r.output[i] = r.suffix[c];
+                i = i - 1;
+                c = r.prefix[c];
+            }
+            r.output[i] = c as u8;
+            let n = __go_lzw_min_i64((len(r.output) as i64) - r.o, (len(r.output) as i64) - i);
+            let k = 0;
+            while k < n {
+                r.output[r.o + k] = r.output[i + k];
+                k = k + 1;
+            }
+            r.o = r.o + n;
+            if r.last != GO_LZW_INVALID_CODE {
+                r.suffix[r.hi] = c as u8;
+                r.prefix[r.hi] = r.last;
+            };
+        } else {
+            r.err = __go_lzw_err_invalid_code();
+            break;
+        };
+        r.last = code;
+        r.hi = r.hi + 1;
+        if r.hi >= r.overflow {
+            if r.hi > r.overflow {
+                panic(77486);
+            };
+            if r.width == GO_LZW_MAX_WIDTH {
+                r.last = GO_LZW_INVALID_CODE;
+                // Undo the hi++ above, keeping hi < overflow.
+                r.hi = r.hi - 1;
+            } else {
+                r.width = r.width + 1;
+                r.overflow = (1u64 << (r.width as u64)) as i64;
+            };
+        };
+        if r.o >= GO_LZW_FLUSH_BUFFER {
+            break;
+        };
+    }
+    // Flush pending output into to_read (Go: r.toRead = r.output[:r.o]).
+    r.to_read = __go_lzw_vec_slice_u8(&r.output, 0, r.o);
+    r.to_read_pos = 0;
+    r.o = 0;
+}
+
+// (*Reader).Read(buf, off, n): mirrors Go's Read loop. Drains to_read
+// first; otherwise decodes until bytes are available or r.err is set.
+fn go_lzw_reader_read(r: &GosLzwReader, buf: &Vec<u8>, off: i64, n: i64) -> GoIoResult {
+    while true {
+        let avail = (len(r.to_read) as i64) - r.to_read_pos;
+        if avail > 0 {
+            let m = __go_lzw_min_i64(avail, n);
+            __go_flate_copy_vec(buf, off, &r.to_read, r.to_read_pos, m);
+            r.to_read_pos = r.to_read_pos + m;
+            return GoIoResult { n: m, err: go_errors_nil() };
+        };
+        if !__go_lzw_is_nil(r.err) {
+            return GoIoResult { n: 0, err: r.err };
+        };
+        __go_lzw_reader_decode(r);
+    }
+}
+
+// ---------- writer ----------
+
+// __go_lzw_new_writer_struct builds a writer with a zeroed hash
+// table; init() is applied by the caller (new/reset).
+fn __go_lzw_new_writer_struct() -> GosLzwWriter {
+    return GosLzwWriter { out: Vec::new(), lit_width: 0, order: 0, n_bits: 0, width: 0, bits: 0u64, hi: 0u64, overflow: 0u64, saved_code: GO_LZW_WRITER_INVALID_CODE, err: go_errors_nil(), table: __go_lzw_zeros_u64(16384) };
+}
+
+// Writer.init: validates order and litWidth, then sets the
+// compressor state (Go writer.go init). Returns the init error (also
+// stored in w.err); see __go_lzw_reader_init for why it returns.
+fn __go_lzw_writer_init(w: &GosLzwWriter, order: i64, lit_width: i64) -> ptr {
+    if order != GO_LZW_LSB && order != GO_LZW_MSB {
+        w.err = __go_lzw_err_unknown_order();
+        return w.err;
+    };
+    if lit_width < 2 || lit_width > 8 {
+        w.err = __go_lzw_err_lit_width(lit_width);
+        return w.err;
+    };
+    w.order = order;
+    w.lit_width = lit_width;
+    w.width = 1 + lit_width;
+    w.hi = (1u64 << (lit_width as u64)) + 1u64;
+    w.overflow = 1u64 << ((lit_width + 1) as u64);
+    w.saved_code = GO_LZW_WRITER_INVALID_CODE;
+    w.n_bits = 0;
+    w.bits = 0u64;
+    w.err = go_errors_nil();
+    return go_errors_nil();
+}
+
+// lzw.NewWriter(order, litWidth).
+fn go_lzw_new_writer(order: i64, lit_width: i64) -> GosLzwWriterResult {
+    let w = __go_lzw_new_writer_struct();
+    let e = __go_lzw_writer_init(&w, order, lit_width);
+    return GosLzwWriterResult { w: w, err: e };
+}
+
+// (*Writer).Reset clears the state and reuses the writer for a new
+// stream (Go Reset: *w = Writer{} then init).
+fn go_lzw_writer_reset(w: &GosLzwWriter, order: i64, lit_width: i64) -> void {
+    w.out = Vec::new();
+    __go_lzw_writer_clear_table(w);
+    __go_lzw_writer_init(w, order, lit_width);
+}
+
+// Zero the hash table (writer Reset + incHi out-of-codes path).
+fn __go_lzw_writer_clear_table(w: &GosLzwWriter) -> void {
+    let i = 0;
+    while i < 16384 {
+        w.table[i] = 0u64;
+        i = i + 1;
+    }
+}
+
+// go_lzw_writer_bytes exposes the accumulated compressed bytes
+// (the output IS w.out; Go has no equivalent accessor).
+fn go_lzw_writer_bytes(w: &GosLzwWriter) -> Vec<u8> {
+    return __go_lzw_vec_slice_u8(&w.out, 0, len(w.out));
+}
+
+// writeLSB writes the code c for "Least Significant Bits first"
+// data (Go Writer.writeLSB). Bytes go to w.out; no error is
+// possible in SLA, so nil is always returned.
+fn __go_lzw_writer_write_lsb(w: &GosLzwWriter, c: u64) -> ptr {
+    w.bits = w.bits | (c << (w.n_bits as u64));
+    w.n_bits = w.n_bits + w.width;
+    while w.n_bits >= 8 {
+        w.out.push((w.bits & 255u64) as u8);
+        w.bits = w.bits >> 8;
+        w.n_bits = w.n_bits - 8;
+    }
+    return go_errors_nil();
+}
+
+// writeMSB writes the code c for "Most Significant Bits first"
+// data (Go Writer.writeMSB). The accumulator is masked to 32 bits
+// after each left shift, matching Go's uint32 wrap.
+fn __go_lzw_writer_write_msb(w: &GosLzwWriter, c: u64) -> ptr {
+    w.bits = w.bits | (c << (32u64 - (w.width as u64) - (w.n_bits as u64)));
+    w.n_bits = w.n_bits + w.width;
+    while w.n_bits >= 8 {
+        w.out.push(((w.bits >> 24) & 255u64) as u8);
+        w.bits = (w.bits << 8) & 4294967295u64;
+        w.n_bits = w.n_bits - 8;
+    }
+    return go_errors_nil();
+}
+
+// Dispatch on w.order (Go's write func field has no SLA equivalent).
+fn __go_lzw_writer_write_code(w: &GosLzwWriter, c: u64) -> ptr {
+    if w.order == GO_LZW_LSB {
+        return __go_lzw_writer_write_lsb(w, c);
+    };
+    return __go_lzw_writer_write_msb(w, c);
+}
+
+// incHi increments w.hi and checks for overflow and running out of
+// unused codes (Go Writer.incHi). Returns 1 when the writer ran out
+// of codes (a clear code was sent and the state was reset); 0
+// otherwise. See D5: the bit write inside cannot fail in SLA.
+fn __go_lzw_writer_inc_hi(w: &GosLzwWriter) -> i64 {
+    w.hi = w.hi + 1u64;
+    if w.hi == w.overflow {
+        w.width = w.width + 1;
+        w.overflow = w.overflow << 1;
+    };
+    if w.hi == GO_LZW_MAX_CODE {
+        let clear = 1u64 << (w.lit_width as u64);
+        __go_lzw_writer_write_code(w, clear);
+        w.width = w.lit_width + 1;
+        w.hi = clear + 1u64;
+        w.overflow = clear << 1;
+        __go_lzw_writer_clear_table(w);
+        return 1;
+    };
+    return 0;
+}
+
+// (*Writer).Write compresses p into w.out (Go Writer.Write). The
+// hash table maps 20-bit keys (12-bit code prefix + 8-bit byte
+// suffix) to 12-bit codes; collisions resolve by linear probing.
+fn go_lzw_writer_write(w: &GosLzwWriter, p: &Vec<u8>) -> GoIoResult {
+    if !__go_lzw_is_nil(w.err) {
+        return GoIoResult { n: 0, err: w.err };
+    };
+    if len(p) == 0 {
+        return GoIoResult { n: 0, err: go_errors_nil() };
+    };
+    let max_lit = (1u64 << (w.lit_width as u64)) - 1u64;
+    if max_lit != 255u64 {
+        let j = 0;
+        while j < len(p) {
+            if (p[j] as u64) > max_lit {
+                w.err = __go_lzw_err_byte_too_large();
+                return GoIoResult { n: 0, err: w.err };
+            };
+            j = j + 1;
+        }
+    };
+    let n = len(p) as i64;
+    let code = w.saved_code;
+    let start = 0;
+    if code == GO_LZW_WRITER_INVALID_CODE {
+        // First write: send a clear code, then the first literal.
+        let clear = 1u64 << (w.lit_width as u64);
+        let e = __go_lzw_writer_write_code(w, clear);
+        if !__go_lzw_is_nil(e) {
+            w.err = e;
+            return GoIoResult { n: 0, err: w.err };
+        };
+        code = p[0] as u64;
+        start = 1;
+    };
+    let i = start;
+    while i < len(p) {
+        let literal = p[i] as u64;
+        let key = (code << 8) | literal;
+        let hash = ((key >> 12) ^ key) & GO_LZW_TABLE_MASK;
+        // Probe for key -> code; a hit continues the loop without
+        // emitting anything yet.
+        let h = hash;
+        let t = w.table[(h as i64)];
+        let hit = false;
+        while t != 0u64 {
+            if key == (t >> 12) {
+                code = t & GO_LZW_MAX_CODE;
+                hit = true;
+                break;
+            };
+            h = (h + 1u64) & GO_LZW_TABLE_MASK;
+            t = w.table[(h as i64)];
+        }
+        if hit {
+            i = i + 1;
+            continue;
+        };
+        // Miss: emit the current code, start a new one at literal.
+        let e = __go_lzw_writer_write_code(w, code);
+        if !__go_lzw_is_nil(e) {
+            w.err = e;
+            return GoIoResult { n: 0, err: w.err };
+        };
+        code = literal;
+        // Increment hi; on out-of-codes the table was cleared and
+        // the key is NOT inserted (Go `continue`).
+        let st = __go_lzw_writer_inc_hi(w);
+        if st == 1 {
+            i = i + 1;
+            continue;
+        };
+        // Insert key -> hi, probing from the original hash.
+        let hh = hash;
+        while true {
+            if w.table[(hh as i64)] == 0u64 {
+                w.table[(hh as i64)] = (key << 12) | w.hi;
+                break;
+            };
+            hh = (hh + 1u64) & GO_LZW_TABLE_MASK;
+        }
+        i = i + 1;
+    }
+    w.saved_code = code;
+    return GoIoResult { n: n, err: go_errors_nil() };
+}
+
+// (*Writer).Close flushes pending output (Go Writer.Close). It does
+// not close any underlying writer (there is none in SLA).
+fn go_lzw_writer_close(w: &GosLzwWriter) -> ptr {
+    if !__go_lzw_is_nil(w.err) {
+        if go_errors_is(w.err, __go_lzw_err_closed()) {
+            return go_errors_nil();
+        };
+        return w.err;
+    };
+    // Future Writes return errClosed.
+    w.err = __go_lzw_err_closed();
+    if w.saved_code != GO_LZW_WRITER_INVALID_CODE {
+        let e = __go_lzw_writer_write_code(w, w.saved_code);
+        if !__go_lzw_is_nil(e) {
+            return e;
+        };
+        // incHi's out-of-codes outcome is swallowed, as in Go. The
+        // result is bound (not a bare call) so the two branches of
+        // this if/else end with the same type: a bare call ending
+        // one branch trips "if expression branch type mismatch"
+        // (same shape as the (lxii) regexp fix).
+        let _st = __go_lzw_writer_inc_hi(w);
+    } else {
+        // Write the starting clear code, as Write did not.
+        let clear = 1u64 << (w.lit_width as u64);
+        let e = __go_lzw_writer_write_code(w, clear);
+        if !__go_lzw_is_nil(e) {
+            return e;
+        };
+    };
+    // Write the eof code.
+    let eof = (1u64 << (w.lit_width as u64)) + 1u64;
+    let e2 = __go_lzw_writer_write_code(w, eof);
+    if !__go_lzw_is_nil(e2) {
+        return e2;
+    };
+    // Write the final bits.
+    if w.n_bits > 0 {
+        if w.order == GO_LZW_MSB {
+            w.bits = w.bits >> 24;
+        };
+        w.out.push((w.bits & 255u64) as u8);
+    };
+    return go_errors_nil();
+}
+
+// ---------- demo ----------
+
+// go_lzw_demo_roundtrip: an LSB roundtrip over 12,000 pseudo-random
+// bytes (forces dictionary growth, width 9 -> 12 and clear-code
+// resets), an MSB roundtrip over the same data, a litWidth-2
+// roundtrip over a 4-symbol input, and five error paths (bad
+// litWidth on new_reader, unknown order on new_reader, bad litWidth
+// on new_writer, byte too large for litWidth 2, truncated stream
+// -> io.ErrUnexpectedEOF). Check-verified only, not executed
+// (build-exe is blocked by (lxxii)/(lxxiii)). Returns the total
+// verified byte count on success.
+fn go_lzw_demo_roundtrip() -> GoIoResult {
+    // 12,000 pseudo-random bytes (LCG, deterministic).
+    let data = Vec::new();
+    let x = 12345u64;
+    let i = 0;
+    while i < 12000 {
+        x = (x * 1103515245u64 + 12345u64) & 2147483647u64;
+        data.push(((x >> 16) & 255u64) as u8);
+        i = i + 1;
+    }
+    // LSB roundtrip.
+    let wr = go_lzw_new_writer(GO_LZW_LSB, 8);
+    if !__go_lzw_is_nil(wr.err) {
+        return GoIoResult { n: 0, err: wr.err };
+    };
+    let w1 = go_lzw_writer_write(&wr.w, &data);
+    if !__go_lzw_is_nil(w1.err) {
+        return GoIoResult { n: 0, err: w1.err };
+    };
+    if w1.n != 12000 {
+        return GoIoResult { n: 0, err: __go_lzw_demo_mismatch_err() };
+    };
+    let cerr = go_lzw_writer_close(&wr.w);
+    if !__go_lzw_is_nil(cerr) {
+        return GoIoResult { n: 0, err: cerr };
+    };
+    let comp = go_lzw_writer_bytes(&wr.w);
+    if len(comp) == 0 {
+        return GoIoResult { n: 0, err: __go_lzw_demo_mismatch_err() };
+    };
+    let rd = go_lzw_new_reader(&comp, GO_LZW_LSB, 8);
+    if !__go_lzw_is_nil(rd.err) {
+        return GoIoResult { n: 0, err: rd.err };
+    };
+    let scratch = __go_lzw_zeros_u8(2048);
+    let out = Vec::new();
+    let total = 0;
+    while true {
+        let rr = go_lzw_reader_read(&rd.r, &scratch, 0, 2048);
+        let k = 0;
+        while k < rr.n {
+            out.push(scratch[k]);
+            k = k + 1;
+        }
+        total = total + rr.n;
+        if __go_lzw_is_eof(rr.err) {
+            break;
+        };
+        if !__go_lzw_is_nil(rr.err) {
+            return GoIoResult { n: 0, err: rr.err };
+        };
+    }
+    if total != 12000 {
+        return GoIoResult { n: 0, err: __go_lzw_demo_mismatch_err() };
+    };
+    if !__go_lzw_vec_eq(&out, &data) {
+        return GoIoResult { n: 0, err: __go_lzw_demo_mismatch_err() };
+    };
+    // MSB roundtrip over the same data.
+    let wr2 = go_lzw_new_writer(GO_LZW_MSB, 8);
+    if !__go_lzw_is_nil(wr2.err) {
+        return GoIoResult { n: 0, err: wr2.err };
+    };
+    let w2 = go_lzw_writer_write(&wr2.w, &data);
+    if !__go_lzw_is_nil(w2.err) {
+        return GoIoResult { n: 0, err: w2.err };
+    };
+    if w2.n != 12000 {
+        return GoIoResult { n: 0, err: __go_lzw_demo_mismatch_err() };
+    };
+    let cerr2 = go_lzw_writer_close(&wr2.w);
+    if !__go_lzw_is_nil(cerr2) {
+        return GoIoResult { n: 0, err: cerr2 };
+    };
+    let comp2 = go_lzw_writer_bytes(&wr2.w);
+    if len(comp2) == 0 {
+        return GoIoResult { n: 0, err: __go_lzw_demo_mismatch_err() };
+    };
+    let rd2 = go_lzw_new_reader(&comp2, GO_LZW_MSB, 8);
+    if !__go_lzw_is_nil(rd2.err) {
+        return GoIoResult { n: 0, err: rd2.err };
+    };
+    let out2 = Vec::new();
+    let total2 = 0;
+    while true {
+        let rr = go_lzw_reader_read(&rd2.r, &scratch, 0, 2048);
+        let k = 0;
+        while k < rr.n {
+            out2.push(scratch[k]);
+            k = k + 1;
+        }
+        total2 = total2 + rr.n;
+        if __go_lzw_is_eof(rr.err) {
+            break;
+        };
+        if !__go_lzw_is_nil(rr.err) {
+            return GoIoResult { n: 0, err: rr.err };
+        };
+    }
+    if total2 != 12000 {
+        return GoIoResult { n: 0, err: __go_lzw_demo_mismatch_err() };
+    };
+    if !__go_lzw_vec_eq(&out2, &data) {
+        return GoIoResult { n: 0, err: __go_lzw_demo_mismatch_err() };
+    };
+    // litWidth-2 roundtrip over a 4-symbol input.
+    let small = Vec::new();
+    let s = 0;
+    while s < 64 {
+        small.push((s % 4) as u8);
+        s = s + 1;
+    }
+    let wr3 = go_lzw_new_writer(GO_LZW_LSB, 2);
+    if !__go_lzw_is_nil(wr3.err) {
+        return GoIoResult { n: 0, err: wr3.err };
+    };
+    let w3 = go_lzw_writer_write(&wr3.w, &small);
+    if !__go_lzw_is_nil(w3.err) {
+        return GoIoResult { n: 0, err: w3.err };
+    };
+    if w3.n != 64 {
+        return GoIoResult { n: 0, err: __go_lzw_demo_mismatch_err() };
+    };
+    let cerr3 = go_lzw_writer_close(&wr3.w);
+    if !__go_lzw_is_nil(cerr3) {
+        return GoIoResult { n: 0, err: cerr3 };
+    };
+    let comp3 = go_lzw_writer_bytes(&wr3.w);
+    let rd3 = go_lzw_new_reader(&comp3, GO_LZW_LSB, 2);
+    if !__go_lzw_is_nil(rd3.err) {
+        return GoIoResult { n: 0, err: rd3.err };
+    };
+    let out3 = Vec::new();
+    let total3 = 0;
+    while true {
+        let rr = go_lzw_reader_read(&rd3.r, &scratch, 0, 2048);
+        let k = 0;
+        while k < rr.n {
+            out3.push(scratch[k]);
+            k = k + 1;
+        }
+        total3 = total3 + rr.n;
+        if __go_lzw_is_eof(rr.err) {
+            break;
+        };
+        if !__go_lzw_is_nil(rr.err) {
+            return GoIoResult { n: 0, err: rr.err };
+        };
+    }
+    if total3 != 64 {
+        return GoIoResult { n: 0, err: __go_lzw_demo_mismatch_err() };
+    };
+    if !__go_lzw_vec_eq(&out3, &small) {
+        return GoIoResult { n: 0, err: __go_lzw_demo_mismatch_err() };
+    };
+    // Error path 1: new_reader with litWidth 9.
+    let bad1 = go_lzw_new_reader(&comp, GO_LZW_LSB, 9);
+    if __go_lzw_is_nil(bad1.err) {
+        return GoIoResult { n: 0, err: __go_lzw_demo_mismatch_err() };
+    };
+    // Error path 2: new_reader with unknown order.
+    let bad2 = go_lzw_new_reader(&comp, 2, 8);
+    if __go_lzw_is_nil(bad2.err) {
+        return GoIoResult { n: 0, err: __go_lzw_demo_mismatch_err() };
+    };
+    // Error path 3: new_writer with litWidth 1.
+    let bad3 = go_lzw_new_writer(GO_LZW_LSB, 1);
+    if __go_lzw_is_nil(bad3.err) {
+        return GoIoResult { n: 0, err: __go_lzw_demo_mismatch_err() };
+    };
+    // Error path 4: byte 200 too large for litWidth 2 (target 900113).
+    let wr4 = go_lzw_new_writer(GO_LZW_LSB, 2);
+    if !__go_lzw_is_nil(wr4.err) {
+        return GoIoResult { n: 0, err: wr4.err };
+    };
+    let big = Vec::new();
+    big.push(200u8);
+    let wbad = go_lzw_writer_write(&wr4.w, &big);
+    if __go_lzw_is_nil(wbad.err) {
+        return GoIoResult { n: 0, err: __go_lzw_demo_mismatch_err() };
+    };
+    if !go_errors_is(wbad.err, __go_lzw_err_byte_too_large()) {
+        return GoIoResult { n: 0, err: __go_lzw_demo_mismatch_err() };
+    };
+    // Error path 5: truncated stream -> io.ErrUnexpectedEOF.
+    let trunc = __go_lzw_vec_slice_u8(&comp, 0, (len(comp) as i64) - 2);
+    let rd5 = go_lzw_new_reader(&trunc, GO_LZW_LSB, 8);
+    if !__go_lzw_is_nil(rd5.err) {
+        return GoIoResult { n: 0, err: rd5.err };
+    };
+    let terr = go_errors_nil();
+    while true {
+        let rr = go_lzw_reader_read(&rd5.r, &scratch, 0, 2048);
+        if !__go_lzw_is_nil(rr.err) {
+            terr = rr.err;
+            break;
+        };
+    }
+    if !go_errors_is(terr, go_io_err_unexpected_eof()) {
+        return GoIoResult { n: 0, err: __go_lzw_demo_mismatch_err() };
+    };
+    return GoIoResult { n: total + total2 + total3, err: go_errors_nil() };
+}

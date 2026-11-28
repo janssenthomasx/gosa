@@ -4,8 +4,8 @@ Master manifest for ALL landed gostd files on layola13/gosa main
 (unified per Muse relay 21107, 2026-11-28 23:11 CST): the 37 corpus files
 landed in commit 7c20ea63 (parent 10b1d29), the wave-2 packages landed in
 commit ab47e7d6 (archive/tar, archive/zip, compress/bzip2 + manifests),
-compress/flate landed in commit eb789b79, and compress/gzip landing with
-this batch. Per-package MANIFEST-*.md files remain as sub-manifests;
+compress/flate landed in commit eb789b79, compress/gzip landed in
+commit 090d08c8, and compress/lzw landing with this batch. Per-package MANIFEST-*.md files remain as sub-manifests;
 this file governs. Entries are the sha256 of the files as they stood in
 xiaohuoche pre-push staging
 (`~/workspace/task170-work/corpus-landing-170/staging/gostd/` for the
@@ -23,6 +23,7 @@ ed271317af6029c3fc9e941c78e5d63241698eada388b9121e36b9f0d82a7af5  gostd/MANIFEST
 69e49f2d9bcba11c4eb2533ba2fa284905d34161c285a70ea406a21b3526300c  gostd/MANIFEST-compress_bzip2.md
 5e525feeadbbbd13d24228b7453a95322f5615c8e4774cb0e7886636f8730d98  gostd/MANIFEST-compress_flate.md
 82fe63bcb6f77a9226822f40f158ffdca66a3cc6eb626351258d269fc4d32246  gostd/MANIFEST-compress_gzip.md
+b575434da5e93fdb4cfafc641900b5d2589462cb2308c222a68651a448427b92  gostd/MANIFEST-compress_lzw.md
 05cf109e5fbe05b143a351b8b24270a073220dd6836f0871552c34834cdac058  gostd/archive_tar.sla
 57a16e6c7f4f611c53216e68f1543bd4f2b366421af0ce01025d965b1cae762b  gostd/archive_zip.sla
 f1848b7eaf46e273304b24a2828390b799872c43950a8edcdb3c4c210dc47222  gostd/base64.sla
@@ -32,6 +33,7 @@ e38f6401bf07592996c2421c1dcf4d7b1334249e07958da843eaf9023d7a29b8  gostd/cmp.sla
 166f8cbe1e290be84237d682d0c310b52c1f13c3039c918baf2ac19986fc8531  gostd/compress_bzip2.sla
 e4700241942305d18ac18770125fa7bf90f752d96291ef85889d402b5bbed529  gostd/compress_flate.sla
 87057bbeb355e07265bdfa9cccced510f55acd38ecc3e2d783fa3a91fa6d866a  gostd/compress_gzip.sla
+2873ebb60fdbd6fa9a69281817d52d57e00ab8e97497d66f1210089745e5f8ff  gostd/compress_lzw.sla
 788a68eefe137af77032716cb304a213cd6ce77b9bf0547cfbd57c2a3856c437  gostd/context.sla
 ca86bb699f1e248717362db52386466e76efbbffc8e1da9f458efe155d301d00  gostd/crc32.sla
 a7081ecdfd684cb6798462ba35639cd2cd312a9468a909e5b92f6bb31d382937  gostd/encoding_json.sla
@@ -71,3 +73,4 @@ Updated 2026-11-28 ~16:05 CST per Muse ruling R1538 (relay 20081, B1 route (a) c
 Updated 2026-11-29 ~00:17 CST per Muse relay 21107 (master-manifest unification): added the 6 wave-2 files landed in ab47e7d6 (archive/tar, archive/zip, compress/bzip2 + manifests) and the 2 compress/flate files landing with this batch; the other 37 lines unchanged. Total 45 files. Pushed to gosa main in the same commit as the flate files.
 
 Updated 2026-11-29 ~01:1x CST per Muse relay 21359 (gzip batch release): added the 2 compress/gzip files landing with this batch; the other 45 lines unchanged. Total 47 files. Pushed to gosa main in the same commit as the gzip files.
+Updated 2026-11-29 ~01:4x CST per Muse relay 21435 (lzw batch release): added the 2 compress/lzw files landing with this batch; the other 47 lines unchanged. Total 49 files. Pushed to gosa main in the same commit as the lzw files.
