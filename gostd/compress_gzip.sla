@@ -1,0 +1,1068 @@
+// compress/gzip.sla — Go 1.27.2 compress/gzip ported to SLA.
+//
+// Oracle: box 25027 /usr/local/go/src/compress/gzip (Go 1.27.2),
+// mirrored under workspace/task170-work/wave2-oracle/compress_gzip/
+// (2 files: gzip.go, gunzip.go). Splice position 33 in the task-170
+// corpus (after splice32_flate.sla). This file is one compilation unit
+// with the corpus; it is not a standalone program.
+//
+// API map (Go -> SLA):
+//   gzip.NewWriter()                  -> go_gzip_new_writer()
+//   gzip.NewWriterLevel(level)        -> go_gzip_new_writer_level(level)
+//   (*Writer).Write / Flush / Close  -> go_gzip_writer_write / _flush / _close
+//   (*Writer).Reset                  -> go_gzip_writer_reset
+//   gzip writer output bytes         -> go_gzip_writer_bytes (no Go equivalent;
+//                                        the output IS w.out, see D1)
+//   gzip.NewReader(data)             -> go_gzip_new_reader(data)
+//   (*Reader).Read / Close / Reset   -> go_gzip_reader_read / _close / _reset
+//   (*Reader).Multistream            -> go_gzip_reader_multistream
+//   go_gzip_demo_roundtrip()         -> gzip roundtrip + multistream + error paths
+//
+// Model (same as the other wave-2 packages):
+//   - No streaming IO: the writer accumulates the whole gzip member
+//     (header + deflate bytes + trailer) in w.out, exposed by
+//     go_gzip_writer_bytes; the reader reads from a supplied Vec<u8>
+//     (src + pos). No bufio, no io.Reader/Writer.
+//   - The deflate layer is the corpus flate package: the writer owns a
+//     GosFlateWriter (created lazily at first Write, per Go), the
+//     reader owns a GosFlateReader created on the deflate slice.
+//   - The reader locates the 8-byte trailer via deflate_start +
+//     decompressor.pos after the flate reader reports EOF; the demo
+//     roundtrip validates this end to end (a wrong trailer position
+//     fails the checksum check).
+//   - Strings (Header.Name / Comment, Extra) are Vec<u8> (Latin-1
+//     bytes, as in archive/zip); ModTime is GoTime (as in archive/tar).
+//   - Errors are GosError handles via go_errors_new_with_id; the
+//     splice builder rewrites `ptr` to *GosError.
+//   - u32 fields (digest, size) are u64 in SLA (no u16/u32 types),
+//     masked to 32 bits after each update.
+//
+// Divergences (D0-D6):
+//   D0: Writer.Reset takes no destination (Go Reset(w) switches the
+//       underlying writer); the SLA writer owns its output buffer, so
+//       Reset clears state and output, keeping the level and reusing
+//       the flate compressor (Go's init reuses it too).
+//   D1: The writer output is accumulated in w.out and exposed by
+//       go_gzip_writer_bytes; Go writes to the underlying io.Writer.
+//       The flate bytes are drained into w.out after each flate op
+//       (flate_mark tracks how much was already copied).
+//   D2: Header strings are Vec<u8>; writeString only rejects a NUL
+//       byte (a u8 cannot exceed 0xff, so the Latin-1 range check is
+//       vacuous); readString keeps bytes as Latin-1 (no UTF-8
+//       conversion of bytes > 0x7f, which Go does via rune decoding).
+//   D3: Reader.Read takes (buf, off, n) like the corpus flate reader
+//       (Go takes a []byte slice); multistream concatenation is
+//       handled inside the read loop exactly as in Go.
+//   D4: No bufio: header/trailer bytes are read straight from the
+//       input Vec<u8> at r.pos (readFull/readByte helpers); the flate
+//       decompressor runs on a slice starting at deflate_start.
+//   D5: time.Time is GoTime; MTIME is written iff ModTime is after
+//       the epoch (go_time_after), read back via go_time_unix(t, 0)
+//       iff t > 0, else the zero time.
+//   D6: The gzip writer creates its flate compressor lazily at the
+//       first Write (after the header), exactly as in Go; the flate
+//       level constants are copied from the flate package (Go copies
+//       them too, so gzip importers need not import flate).
+//
+// Panic codes claimed (corpus-wide free check 2026-11-29 00:2x CST):
+//   none live — this package has no panic sites. Reserved: 77483-77485.
+// Error target ids claimed (same free check):
+//   900100 ErrChecksum ("gzip: invalid checksum"),
+//   900101 ErrHeader ("gzip: invalid header"),
+//   900102 invalid compression level,
+//   900103 Extra data is too large,
+//   900104 non-Latin-1 header string.
+//   Reserved: 900105-900109.
+//   (Continuing the sequence after flate: panic 77473-77476 live,
+//   77477-77482 reserved; target ids 900090-900093 live, 900094-900099
+//   reserved.)
+//
+// Counts: see MANIFEST-compress_gzip.md.
+
+@import "sa_std/vec.sa";
+
+// ---------- level constants (copied from flate, as Go does) ----------
+
+const GO_GZIP_NO_COMPRESSION: i64 = 0;
+const GO_GZIP_BEST_SPEED: i64 = 1;
+const GO_GZIP_BEST_COMPRESSION: i64 = 9;
+const GO_GZIP_DEFAULT_COMPRESSION: i64 = -1;
+const GO_GZIP_HUFFMAN_ONLY: i64 = -2;
+
+// ---------- gzip format constants (RFC 1952) ----------
+
+const GO_GZIP_ID1: u8 = 31;
+const GO_GZIP_ID2: u8 = 139;
+const GO_GZIP_DEFLATE: u8 = 8;
+const GO_GZIP_FLAG_TEXT: u64 = 1;
+const GO_GZIP_FLAG_HDR_CRC: u64 = 2;
+const GO_GZIP_FLAG_EXTRA: u64 = 4;
+const GO_GZIP_FLAG_NAME: u64 = 8;
+const GO_GZIP_FLAG_COMMENT: u64 = 16;
+const GO_GZIP_OS_UNKNOWN: u8 = 255;
+const GO_GZIP_MAX_EXTRA: i64 = 65535;
+const GO_GZIP_MAX_HEADER_STRING: i64 = 512;
+
+// ---------- structs ----------
+
+struct GosGzipHeader {
+    comment: Vec<u8>,
+    extra: Vec<u8>,
+    mod_time: GoTime,
+    name: Vec<u8>,
+    os: u8,
+}
+
+struct GosGzipWriter {
+    header: GosGzipHeader,
+    level: i64,
+    wrote_header: bool,
+    closed: bool,
+    out: Vec<u8>,
+    compressor: GosFlateWriter,
+    has_compressor: bool,
+    flate_mark: i64,
+    digest: u64,
+    size: u64,
+    tab: Vec<u64>,
+    err: ptr,
+}
+
+struct GosGzipWriterResult {
+    w: GosGzipWriter,
+    err: ptr,
+}
+
+struct GosGzipReader {
+    header: GosGzipHeader,
+    src: Vec<u8>,
+    pos: i64,
+    decompressor: GosFlateReader,
+    has_decompressor: bool,
+    deflate_start: i64,
+    digest: u64,
+    size: u64,
+    tab: Vec<u64>,
+    err: ptr,
+    multistream: bool,
+}
+
+struct GosGzipReaderResult {
+    r: GosGzipReader,
+    err: ptr,
+}
+
+struct GosGzipHeaderResult {
+    hdr: GosGzipHeader,
+    err: ptr,
+}
+
+struct GosGzipByteResult {
+    b: u8,
+    err: ptr,
+}
+
+// ---------- predicates ----------
+
+fn __go_gzip_is_nil(e: ptr) -> bool {
+    return e == go_errors_nil();
+}
+
+fn __go_gzip_is_eof(e: ptr) -> bool {
+    return go_errors_is(e, go_io_eof());
+}
+
+// noEOF converts io.EOF to io.ErrUnexpectedEOF.
+fn __go_gzip_no_eof(err: ptr) -> ptr {
+    if go_errors_is(err, go_io_eof()) {
+        return go_io_err_unexpected_eof();
+    };
+    return err;
+}
+
+// ---------- little-endian helpers ----------
+
+fn __go_gzip_le_u16(b: &Vec<u8>, off: i64) -> u64 {
+    return (b[off] as u64) | ((b[off + 1] as u64) << 8);
+}
+
+fn __go_gzip_le_u32(b: &Vec<u8>, off: i64) -> u64 {
+    return (b[off] as u64) | ((b[off + 1] as u64) << 8) | ((b[off + 2] as u64) << 16) | ((b[off + 3] as u64) << 24);
+}
+
+fn __go_gzip_put_u16(dst: &Vec<u8>, v: u64) -> void {
+    dst.push((v & (255 as u64)) as u8);
+    dst.push(((v >> 8) & (255 as u64)) as u8);
+}
+
+fn __go_gzip_put_u32(dst: &Vec<u8>, v: u64) -> void {
+    dst.push((v & (255 as u64)) as u8);
+    dst.push(((v >> 8) & (255 as u64)) as u8);
+    dst.push(((v >> 16) & (255 as u64)) as u8);
+    dst.push(((v >> 24) & (255 as u64)) as u8);
+}
+
+// ---------- Vec<u8> helpers ----------
+
+fn __go_gzip_vec_slice_u8(v: &Vec<u8>, lo: i64, hi: i64) -> Vec<u8> {
+    let out = Vec::new();
+    let i = lo;
+    while i < hi {
+        out.push(v[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn __go_gzip_vec_append(dst: &Vec<u8>, src: &Vec<u8>) -> void {
+    let i = 0;
+    while i < len(src) {
+        dst.push(src[i]);
+        i = i + 1;
+    }
+}
+
+fn __go_gzip_vec_eq(a: &Vec<u8>, b: &Vec<u8>) -> bool {
+    if len(a) != len(b) {
+        return false;
+    };
+    let i = 0;
+    while i < len(a) {
+        if a[i] != b[i] {
+            return false;
+        };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn __go_gzip_empty_header() -> GosGzipHeader {
+    return GosGzipHeader { comment: Vec::new(), extra: Vec::new(), mod_time: go_time_unix(0, 0), name: Vec::new(), os: 0 };
+}
+
+// ---------- errors ----------
+
+// "gzip: invalid checksum" (target 900100).
+fn __go_gzip_err_checksum() -> ptr {
+    let msg = Vec::new();
+    msg.push(103u8); msg.push(122u8); msg.push(105u8); msg.push(112u8); msg.push(58u8); msg.push(32u8); msg.push(105u8); msg.push(110u8);
+    msg.push(118u8); msg.push(97u8); msg.push(108u8); msg.push(105u8); msg.push(100u8); msg.push(32u8); msg.push(99u8); msg.push(104u8);
+    msg.push(101u8); msg.push(99u8); msg.push(107u8); msg.push(115u8); msg.push(117u8); msg.push(109u8);
+    return go_errors_new_with_id(msg, (900100 as i64));
+}
+
+// "gzip: invalid header" (target 900101).
+fn __go_gzip_err_header() -> ptr {
+    let msg = Vec::new();
+    msg.push(103u8); msg.push(122u8); msg.push(105u8); msg.push(112u8); msg.push(58u8); msg.push(32u8); msg.push(105u8); msg.push(110u8);
+    msg.push(118u8); msg.push(97u8); msg.push(108u8); msg.push(105u8); msg.push(100u8); msg.push(32u8); msg.push(104u8); msg.push(101u8);
+    msg.push(97u8); msg.push(100u8); msg.push(101u8); msg.push(114u8);
+    return go_errors_new_with_id(msg, (900101 as i64));
+}
+
+// "gzip: invalid compression level: <level>" (target 900102).
+fn __go_gzip_err_level(level: i64) -> ptr {
+    let msg = Vec::new();
+    msg.push(103u8); msg.push(122u8); msg.push(105u8); msg.push(112u8); msg.push(58u8); msg.push(32u8); msg.push(105u8); msg.push(110u8);
+    msg.push(118u8); msg.push(97u8); msg.push(108u8); msg.push(105u8); msg.push(100u8); msg.push(32u8); msg.push(99u8); msg.push(111u8);
+    msg.push(109u8); msg.push(112u8); msg.push(114u8); msg.push(101u8); msg.push(115u8); msg.push(115u8); msg.push(105u8); msg.push(111u8);
+    msg.push(110u8); msg.push(32u8); msg.push(108u8); msg.push(101u8); msg.push(118u8); msg.push(101u8); msg.push(108u8); msg.push(58u8);
+    msg.push(32u8);
+    let digits = go_strconv_itoa(level);
+    __go_gzip_vec_append(&msg, &digits);
+    return go_errors_new_with_id(msg, (900102 as i64));
+}
+
+// "gzip.Write: Extra data is too large" (target 900103).
+fn __go_gzip_err_extra_too_large() -> ptr {
+    let msg = Vec::new();
+    msg.push(103u8); msg.push(122u8); msg.push(105u8); msg.push(112u8); msg.push(46u8); msg.push(87u8); msg.push(114u8); msg.push(105u8);
+    msg.push(116u8); msg.push(101u8); msg.push(58u8); msg.push(32u8); msg.push(69u8); msg.push(120u8); msg.push(116u8); msg.push(114u8);
+    msg.push(97u8); msg.push(32u8); msg.push(100u8); msg.push(97u8); msg.push(116u8); msg.push(97u8); msg.push(32u8); msg.push(105u8);
+    msg.push(115u8); msg.push(32u8); msg.push(116u8); msg.push(111u8); msg.push(111u8); msg.push(32u8); msg.push(108u8); msg.push(97u8);
+    msg.push(114u8); msg.push(103u8); msg.push(101u8);
+    return go_errors_new_with_id(msg, (900103 as i64));
+}
+
+// "gzip.Write: non-Latin-1 header string" (target 900104).
+fn __go_gzip_err_non_latin1() -> ptr {
+    let msg = Vec::new();
+    msg.push(103u8); msg.push(122u8); msg.push(105u8); msg.push(112u8); msg.push(46u8); msg.push(87u8); msg.push(114u8); msg.push(105u8);
+    msg.push(116u8); msg.push(101u8); msg.push(58u8); msg.push(32u8); msg.push(110u8); msg.push(111u8); msg.push(110u8); msg.push(45u8);
+    msg.push(76u8); msg.push(97u8); msg.push(116u8); msg.push(105u8); msg.push(110u8); msg.push(45u8); msg.push(49u8); msg.push(32u8);
+    msg.push(104u8); msg.push(101u8); msg.push(97u8); msg.push(100u8); msg.push(101u8); msg.push(114u8); msg.push(32u8); msg.push(115u8);
+    msg.push(116u8); msg.push(114u8); msg.push(105u8); msg.push(110u8); msg.push(103u8);
+    return go_errors_new_with_id(msg, (900104 as i64));
+}
+
+// ---------- writer ----------
+
+// writeString writes s and a trailing NUL, rejecting any NUL inside s.
+// (A u8 cannot exceed 0xff, so the Latin-1 range check is vacuous;
+// the NUL check is what makes this a writer-side error, target
+// 900104.)
+fn __go_gzip_write_string(w: &GosGzipWriter, s: &Vec<u8>) -> ptr {
+    let i = 0;
+    while i < len(s) {
+        if s[i] == 0u8 {
+            return __go_gzip_err_non_latin1();
+        };
+        w.out.push(s[i]);
+        i = i + 1;
+    }
+    w.out.push(0u8);
+    return go_errors_nil();
+}
+
+// writeHeader builds the 10-byte fixed header plus the optional
+// fields, exactly in Go's order: ID1 ID2 CM FLG MTIME XFL OS, then
+// extra (length-prefixed), name, comment. Go's writer never sets the
+// FHCRC flag and never writes a header CRC (that flag is only read,
+// in gunzip.go); there is no header-CRC computation here. The XFL
+// byte is 2 for best compression, 4 for best speed, 0 otherwise
+// (Go's rule, gzip.go Write). No trailing dot is stripped from the
+// name and no name/comment size limit is applied: those are Go
+// writer-side behaviors that do not survive to the reader, and the
+// corpus header is the Go Header as written.
+fn __go_gzip_write_header(w: &GosGzipWriter) -> ptr {
+    let flg: u64 = 0;
+    if len(w.header.extra) > 0 {
+        flg = flg | GO_GZIP_FLAG_EXTRA;
+    };
+    if len(w.header.name) > 0 {
+        flg = flg | GO_GZIP_FLAG_NAME;
+    };
+    if len(w.header.comment) > 0 {
+        flg = flg | GO_GZIP_FLAG_COMMENT;
+    };
+    let os = w.header.os;
+    let mtime: u64 = 0;
+    let epoch = go_time_unix(0, 0);
+    if go_time_after(&w.header.mod_time, &epoch) {
+        mtime = go_time_unix_sec(&w.header.mod_time) as u64;
+    };
+    let xfl: u8 = 0;
+    if w.level == GO_GZIP_BEST_COMPRESSION {
+        xfl = 2;
+    } else if w.level == GO_GZIP_BEST_SPEED {
+        xfl = 4;
+    };
+    w.out.push(GO_GZIP_ID1);
+    w.out.push(GO_GZIP_ID2);
+    w.out.push(GO_GZIP_DEFLATE);
+    w.out.push(flg as u8);
+    __go_gzip_put_u32(&w.out, mtime);
+    w.out.push(xfl);
+    w.out.push(os);
+    if len(w.header.extra) > 0 {
+        let extra = __go_gzip_vec_slice_u8(&w.header.extra, 0, len(w.header.extra));
+        if len(extra) > GO_GZIP_MAX_EXTRA {
+            return __go_gzip_err_extra_too_large();
+        };
+        __go_gzip_put_u16(&w.out, len(extra) as u64);
+        __go_gzip_vec_append(&w.out, &extra);
+    };
+    if len(w.header.name) > 0 {
+        let name = __go_gzip_vec_slice_u8(&w.header.name, 0, len(w.header.name));
+        let err = __go_gzip_write_string(w, &name);
+        if !__go_gzip_is_nil(err) {
+            return err;
+        };
+    };
+    if len(w.header.comment) > 0 {
+        let comment = __go_gzip_vec_slice_u8(&w.header.comment, 0, len(w.header.comment));
+        let err = __go_gzip_write_string(w, &comment);
+        if !__go_gzip_is_nil(err) {
+            return err;
+        };
+    };
+    return go_errors_nil();
+}
+
+// drainFlate copies the flate compressor output written since the
+// last drain into w.out (w.out already holds the header bytes).
+fn __go_gzip_drain_flate(w: &GosGzipWriter) -> void {
+    let fw = go_flate_writer_bytes(&w.compressor);
+    let i = w.flate_mark;
+    while i < len(fw) {
+        w.out.push(fw[i]);
+        i = i + 1;
+    }
+    w.flate_mark = len(fw);
+}
+
+// gzip.NewWriter(): default compression, empty header (OS = 255,
+// unknown), fresh CRC table.
+fn go_gzip_new_writer() -> GosGzipWriterResult {
+    return go_gzip_new_writer_level(GO_GZIP_DEFAULT_COMPRESSION);
+}
+
+// gzip.NewWriterLevel(level): level must be -2..9 (Default, HuffmanOnly,
+// 0..9); anything else returns the level error.
+fn go_gzip_new_writer_level(level: i64) -> GosGzipWriterResult {
+    let tab = go_crc32_ieee_table();
+    let h = __go_gzip_empty_header();
+    h.os = GO_GZIP_OS_UNKNOWN;
+    if level < GO_GZIP_HUFFMAN_ONLY || level > GO_GZIP_BEST_COMPRESSION {
+        let w = GosGzipWriter { header: h, level: level, wrote_header: false, closed: false, out: Vec::new(), compressor: GosFlateWriter { d: __go_flate_new_compressor(), dict: Vec::new() }, has_compressor: false, flate_mark: 0, digest: 0, size: 0, tab: tab, err: go_errors_nil() };
+        return GosGzipWriterResult { w: w, err: __go_gzip_err_level(level) };
+    };
+    let w = GosGzipWriter { header: h, level: level, wrote_header: false, closed: false, out: Vec::new(), compressor: GosFlateWriter { d: __go_flate_new_compressor(), dict: Vec::new() }, has_compressor: false, flate_mark: 0, digest: 0, size: 0, tab: tab, err: go_errors_nil() };
+    return GosGzipWriterResult { w: w, err: go_errors_nil() };
+}
+
+// gzip.NewWriterLevel with a header (Go has no such constructor; the
+// corpus caller sets the header fields on the returned writer before
+// the first Write, exactly as Go callers set w.Header).
+// go_gzip_new_writer_header is a convenience: same as NewWriterLevel
+// but with the given header installed.
+fn go_gzip_new_writer_header(level: i64, h: &GosGzipHeader) -> GosGzipWriterResult {
+    let res = go_gzip_new_writer_level(level);
+    if !__go_gzip_is_nil(res.err) {
+        return res;
+    };
+    res.w.header = GosGzipHeader { comment: __go_gzip_vec_slice_u8(&h.comment, 0, len(h.comment)), extra: __go_gzip_vec_slice_u8(&h.extra, 0, len(h.extra)), mod_time: h.mod_time, name: __go_gzip_vec_slice_u8(&h.name, 0, len(h.name)), os: h.os };
+    return res;
+}
+
+// (*Writer).Write(p): writes the header on first use (lazily
+// creating the flate compressor), updates the digest and size, and
+// feeds the flate compressor. The flate bytes are drained into
+// w.out.
+fn go_gzip_writer_write(w: &GosGzipWriter, data: Vec<u8>) -> GoIoResult {
+    if !__go_gzip_is_nil(w.err) {
+        return GoIoResult { n: 0, err: w.err };
+    };
+    if w.closed {
+        return GoIoResult { n: 0, err: __go_gzip_err_closed() };
+    };
+    if !w.wrote_header {
+        let herr = __go_gzip_write_header(w);
+        if !__go_gzip_is_nil(herr) {
+            w.err = herr;
+            return GoIoResult { n: 0, err: w.err };
+        };
+        w.wrote_header = true;
+        let cres = go_flate_new_writer(w.level);
+        if !__go_gzip_is_nil(cres.err) {
+            w.err = cres.err;
+            return GoIoResult { n: 0, err: w.err };
+        };
+        w.compressor = cres.w;
+        w.has_compressor = true;
+        w.flate_mark = 0;
+    };
+    w.digest = go_crc32_update(w.digest, w.tab, data);
+    w.size = (w.size + (len(data) as u64)) & (4294967295 as u64);
+    let fw = go_flate_writer_write(&w.compressor, &data);
+    if !__go_gzip_is_nil(fw.err) {
+        w.err = fw.err;
+        return GoIoResult { n: fw.n, err: w.err };
+    };
+    __go_gzip_drain_flate(w);
+    return GoIoResult { n: len(data), err: go_errors_nil() };
+}
+
+// (*Writer).Flush: flushes the flate compressor (Sync flush) and
+// drains the new flate bytes into w.out.
+fn go_gzip_writer_flush(w: &GosGzipWriter) -> ptr {
+    if !__go_gzip_is_nil(w.err) {
+        return w.err;
+    };
+    if w.closed {
+        return go_errors_nil();
+    };
+    if !w.wrote_header {
+        let herr = __go_gzip_write_header(w);
+        if !__go_gzip_is_nil(herr) {
+            w.err = herr;
+            return w.err;
+        };
+        w.wrote_header = true;
+        let cres = go_flate_new_writer(w.level);
+        if !__go_gzip_is_nil(cres.err) {
+            w.err = cres.err;
+            return w.err;
+        };
+        w.compressor = cres.w;
+        w.has_compressor = true;
+        w.flate_mark = 0;
+    };
+    let ferr = go_flate_writer_flush(&w.compressor);
+    if !__go_gzip_is_nil(ferr) {
+        w.err = ferr;
+        return w.err;
+    };
+    __go_gzip_drain_flate(w);
+    return go_errors_nil();
+}
+
+// (*Writer).Close: closes the flate compressor, drains the remaining
+// flate bytes, then writes the 8-byte trailer (digest, size). A
+// writer that never wrote any data still emits a header + empty
+// deflate stream + trailer (Go's Close writes the header if needed).
+fn go_gzip_writer_close(w: &GosGzipWriter) -> ptr {
+    if !__go_gzip_is_nil(w.err) {
+        return w.err;
+    };
+    if w.closed {
+        return go_errors_nil();
+    };
+    if !w.wrote_header {
+        let herr = __go_gzip_write_header(w);
+        if !__go_gzip_is_nil(herr) {
+            w.err = herr;
+            return w.err;
+        };
+        w.wrote_header = true;
+        let cres = go_flate_new_writer(w.level);
+        if !__go_gzip_is_nil(cres.err) {
+            w.err = cres.err;
+            return w.err;
+        };
+        w.compressor = cres.w;
+        w.has_compressor = true;
+        w.flate_mark = 0;
+    };
+    let ferr = go_flate_writer_close(&w.compressor);
+    if !__go_gzip_is_nil(ferr) {
+        w.err = ferr;
+        return w.err;
+    };
+    __go_gzip_drain_flate(w);
+    __go_gzip_put_u32(&w.out, w.digest);
+    __go_gzip_put_u32(&w.out, w.size);
+    w.closed = true;
+    return go_errors_nil();
+}
+
+// (*Writer).Reset: clears the writer state (and output), keeps the
+// level, and reuses the flate compressor if one exists (Go's init
+// reuses it). The header is reset to empty (OS = 255).
+fn go_gzip_writer_reset(w: &GosGzipWriter) -> void {
+    let h = __go_gzip_empty_header();
+    h.os = GO_GZIP_OS_UNKNOWN;
+    w.header = h;
+    w.wrote_header = false;
+    w.closed = false;
+    w.out = Vec::new();
+    w.flate_mark = 0;
+    w.digest = 0;
+    w.size = 0;
+    w.err = go_errors_nil();
+    if w.has_compressor {
+        go_flate_writer_reset(&w.compressor);
+    };
+}
+
+// go_gzip_writer_bytes returns a copy of the complete gzip member
+// bytes written so far (header + deflate + trailer after Close).
+fn go_gzip_writer_bytes(w: &GosGzipWriter) -> Vec<u8> {
+    return __go_gzip_vec_slice_u8(&w.out, 0, len(w.out));
+}
+
+// writer closed error (the flate writer-closed error, target 900093).
+fn __go_gzip_err_closed() -> ptr {
+    return __go_flate_err_writer_closed();
+}
+
+// ---------- reader ----------
+
+// __go_gzip_new_reader_struct builds a reader over a copy of src; the
+// decompressor is a placeholder (an empty-input flate reader) until
+// readHeader creates or resets the real one.
+fn __go_gzip_new_reader_struct(src: &Vec<u8>) -> GosGzipReader {
+    let empty = Vec::new();
+    let dec = go_flate_new_reader(&empty);
+    return GosGzipReader {
+        header: __go_gzip_empty_header(),
+        src: __go_gzip_vec_slice_u8(src, 0, len(src)),
+        pos: 0,
+        decompressor: dec,
+        has_decompressor: false,
+        deflate_start: 0,
+        digest: 0,
+        size: 0,
+        tab: go_crc32_ieee_table(),
+        err: go_errors_nil(),
+        multistream: true,
+    };
+}
+
+// readByte reads one byte at r.pos (EOF when the input is exhausted).
+fn __go_gzip_read_byte(r: &GosGzipReader) -> GosGzipByteResult {
+    if r.pos >= (len(r.src) as i64) {
+        return GosGzipByteResult { b: 0u8, err: go_io_eof() };
+    };
+    let b = r.src[r.pos];
+    r.pos = r.pos + 1;
+    return GosGzipByteResult { b: b, err: go_errors_nil() };
+}
+
+// readFull reads exactly n bytes at r.pos: EOF when no bytes remain,
+// ErrUnexpectedEOF when only a prefix remains.
+fn __go_gzip_read_full(r: &GosGzipReader, n: i64) -> GoIoBytes {
+    let avail = (len(r.src) as i64) - r.pos;
+    if avail <= 0 {
+        return GoIoBytes { v: Vec::new(), err: go_io_eof() };
+    };
+    if avail < n {
+        return GoIoBytes { v: Vec::new(), err: go_io_err_unexpected_eof() };
+    };
+    let v = __go_gzip_vec_slice_u8(&r.src, r.pos, r.pos + n);
+    r.pos = r.pos + n;
+    return GoIoBytes { v: v, err: go_errors_nil() };
+}
+
+// readString reads a NUL-terminated string at r.pos (Latin-1 bytes,
+// returned without the NUL). At most 512 bytes are consumed; a
+// longer string or a truncated input returns ErrHeader / the read
+// error. The digest covers the string bytes INCLUDING the NUL.
+fn __go_gzip_read_string(r: &GosGzipReader) -> GoIoBytes {
+    let raw = Vec::new();
+    let i = 0;
+    while true {
+        if i >= 512 {
+            return GoIoBytes { v: Vec::new(), err: __go_gzip_err_header() };
+        };
+        let br = __go_gzip_read_byte(r);
+        if !__go_gzip_is_nil(br.err) {
+            return GoIoBytes { v: Vec::new(), err: br.err };
+        };
+        raw.push(br.b);
+        if br.b == 0u8 {
+            let dc = __go_gzip_vec_slice_u8(&raw, 0, len(raw));
+            r.digest = go_crc32_update(r.digest, r.tab, dc);
+            return GoIoBytes { v: __go_gzip_vec_slice_u8(&raw, 0, len(raw) - 1), err: go_errors_nil() };
+        };
+        i = i + 1;
+    }
+    return GoIoBytes { v: Vec::new(), err: go_errors_nil() };
+}
+
+// readHeader reads one gzip member header at r.pos (RFC 1952 2.3.1).
+// The 10-byte fixed header is read first (a short read returns the
+// error as-is, so EOF on empty input stays EOF); then extra, name,
+// comment and the optional header CRC in order, each digest-covered.
+// The header digest is reset to 0 before the decompressor is created
+// or reset on the deflate slice starting at r.pos.
+fn __go_gzip_read_header(r: &GosGzipReader) -> GosGzipHeaderResult {
+    let h = __go_gzip_empty_header();
+    let bres = __go_gzip_read_full(r, 10);
+    if !__go_gzip_is_nil(bres.err) {
+        return GosGzipHeaderResult { hdr: h, err: bres.err };
+    };
+    let b = bres.v;
+    if b[0] != GO_GZIP_ID1 || b[1] != GO_GZIP_ID2 || b[2] != GO_GZIP_DEFLATE {
+        return GosGzipHeaderResult { hdr: h, err: __go_gzip_err_header() };
+    };
+    let flg = b[3] as u64;
+    let t = __go_gzip_le_u32(&b, 4) as i64;
+    if t > 0 {
+        h.mod_time = go_time_unix(t, 0);
+    };
+    h.os = b[9];
+    r.digest = go_crc32_checksum_ieee(b);
+    if (flg & GO_GZIP_FLAG_EXTRA) != (0 as u64) {
+        let lb = __go_gzip_read_full(r, 2);
+        if !__go_gzip_is_nil(lb.err) {
+            return GosGzipHeaderResult { hdr: h, err: __go_gzip_no_eof(lb.err) };
+        };
+        let xlen = __go_gzip_le_u16(&lb.v, 0) as i64;
+        let dc = __go_gzip_vec_slice_u8(&lb.v, 0, len(lb.v));
+        r.digest = go_crc32_update(r.digest, r.tab, dc);
+        let data = __go_gzip_read_full(r, xlen);
+        if !__go_gzip_is_nil(data.err) {
+            return GosGzipHeaderResult { hdr: h, err: __go_gzip_no_eof(data.err) };
+        };
+        let dc2 = __go_gzip_vec_slice_u8(&data.v, 0, len(data.v));
+        r.digest = go_crc32_update(r.digest, r.tab, dc2);
+        h.extra = data.v;
+    };
+    if (flg & GO_GZIP_FLAG_NAME) != (0 as u64) {
+        let s = __go_gzip_read_string(r);
+        if !__go_gzip_is_nil(s.err) {
+            return GosGzipHeaderResult { hdr: h, err: __go_gzip_no_eof(s.err) };
+        };
+        h.name = s.v;
+    };
+    if (flg & GO_GZIP_FLAG_COMMENT) != (0 as u64) {
+        let s = __go_gzip_read_string(r);
+        if !__go_gzip_is_nil(s.err) {
+            return GosGzipHeaderResult { hdr: h, err: __go_gzip_no_eof(s.err) };
+        };
+        h.comment = s.v;
+    };
+    if (flg & GO_GZIP_FLAG_HDR_CRC) != (0 as u64) {
+        let fb = __go_gzip_read_full(r, 2);
+        if !__go_gzip_is_nil(fb.err) {
+            return GosGzipHeaderResult { hdr: h, err: __go_gzip_no_eof(fb.err) };
+        };
+        let want = __go_gzip_le_u16(&fb.v, 0);
+        if want != (r.digest & (65535 as u64)) {
+            return GosGzipHeaderResult { hdr: h, err: __go_gzip_err_header() };
+        };
+    };
+    r.digest = 0;
+    r.size = 0;
+    r.deflate_start = r.pos;
+    let empty_dict = Vec::new();
+    if !r.has_decompressor {
+        let rest = __go_gzip_vec_slice_u8(&r.src, r.deflate_start, len(r.src));
+        r.decompressor = go_flate_new_reader(&rest);
+        r.has_decompressor = true;
+    } else {
+        let rest = __go_gzip_vec_slice_u8(&r.src, r.deflate_start, len(r.src));
+        go_flate_reader_reset(&r.decompressor, &rest, &empty_dict);
+    };
+    return GosGzipHeaderResult { hdr: h, err: go_errors_nil() };
+}
+
+// checkTrailer reads the 8-byte trailer at deflate_start +
+// decompressor.pos (the flate bit reader pulls bytes on demand only,
+// so pos is exactly the end of the deflate stream) and compares the
+// stored digest and size against the running values. A short trailer
+// is ErrUnexpectedEOF. On success it resets digest/size and advances
+// r.pos past the trailer.
+fn __go_gzip_check_trailer(r: &GosGzipReader) -> ptr {
+    let start = r.deflate_start + r.decompressor.pos;
+    let avail = (len(r.src) as i64) - start;
+    if avail < 8 {
+        return go_io_err_unexpected_eof();
+    };
+    let tb = __go_gzip_vec_slice_u8(&r.src, start, start + 8);
+    let digest = __go_gzip_le_u32(&tb, 0);
+    let size = __go_gzip_le_u32(&tb, 4);
+    if digest != r.digest || size != r.size {
+        return __go_gzip_err_checksum();
+    };
+    r.digest = 0;
+    r.size = 0;
+    r.pos = start + 8;
+    return go_errors_nil();
+}
+
+// gzip.NewReader(data): reads the first member header. An empty input
+// returns EOF; a bad magic returns ErrHeader.
+fn go_gzip_new_reader(src: &Vec<u8>) -> GosGzipReaderResult {
+    let r = __go_gzip_new_reader_struct(src);
+    let err = go_gzip_reader_reset(&r, src);
+    return GosGzipReaderResult { r: r, err: err };
+}
+
+// (*Reader).Reset: discards the reader state (keeping the flate
+// decompressor struct, as Go does), re-enables multistream, and reads
+// the first member header from src.
+fn go_gzip_reader_reset(r: &GosGzipReader, src: &Vec<u8>) -> ptr {
+    r.header = __go_gzip_empty_header();
+    r.src = __go_gzip_vec_slice_u8(src, 0, len(src));
+    r.pos = 0;
+    r.deflate_start = 0;
+    r.digest = 0;
+    r.size = 0;
+    r.err = go_errors_nil();
+    r.multistream = true;
+    let hr = __go_gzip_read_header(r);
+    if !__go_gzip_is_nil(hr.err) {
+        r.err = hr.err;
+        return r.err;
+    };
+    r.header = hr.hdr;
+    return go_errors_nil();
+}
+
+// (*Reader).Multistream controls whether concatenated members are
+// read as one stream (default true).
+fn go_gzip_reader_multistream(r: &GosGzipReader, ok: bool) -> void {
+    r.multistream = ok;
+}
+
+// (*Reader).Read(buf, off, n): mirrors Go's Read loop. The flate
+// bytes just read are digest/size-updated; when the flate reader
+// reports EOF the trailer is checked, and (if multistream) the next
+// member header is read and the loop continues. Only the first
+// member's header is recorded in r.header; later members' headers
+// are read and discarded, exactly as in Go.
+fn go_gzip_reader_read(r: &GosGzipReader, buf: &Vec<u8>, off: i64, n: i64) -> GoIoResult {
+    if !__go_gzip_is_nil(r.err) {
+        return GoIoResult { n: 0, err: r.err };
+    };
+    let total = 0;
+    while total == 0 {
+        let rr = go_flate_reader_read(&r.decompressor, buf, off + total, n - total);
+        total = total + rr.n;
+        let got = __go_gzip_vec_slice_u8(buf, off + total - rr.n, off + total);
+        r.digest = go_crc32_update(r.digest, r.tab, got);
+        r.size = (r.size + (rr.n as u64)) & (4294967295 as u64);
+        if !__go_gzip_is_eof(rr.err) {
+            return GoIoResult { n: total, err: rr.err };
+        };
+        let terr = __go_gzip_check_trailer(r);
+        if !__go_gzip_is_nil(terr) {
+            r.err = terr;
+            return GoIoResult { n: total, err: r.err };
+        };
+        if !r.multistream {
+            r.err = go_io_eof();
+            return GoIoResult { n: total, err: go_io_eof() };
+        };
+        r.err = go_errors_nil();
+        let hr = __go_gzip_read_header(r);
+        if !__go_gzip_is_nil(hr.err) {
+            r.err = hr.err;
+            return GoIoResult { n: total, err: r.err };
+        };
+    }
+    return GoIoResult { n: total, err: go_errors_nil() };
+}
+
+// (*Reader).Close closes the flate decompressor (nil when the reader
+// never got a decompressor, e.g. NewReader failed on the header).
+fn go_gzip_reader_close(r: &GosGzipReader) -> ptr {
+    if !r.has_decompressor {
+        return go_errors_nil();
+    };
+    return go_flate_reader_close(&r.decompressor);
+}
+
+// ---------- demo ----------
+
+// "gzip demo: mismatch" (plain error, no target id).
+fn __go_gzip_demo_mismatch_err() -> ptr {
+    let msg = Vec::new();
+    msg.push(103u8); msg.push(122u8); msg.push(105u8); msg.push(112u8); msg.push(32u8); msg.push(100u8); msg.push(101u8); msg.push(109u8);
+    msg.push(111u8); msg.push(58u8); msg.push(32u8); msg.push(109u8); msg.push(105u8); msg.push(115u8); msg.push(109u8); msg.push(97u8);
+    msg.push(116u8); msg.push(99u8); msg.push(104u8);
+    return go_errors_new(msg);
+}
+
+fn __go_gzip_demo_name() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(116u8); v.push(101u8); v.push(115u8); v.push(116u8); v.push(46u8); v.push(116u8); v.push(120u8); v.push(116u8);
+    return v;
+}
+
+fn __go_gzip_demo_comment() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(104u8); v.push(101u8); v.push(108u8); v.push(108u8); v.push(111u8); v.push(32u8); v.push(103u8); v.push(122u8);
+    v.push(105u8); v.push(112u8);
+    return v;
+}
+
+// go_gzip_demo_roundtrip compresses 1456 bytes at level 6 with a full
+// header (name, comment, extra, ModTime), verifies the emitted header
+// bytes, decompresses and compares byte for byte, then repeats the
+// roundtrip over two concatenated members (multistream) and checks
+// four error paths (bad magic, corrupt trailer, bad level, empty
+// input). Check-verified only, not executed (build-exe is blocked by
+// (lxxii)/(lxxiii)). Returns the total verified byte count on
+// success.
+fn go_gzip_demo_roundtrip() -> GoIoResult {
+    let data = Vec::new();
+    let i = 0;
+    while i < 400 {
+        data.push(97u8); data.push(98u8); data.push(99u8);
+        i = i + 1;
+    }
+    let j = 0;
+    while j < 256 {
+        data.push(j as u8);
+        j = j + 1;
+    }
+    let hdr = __go_gzip_empty_header();
+    hdr.name = __go_gzip_demo_name();
+    hdr.comment = __go_gzip_demo_comment();
+    let extra = Vec::new();
+    extra.push(1u8); extra.push(2u8); extra.push(3u8);
+    hdr.extra = extra;
+    hdr.mod_time = go_time_unix(1700000000, 0);
+    hdr.os = 255;
+    let wr = go_gzip_new_writer_header(6, &hdr);
+    if !__go_gzip_is_nil(wr.err) {
+        return GoIoResult { n: 0, err: wr.err };
+    };
+    let c1 = __go_gzip_vec_slice_u8(&data, 0, 1000);
+    let w1 = go_gzip_writer_write(&wr.w, c1);
+    if !__go_gzip_is_nil(w1.err) {
+        return GoIoResult { n: 0, err: w1.err };
+    };
+    if w1.n != 1000 {
+        return GoIoResult { n: 0, err: __go_gzip_demo_mismatch_err() };
+    };
+    let c2 = __go_gzip_vec_slice_u8(&data, 1000, len(data));
+    let w2 = go_gzip_writer_write(&wr.w, c2);
+    if !__go_gzip_is_nil(w2.err) {
+        return GoIoResult { n: 0, err: w2.err };
+    };
+    if w2.n != 456 {
+        return GoIoResult { n: 0, err: __go_gzip_demo_mismatch_err() };
+    };
+    let ferr = go_gzip_writer_flush(&wr.w);
+    if !__go_gzip_is_nil(ferr) {
+        return GoIoResult { n: 0, err: ferr };
+    };
+    let cerr = go_gzip_writer_close(&wr.w);
+    if !__go_gzip_is_nil(cerr) {
+        return GoIoResult { n: 0, err: cerr };
+    };
+    let gz = go_gzip_writer_bytes(&wr.w);
+    if len(gz) <= 10 {
+        return GoIoResult { n: 0, err: __go_gzip_demo_mismatch_err() };
+    };
+    if gz[0] != 31u8 || gz[1] != 139u8 || gz[2] != 8u8 || gz[3] != 28u8 {
+        return GoIoResult { n: 0, err: __go_gzip_demo_mismatch_err() };
+    };
+    if __go_gzip_le_u32(&gz, 4) != (1700000000 as u64) {
+        return GoIoResult { n: 0, err: __go_gzip_demo_mismatch_err() };
+    };
+    if gz[8] != 0u8 || gz[9] != 255u8 {
+        return GoIoResult { n: 0, err: __go_gzip_demo_mismatch_err() };
+    };
+    let rd = go_gzip_new_reader(&gz);
+    if !__go_gzip_is_nil(rd.err) {
+        return GoIoResult { n: 0, err: rd.err };
+    };
+    let want_name = __go_gzip_demo_name();
+    if !__go_gzip_vec_eq(&rd.r.header.name, &want_name) {
+        return GoIoResult { n: 0, err: __go_gzip_demo_mismatch_err() };
+    };
+    let want_comment = __go_gzip_demo_comment();
+    if !__go_gzip_vec_eq(&rd.r.header.comment, &want_comment) {
+        return GoIoResult { n: 0, err: __go_gzip_demo_mismatch_err() };
+    };
+    let want_extra = Vec::new();
+    want_extra.push(1u8); want_extra.push(2u8); want_extra.push(3u8);
+    if !__go_gzip_vec_eq(&rd.r.header.extra, &want_extra) {
+        return GoIoResult { n: 0, err: __go_gzip_demo_mismatch_err() };
+    };
+    if go_time_unix_sec(&rd.r.header.mod_time) != 1700000000 {
+        return GoIoResult { n: 0, err: __go_gzip_demo_mismatch_err() };
+    };
+    if rd.r.header.os != 255u8 {
+        return GoIoResult { n: 0, err: __go_gzip_demo_mismatch_err() };
+    };
+    let scratch = Vec::new();
+    let k = 0;
+    while k < 512 {
+        scratch.push(0u8);
+        k = k + 1;
+    }
+    let out = Vec::new();
+    let total = 0;
+    while true {
+        let rr = go_gzip_reader_read(&rd.r, &scratch, 0, 512);
+        let m = 0;
+        while m < rr.n {
+            out.push(scratch[m]);
+            m = m + 1;
+        }
+        total = total + rr.n;
+        if __go_gzip_is_eof(rr.err) {
+            break;
+        };
+        if !__go_gzip_is_nil(rr.err) {
+            return GoIoResult { n: total, err: rr.err };
+        };
+    }
+    if total != 1456 {
+        return GoIoResult { n: 0, err: __go_gzip_demo_mismatch_err() };
+    };
+    if !__go_gzip_vec_eq(&out, &data) {
+        return GoIoResult { n: 0, err: __go_gzip_demo_mismatch_err() };
+    };
+    let pat = Vec::new();
+    pat.push(115u8); pat.push(101u8); pat.push(99u8); pat.push(111u8); pat.push(110u8); pat.push(100u8); pat.push(45u8); pat.push(115u8);
+    pat.push(116u8); pat.push(114u8); pat.push(101u8); pat.push(97u8); pat.push(109u8); pat.push(33u8);
+    let data2 = Vec::new();
+    let q = 0;
+    while q < 10 {
+        __go_gzip_vec_append(&data2, &pat);
+        q = q + 1;
+    }
+    let wr2 = go_gzip_new_writer_level(1);
+    if !__go_gzip_is_nil(wr2.err) {
+        return GoIoResult { n: 0, err: wr2.err };
+    };
+    let d2c = __go_gzip_vec_slice_u8(&data2, 0, len(data2));
+    let w2b = go_gzip_writer_write(&wr2.w, d2c);
+    if !__go_gzip_is_nil(w2b.err) {
+        return GoIoResult { n: 0, err: w2b.err };
+    };
+    if w2b.n != 140 {
+        return GoIoResult { n: 0, err: __go_gzip_demo_mismatch_err() };
+    };
+    let cerr2 = go_gzip_writer_close(&wr2.w);
+    if !__go_gzip_is_nil(cerr2) {
+        return GoIoResult { n: 0, err: cerr2 };
+    };
+    let gz2 = go_gzip_writer_bytes(&wr2.w);
+    let both = Vec::new();
+    __go_gzip_vec_append(&both, &gz);
+    __go_gzip_vec_append(&both, &gz2);
+    let rd2 = go_gzip_new_reader(&both);
+    if !__go_gzip_is_nil(rd2.err) {
+        return GoIoResult { n: 0, err: rd2.err };
+    };
+    let out2 = Vec::new();
+    let total2 = 0;
+    while true {
+        let rr = go_gzip_reader_read(&rd2.r, &scratch, 0, 512);
+        let m = 0;
+        while m < rr.n {
+            out2.push(scratch[m]);
+            m = m + 1;
+        }
+        total2 = total2 + rr.n;
+        if __go_gzip_is_eof(rr.err) {
+            break;
+        };
+        if !__go_gzip_is_nil(rr.err) {
+            return GoIoResult { n: total2, err: rr.err };
+        };
+    }
+    if total2 != 1596 {
+        return GoIoResult { n: 0, err: __go_gzip_demo_mismatch_err() };
+    };
+    let want2 = Vec::new();
+    __go_gzip_vec_append(&want2, &data);
+    __go_gzip_vec_append(&want2, &data2);
+    if !__go_gzip_vec_eq(&out2, &want2) {
+        return GoIoResult { n: 0, err: __go_gzip_demo_mismatch_err() };
+    };
+    let bad = __go_gzip_vec_slice_u8(&gz, 0, len(gz));
+    bad[0] = 0u8;
+    let brd = go_gzip_new_reader(&bad);
+    if !go_errors_is(brd.err, __go_gzip_err_header()) {
+        return GoIoResult { n: 0, err: __go_gzip_demo_mismatch_err() };
+    };
+    let bad2 = __go_gzip_vec_slice_u8(&gz, 0, len(gz));
+    let last = len(bad2) - 1;
+    if bad2[last] == 0u8 {
+        bad2[last] = 1u8;
+    } else {
+        bad2[last] = 0u8;
+    };
+    let crd = go_gzip_new_reader(&bad2);
+    if !__go_gzip_is_nil(crd.err) {
+        return GoIoResult { n: 0, err: crd.err };
+    };
+    while true {
+        let rr = go_gzip_reader_read(&crd.r, &scratch, 0, 512);
+        if !__go_gzip_is_nil(rr.err) {
+            if !go_errors_is(rr.err, __go_gzip_err_checksum()) {
+                return GoIoResult { n: 0, err: __go_gzip_demo_mismatch_err() };
+            };
+            break;
+        };
+    }
+    let lv = go_gzip_new_writer_level(99);
+    if !go_errors_is(lv.err, __go_gzip_err_level(99)) {
+        return GoIoResult { n: 0, err: __go_gzip_demo_mismatch_err() };
+    };
+    let empty = Vec::new();
+    let erd = go_gzip_new_reader(&empty);
+    if !go_errors_is(erd.err, go_io_eof()) {
+        return GoIoResult { n: 0, err: __go_gzip_demo_mismatch_err() };
+    };
+    return GoIoResult { n: 1596, err: go_errors_nil() };
+}
