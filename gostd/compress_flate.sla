@@ -1,0 +1,5007 @@
+// compress/flate.sla — Go 1.27.2 compress/flate ported to SLA.
+//
+// Oracle: box 25027 /usr/local/go/src/compress/flate (Go 1.27.2),
+// mirrored under workspace/task170-work/wave2-oracle/compress_flate/
+// (16 files). Splice position 32 in the task-170 corpus (after
+// splice31_bzip2.sla). This file is one compilation unit with the
+// corpus; it is not a standalone program.
+//
+// API map (Go -> SLA):
+//   flate.NewWriter(level)            -> go_flate_new_writer(level)
+//   flate.NewWriterDict(level, dict)  -> go_flate_new_writer_dict(level, dict)
+//   (*Writer).Write / Flush / Close   -> go_flate_writer_write / _flush / _close
+//   (*Writer).Reset                   -> go_flate_writer_reset (clears state
+//                                        and output; the output buffer is
+//                                        owned by the writer, see D1)
+//   flate.NewReader(data)             -> go_flate_new_reader(data)
+//   flate.NewReaderDict(data, dict)   -> go_flate_new_reader_dict(data, dict)
+//   (*Reader).Read / Close / Reset    -> go_flate_reader_read / _close / _reset
+//   go_flate_demo_roundtrip()         -> compress + decompress roundtrip check
+//
+// Model (same as the other wave-2 packages):
+//   - No streaming IO: the compressor accumulates compressed bytes in
+//     the writer (go_flate_writer_bytes); the decompressor reads from a
+//     supplied Vec<u8> (src + pos). No bufio, no io.Reader/Writer.
+//   - No globals: fixed Huffman tables are built per reader/writer
+//     (D: the Go sync.OnceValue caches are per-call builds here).
+//   - Errors are GosError handles via go_errors_new_with_id; the
+//     splice builder rewrites `ptr` to *GosError.
+//   - The zip package's Deflate (method 8) seam returning ErrAlgorithm
+//     is CLOSED by this package where the SLA text allows: a caller can
+//     now compress with go_flate_new_writer and decompress with
+//     go_flate_new_reader. The seam itself (zip calling flate) is a
+//     separate wiring step for the landing line, not part of this file.
+//
+// Divergences (D0-D12):
+//   D0: mFastLog2 (float32 bit trick, needs Float32bits) is replaced by
+//       go_math_log2 (exact). EstimatedBits values differ slightly from
+//       Go; the block-choice heuristic is unaffected in kind.
+//   D1: Writer.Reset takes no destination: the writer owns its output
+//       buffer, so Reset clears state and output (Go's Reset(dst)
+//       switches the underlying writer).
+//   D2: writeBlockHuff's 3-code unrolled loop and histogramSplit's
+//       4-way walk are plain loops; the emitted bit stream is identical.
+//   D3: levelInfo/leafCounts in bitCounts are Vecs (read-modify-write
+//       for struct entries); the algorithm is unchanged.
+//   D4: huffmanDecoder.links is a Vec<Vec<u64>> preallocated at init;
+//       Go's [][]uint32 is built lazily per link table.
+//   D5: tokens.tokens is a preallocated 65536-entry Vec<u64>; Go's is
+//       a [65536]token array. tokens.n is i64 (Go uint16).
+//   D6: The decompressor's step function pointers are an i64 mode
+//       field (0=nextBlock, 1=huffmanBlock, 2=copyData); the
+//       compressor's fill/step function pointers are i64 mode fields.
+//   D7: huffSym/moreBits return result structs (the Go versions return
+//       multiple values); the reader's b/nb are u64/i64 (Go uint32/uint).
+//   D8: The fast encoders L1-L6 share one struct GosFlateFastEnc
+//       (level field + four tables); Go has six distinct types behind
+//       the fastEnc interface.
+//   D9: ReadError/WriteError are not modelled (deprecated in Go, never
+//       returned); CorruptInputError / InternalError / invalid level /
+//       writer-closed are GosError values with target ids below.
+//   D10: deflatefast's bufferReset wraparound guard is kept verbatim;
+//        the table-clear path uses the level's table sizes.
+//   D11: sanity=false in huffmanDecoder.init: the six "impossible"
+//        panics are dead code and are omitted (recorded, not ported).
+//   D12: f.bits/f.codebits are Vec<i64> (Go *[316]int / *[19]int);
+//        readHuffman copies sub-ranges when calling decoder init.
+//
+// Panic codes claimed (corpus-wide free check 2026-11-28 22:27 CST):
+//   77473 maxBits too large (bitCounts), 77474 leafCounts mismatch
+//   (bitCounts), 77475 invalid level (newFastEnc), 77476 unexpected
+//   buffer size (fastGen.addBlock). Reserved: 77477-77482.
+// Error target ids claimed (same free check):
+//   900090 CorruptInputError, 900091 InternalError,
+//   900092 invalid compression level, 900093 writer closed.
+//   Reserved: 900094-900099.
+//
+// Probes (box 25027, canonical sa, fresh 603232ac plugin, all rc=0):
+//   flate_probe.sla: variable shifts, big-u64 from halves, f64,
+//     Vec<Vec<u64>>, struct swap, div/mod. flate_probe2.sla:
+//     &field args, nested struct literals, else-if, Vec::new fields.
+//     flate_probe3.sla: u64<->i64 casts, u64 Vec index.
+//   Finding: a u64 literal above i64::MAX does NOT parse; prime8bytes
+//     is built from hi/lo halves (see __go_flate_prime8bytes).
+//
+// Counts: see MANIFEST-compress_flate.md.
+
+@import "sa_std/vec.sa";
+
+// ---------- level constants ----------
+
+const GO_FLATE_NO_COMPRESSION: i64 = 0;
+const GO_FLATE_BEST_SPEED: i64 = 1;
+const GO_FLATE_BEST_COMPRESSION: i64 = 9;
+const GO_FLATE_DEFAULT_COMPRESSION: i64 = -1;
+const GO_FLATE_HUFFMAN_ONLY: i64 = -2;
+
+// ---------- deflate constants ----------
+
+const GO_FLATE_LOG_WINDOW_SIZE: i64 = 15;
+const GO_FLATE_WINDOW_SIZE: i64 = 32768;
+const GO_FLATE_WINDOW_MASK: i64 = 32767;
+const GO_FLATE_MIN_MATCH_LENGTH: i64 = 4;
+const GO_FLATE_MAX_MATCH_LENGTH: i64 = 258;
+const GO_FLATE_MIN_OFFSET_SIZE: i64 = 1;
+const GO_FLATE_MAX_FLATE_BLOCK_TOKENS: i64 = 32768;
+const GO_FLATE_MAX_STORE_BLOCK_SIZE: i64 = 65535;
+const GO_FLATE_HASH_BITS: i64 = 17;
+const GO_FLATE_HASH_SIZE: i64 = 131072;
+const GO_FLATE_HASH_MASK: i64 = 131071;
+const GO_FLATE_MAX_HASH_OFFSET: i64 = 268435456;
+const GO_FLATE_SKIP_NEVER: i64 = 2147483647;
+
+// ---------- token constants ----------
+
+const GO_FLATE_LENGTH_SHIFT: i64 = 22;
+const GO_FLATE_OFFSET_MASK: u64 = 4194303;
+const GO_FLATE_TYPE_MASK: u64 = 3221225472;
+const GO_FLATE_MATCH_TYPE: u64 = 1073741824;
+const GO_FLATE_MATCH_OFFSET_ONLY_MASK: u64 = 65535;
+
+// ---------- huffman_bit_writer constants ----------
+
+const GO_FLATE_OFFSET_CODE_COUNT: i64 = 30;
+const GO_FLATE_END_BLOCK_MARKER: i64 = 256;
+const GO_FLATE_LENGTH_CODES_START: i64 = 257;
+const GO_FLATE_CODEGEN_CODE_COUNT: i64 = 19;
+const GO_FLATE_BAD_CODE: u64 = 255;
+const GO_FLATE_MAX_PREDEFINED_TOKENS: i64 = 250;
+const GO_FLATE_BUFFER_FLUSH_SIZE: i64 = 246;
+const GO_FLATE_LENGTH_EXTRA_BITS_MIN_CODE: i64 = 8;
+const GO_FLATE_OFFSET_EXTRA_BITS_MIN_CODE: i64 = 4;
+
+// ---------- huffman_code constants ----------
+
+const GO_FLATE_MAX_BITS_LIMIT: i64 = 16;
+const GO_FLATE_LITERAL_COUNT: i64 = 286;
+
+// ---------- inflate constants ----------
+
+const GO_FLATE_MAX_CODE_LEN: i64 = 16;
+const GO_FLATE_MAX_NUM_LIT: i64 = 286;
+const GO_FLATE_MAX_NUM_DIST: i64 = 30;
+const GO_FLATE_NUM_CODES: i64 = 19;
+const GO_FLATE_HUFFMAN_CHUNK_BITS: i64 = 9;
+const GO_FLATE_HUFFMAN_NUM_CHUNKS: i64 = 512;
+const GO_FLATE_HUFFMAN_COUNT_MASK: u64 = 15;
+const GO_FLATE_HUFFMAN_VALUE_SHIFT: u64 = 4;
+
+// ---------- deflatefast constants ----------
+
+const GO_FLATE_TABLE_BITS: i64 = 15;
+const GO_FLATE_TABLE_SIZE: i64 = 32768;
+const GO_FLATE_HASH_LONG_BYTES: i64 = 7;
+const GO_FLATE_BASE_MATCH_OFFSET: i64 = 1;
+const GO_FLATE_BASE_MATCH_LENGTH: i64 = 3;
+const GO_FLATE_MAX_MATCH_OFFSET: i64 = 32768;
+const GO_FLATE_ALLOC_HISTORY: i64 = 327675;
+const GO_FLATE_BUFFER_RESET: i64 = 2147090437;
+const GO_FLATE_L2_TABLE_BITS: i64 = 17;
+const GO_FLATE_L2_TABLE_SIZE: i64 = 131072;
+const GO_FLATE_L3_TABLE_BITS: i64 = 16;
+const GO_FLATE_L3_TABLE_SIZE: i64 = 65536;
+
+// ---------- hash primes ----------
+
+const GO_FLATE_PRIME3BYTES: u64 = 506832829;
+const GO_FLATE_PRIME4BYTES: u64 = 2654435761;
+const GO_FLATE_PRIME5BYTES: u64 = 889523592379;
+const GO_FLATE_PRIME6BYTES: u64 = 227718039650203;
+const GO_FLATE_PRIME7BYTES: u64 = 58295818150454627;
+
+// prime8bytes = 0xcf1bbcdcb7a56463 = 14923729446382167139, above i64::MAX,
+// so it cannot be a literal (probe: literal fails to parse). Built here
+// from 32-bit halves.
+fn __go_flate_prime8bytes() -> u64 {
+    let hi = (3474701532 as u64);
+    let lo = (3081069667 as u64);
+    return (hi << 32) | lo;
+}
+
+// ---------- tables (base tables are literals; derived tables are computed) ----------
+
+// lengthBase: length indicated by length code i + 257. 29 entries
+// (Go declares [32]uint8; entries 29..31 are zero and unused).
+fn __go_flate_length_base() -> Vec<u64> {
+    let t = Vec::new();
+    t.push(0u64); t.push(1u64); t.push(2u64); t.push(3u64); t.push(4u64);
+    t.push(5u64); t.push(6u64); t.push(7u64); t.push(8u64); t.push(10u64);
+    t.push(12u64); t.push(14u64); t.push(16u64); t.push(20u64); t.push(24u64);
+    t.push(28u64); t.push(32u64); t.push(40u64); t.push(48u64); t.push(56u64);
+    t.push(64u64); t.push(80u64); t.push(96u64); t.push(112u64); t.push(128u64);
+    t.push(160u64); t.push(192u64); t.push(224u64); t.push(255u64);
+    return t;
+}
+
+// lengthExtraBits: extra bits needed by length code i + 257. 29 entries.
+fn __go_flate_length_extra_bits() -> Vec<u64> {
+    let t = Vec::new();
+    t.push(0u64); t.push(0u64); t.push(0u64); t.push(0u64); t.push(0u64);
+    t.push(0u64); t.push(0u64); t.push(0u64); t.push(1u64); t.push(1u64);
+    t.push(1u64); t.push(1u64); t.push(2u64); t.push(2u64); t.push(2u64);
+    t.push(2u64); t.push(3u64); t.push(3u64); t.push(3u64); t.push(3u64);
+    t.push(4u64); t.push(4u64); t.push(4u64); t.push(4u64); t.push(5u64);
+    t.push(5u64); t.push(5u64); t.push(5u64); t.push(0u64);
+    return t;
+}
+
+// offsetExtraBits: extra bits for offset code i. 32 entries.
+fn __go_flate_offset_extra_bits() -> Vec<u64> {
+    let t = Vec::new();
+    t.push(0u64); t.push(0u64); t.push(0u64); t.push(0u64); t.push(1u64);
+    t.push(1u64); t.push(2u64); t.push(2u64); t.push(3u64); t.push(3u64);
+    t.push(4u64); t.push(4u64); t.push(5u64); t.push(5u64); t.push(6u64);
+    t.push(6u64); t.push(7u64); t.push(7u64); t.push(8u64); t.push(8u64);
+    t.push(9u64); t.push(9u64); t.push(10u64); t.push(10u64); t.push(11u64);
+    t.push(11u64); t.push(12u64); t.push(12u64); t.push(13u64); t.push(13u64);
+    t.push(14u64); t.push(14u64);
+    return t;
+}
+
+// offsetCombined: extra bits | (base << 8) per offset code. 32 entries;
+// the last two are 0 (Go: "Don't use extended window values").
+fn __go_flate_offset_combined() -> Vec<u64> {
+    let t = Vec::new();
+    t.push(0u64); t.push(0u64); t.push(0u64); t.push(0u64); t.push(1025u64);
+    t.push(1537u64); t.push(2050u64); t.push(3074u64); t.push(4099u64);
+    t.push(6147u64); t.push(8196u64); t.push(12292u64); t.push(16389u64);
+    t.push(24581u64); t.push(32774u64); t.push(49158u64); t.push(65543u64);
+    t.push(98311u64); t.push(131080u64); t.push(196616u64); t.push(262153u64);
+    t.push(393225u64); t.push(524296u64); t.push(786440u64); t.push(1048587u64);
+    t.push(1572875u64); t.push(2097164u64); t.push(3145732u64); t.push(4194317u64);
+    t.push(6291473u64); t.push(0u64); t.push(0u64);
+    return t;
+}
+
+// offsetBase: true offset base per code, from Go's genOffsetCombined
+// comment (offsetCombined's last two entries are zeroed, so the base
+// table is spelled out here). 32 entries.
+fn __go_flate_offset_base() -> Vec<u64> {
+    let t = Vec::new();
+    t.push(0u64); t.push(1u64); t.push(2u64); t.push(3u64); t.push(4u64);
+    t.push(6u64); t.push(8u64); t.push(12u64); t.push(16u64); t.push(24u64);
+    t.push(32u64); t.push(48u64); t.push(64u64); t.push(96u64); t.push(128u64);
+    t.push(192u64); t.push(256u64); t.push(384u64); t.push(512u64); t.push(768u64);
+    t.push(1024u64); t.push(1536u64); t.push(2048u64); t.push(3072u64);
+    t.push(4096u64); t.push(6144u64); t.push(8192u64); t.push(12288u64);
+    t.push(16384u64); t.push(24576u64); t.push(32768u64); t.push(49152u64);
+    return t;
+}
+
+// lengthCodes[i] = largest c in 0..28 with lengthBase[c] <= i.
+// Verified in Python against token.go: derived == Go table.
+fn __go_flate_length_codes() -> Vec<u64> {
+    let base = __go_flate_length_base();
+    let t = Vec::new();
+    let i = 0;
+    while i < 256 {
+        let c = 0;
+        let k = 0;
+        while k < 29 {
+            if base[k] <= (i as u64) {
+                c = k;
+            };
+            k = k + 1;
+        }
+        t.push(c as u64);
+        i = i + 1;
+    }
+    return t;
+}
+
+// lengthCodes1[i] = lengthCodes[i] + 1.
+fn __go_flate_length_codes1() -> Vec<u64> {
+    let lc = __go_flate_length_codes();
+    let t = Vec::new();
+    let i = 0;
+    while i < 256 {
+        t.push(lc[i] + 1u64);
+        i = i + 1;
+    }
+    return t;
+}
+
+// offsetCodes[i] = largest c in 0..31 with offsetBase[c] <= i.
+// Verified in Python against token.go: derived == Go table.
+fn __go_flate_offset_codes() -> Vec<u64> {
+    let base = __go_flate_offset_base();
+    let t = Vec::new();
+    let i = 0;
+    while i < 256 {
+        let c = 0;
+        let k = 0;
+        while k < 32 {
+            if base[k] <= (i as u64) {
+                c = k;
+            };
+            k = k + 1;
+        }
+        t.push(c as u64);
+        i = i + 1;
+    }
+    return t;
+}
+
+// offsetCodes14[i] = offsetCodes[i] + 14.
+fn __go_flate_offset_codes14() -> Vec<u64> {
+    let oc = __go_flate_offset_codes();
+    let t = Vec::new();
+    let i = 0;
+    while i < 256 {
+        t.push(oc[i] + 14u64);
+        i = i + 1;
+    }
+    return t;
+}
+
+// codegenOrder / codeOrder: the order codegen code sizes are written.
+fn __go_flate_codegen_order() -> Vec<u64> {
+    let t = Vec::new();
+    t.push(16u64); t.push(17u64); t.push(18u64); t.push(0u64); t.push(8u64);
+    t.push(7u64); t.push(9u64); t.push(6u64); t.push(10u64); t.push(5u64);
+    t.push(11u64); t.push(4u64); t.push(12u64); t.push(3u64); t.push(13u64);
+    t.push(2u64); t.push(14u64); t.push(1u64); t.push(15u64);
+    return t;
+}
+
+// ---------- structs ----------
+
+struct GosFlateLiteralNode {
+    literal: u64,
+    freq: u64,
+}
+
+struct GosFlateLevelInfo {
+    level: i64,
+    last_freq: i64,
+    next_char_freq: i64,
+    next_pair_freq: i64,
+    needed: i64,
+}
+
+struct GosFlateHuffmanEncoder {
+    codes: Vec<u64>,
+    bit_count: Vec<i64>,
+    freqcache: Vec<GosFlateLiteralNode>,
+}
+
+struct GosFlateTokens {
+    extra_hist: Vec<u64>,
+    off_hist: Vec<u64>,
+    lit_hist: Vec<u64>,
+    n_filled: i64,
+    n: i64,
+    tokens: Vec<u64>,
+}
+
+struct GosFlateHuffmanDecoder {
+    min: i64,
+    chunks: Vec<u64>,
+    links: Vec<Vec<u64>>,
+    link_mask: u64,
+}
+
+struct GosFlateDictDecoder {
+    hist: Vec<u8>,
+    wr_pos: i64,
+    rd_pos: i64,
+    full: bool,
+}
+
+struct GosFlateHuffSymResult {
+    v: i64,
+    b: u64,
+    nb: i64,
+    pos: i64,
+    roffset: i64,
+    err: ptr,
+}
+
+struct GosFlateMoreBitsResult {
+    b: u64,
+    nb: i64,
+    pos: i64,
+    roffset: i64,
+    err: ptr,
+}
+
+struct GosFlateBitState {
+    bits: u64,
+    nbits: i64,
+    nbytes: i64,
+}
+
+struct GosFlateNumPair {
+    a: i64,
+    b: i64,
+}
+
+struct GosFlateHuffmanBitWriter {
+    out: Vec<u8>,
+    bits: u64,
+    nbits: i64,
+    nbytes: i64,
+    wrote_huffman: bool,
+    literal_encoding: GosFlateHuffmanEncoder,
+    tmp_lit_encoding: GosFlateHuffmanEncoder,
+    offset_encoding: GosFlateHuffmanEncoder,
+    codegen_encoding: GosFlateHuffmanEncoder,
+    err: ptr,
+    prev_header: i64,
+    log_new_table_penalty: i64,
+    bytes: Vec<u8>,
+    literal_freq: Vec<u64>,
+    offset_freq: Vec<u64>,
+    codegen_freq: Vec<u64>,
+    codegen: Vec<u64>,
+}
+
+struct GosFlateFastGen {
+    hist: Vec<u8>,
+    cur: i64,
+}
+
+struct GosFlateFastEnc {
+    level: i64,
+    gen: GosFlateFastGen,
+    table: Vec<i64>,
+    table_prev: Vec<i64>,
+    b_table: Vec<i64>,
+    b_table_prev: Vec<i64>,
+}
+
+struct GosFlateAdvancedState {
+    length: i64,
+    offset: i64,
+    max_insert_index: i64,
+    chain_head: i64,
+    hash_offset: i64,
+    literal_counter: u64,
+    index: i64,
+    hash_match: Vec<u64>,
+    hash_head: Vec<i64>,
+    hash_prev: Vec<i64>,
+}
+
+struct GosFlateCompressor {
+    level: i64,
+    good: i64,
+    lazy: i64,
+    nice: i64,
+    chain: i64,
+    w: GosFlateHuffmanBitWriter,
+    fill_mode: i64,
+    step_mode: i64,
+    window: Vec<u8>,
+    window_end: i64,
+    block_start: i64,
+    err: ptr,
+    tokens: GosFlateTokens,
+    fast: GosFlateFastEnc,
+    has_fast: bool,
+    state: GosFlateAdvancedState,
+    has_state: bool,
+    has_h: bool,
+    h: GosFlateHuffmanEncoder,
+    sync: bool,
+    byte_available: bool,
+}
+
+struct GosFlateWriter {
+    d: GosFlateCompressor,
+    dict: Vec<u8>,
+}
+
+struct GosFlateWriterResult {
+    w: GosFlateWriter,
+    err: ptr,
+}
+
+struct GosFlateReader {
+    src: Vec<u8>,
+    pos: i64,
+    roffset: i64,
+    b: u64,
+    nb: i64,
+    h1: GosFlateHuffmanDecoder,
+    h2: GosFlateHuffmanDecoder,
+    fixed: GosFlateHuffmanDecoder,
+    bits: Vec<i64>,
+    codebits: Vec<i64>,
+    dict: GosFlateDictDecoder,
+    buf: Vec<u8>,
+    step: i64,
+    step_state: i64,
+    final: bool,
+    err: ptr,
+    to_read: Vec<u8>,
+    hl_sel: i64,
+    hd_sel: i64,
+    copy_len: i64,
+    copy_dist: i64,
+}
+
+// ---------- errors ----------
+
+// "flate: corrupt input before offset N" (target 900090).
+fn __go_flate_err_corrupt(offset: i64) -> ptr {
+    let m = Vec::new();
+    m.push(102u8); m.push(108u8); m.push(97u8); m.push(116u8); m.push(101u8);
+    m.push(58u8); m.push(32u8); m.push(99u8); m.push(111u8); m.push(114u8);
+    m.push(114u8); m.push(117u8); m.push(112u8); m.push(116u8); m.push(32u8);
+    m.push(105u8); m.push(110u8); m.push(112u8); m.push(117u8); m.push(116u8);
+    m.push(32u8); m.push(98u8); m.push(101u8); m.push(102u8); m.push(111u8);
+    m.push(114u8); m.push(101u8); m.push(32u8); m.push(111u8); m.push(102u8);
+    m.push(102u8); m.push(115u8); m.push(101u8); m.push(116u8); m.push(32u8);
+    let num = go_strconv_format_int(offset, 10);
+    let i = 0;
+    while i < len(num) {
+        m.push(num[i]);
+        i = i + 1;
+    }
+    return go_errors_new_with_id(m, 900090);
+}
+
+// "flate: internal error: " + msg (target 900091).
+fn __go_flate_err_internal(msg: Vec<u8>) -> ptr {
+    let m = Vec::new();
+    m.push(102u8); m.push(108u8); m.push(97u8); m.push(116u8); m.push(101u8);
+    m.push(58u8); m.push(32u8); m.push(105u8); m.push(110u8); m.push(116u8);
+    m.push(101u8); m.push(114u8); m.push(110u8); m.push(97u8); m.push(108u8);
+    m.push(32u8); m.push(101u8); m.push(114u8); m.push(114u8); m.push(111u8);
+    m.push(114u8); m.push(58u8); m.push(32u8);
+    let i = 0;
+    while i < len(msg) {
+        m.push(msg[i]);
+        i = i + 1;
+    }
+    return go_errors_new_with_id(m, 900091);
+}
+
+fn __go_flate_err_internal_write_bytes() -> ptr {
+    let m = Vec::new();
+    m.push(119u8); m.push(114u8); m.push(105u8); m.push(116u8); m.push(101u8);
+    m.push(66u8); m.push(121u8); m.push(116u8); m.push(101u8); m.push(115u8);
+    m.push(32u8); m.push(119u8); m.push(105u8); m.push(116u8); m.push(104u8);
+    m.push(32u8); m.push(117u8); m.push(110u8); m.push(102u8); m.push(105u8);
+    m.push(110u8); m.push(105u8); m.push(115u8); m.push(104u8); m.push(101u8);
+    m.push(100u8); m.push(32u8); m.push(98u8); m.push(105u8); m.push(116u8);
+    m.push(115u8);
+    return __go_flate_err_internal(m);
+}
+
+fn __go_flate_err_internal_unexpected_length() -> ptr {
+    let m = Vec::new();
+    m.push(117u8); m.push(110u8); m.push(101u8); m.push(120u8); m.push(112u8);
+    m.push(101u8); m.push(99u8); m.push(116u8); m.push(101u8); m.push(100u8);
+    m.push(32u8); m.push(108u8); m.push(101u8); m.push(110u8); m.push(103u8);
+    m.push(116u8); m.push(104u8); m.push(32u8); m.push(99u8); m.push(111u8);
+    m.push(100u8); m.push(101u8);
+    return __go_flate_err_internal(m);
+}
+
+// "flate: invalid compression level N: want value in range [-2, 9]"
+// (target 900092).
+fn __go_flate_err_invalid_level(level: i64) -> ptr {
+    let m = Vec::new();
+    m.push(102u8); m.push(108u8); m.push(97u8); m.push(116u8); m.push(101u8);
+    m.push(58u8); m.push(32u8); m.push(105u8); m.push(110u8); m.push(118u8);
+    m.push(97u8); m.push(108u8); m.push(105u8); m.push(100u8); m.push(32u8);
+    m.push(99u8); m.push(111u8); m.push(109u8); m.push(112u8); m.push(114u8);
+    m.push(101u8); m.push(115u8); m.push(115u8); m.push(105u8); m.push(111u8);
+    m.push(110u8); m.push(32u8); m.push(108u8); m.push(101u8); m.push(118u8);
+    m.push(101u8); m.push(108u8); m.push(32u8);
+    let num = go_strconv_format_int(level, 10);
+    let i = 0;
+    while i < len(num) {
+        m.push(num[i]);
+        i = i + 1;
+    }
+    m.push(58u8); m.push(32u8); m.push(119u8); m.push(97u8); m.push(110u8);
+    m.push(116u8); m.push(32u8); m.push(118u8); m.push(97u8); m.push(108u8);
+    m.push(117u8); m.push(101u8); m.push(32u8); m.push(105u8); m.push(110u8);
+    m.push(32u8); m.push(114u8); m.push(97u8); m.push(110u8); m.push(103u8);
+    m.push(101u8); m.push(32u8); m.push(91u8); m.push(45u8); m.push(50u8);
+    m.push(44u8); m.push(32u8); m.push(57u8); m.push(93u8);
+    return go_errors_new_with_id(m, 900092);
+}
+
+// "flate: closed writer" (target 900093).
+fn __go_flate_err_writer_closed() -> ptr {
+    let m = Vec::new();
+    m.push(102u8); m.push(108u8); m.push(97u8); m.push(116u8); m.push(101u8);
+    m.push(58u8); m.push(32u8); m.push(99u8); m.push(108u8); m.push(111u8);
+    m.push(115u8); m.push(101u8); m.push(100u8); m.push(32u8); m.push(119u8);
+    m.push(114u8); m.push(105u8); m.push(116u8); m.push(101u8); m.push(114u8);
+    return go_errors_new_with_id(m, 900093);
+}
+
+fn __go_flate_is_nil(e: ptr) -> bool {
+    return e == go_errors_nil();
+}
+
+fn __go_flate_is_eof(e: ptr) -> bool {
+    return go_errors_is(e, go_io_eof());
+}
+
+// noEOF: EOF becomes ErrUnexpectedEOF, anything else passes through.
+fn __go_flate_no_eof(e: ptr) -> ptr {
+    if __go_flate_is_eof(e) {
+        return go_io_err_unexpected_eof();
+    };
+    return e;
+}
+
+// ---------- small helpers ----------
+
+fn __go_flate_min_i64(a: i64, b: i64) -> i64 {
+    if a < b {
+        return a;
+    };
+    return b;
+}
+
+fn __go_flate_max_i64(a: i64, b: i64) -> i64 {
+    if a > b {
+        return a;
+    };
+    return b;
+}
+
+fn __go_flate_min_u64(a: u64, b: u64) -> u64 {
+    if a < b {
+        return a;
+    };
+    return b;
+}
+
+fn __go_flate_zeros_u64(n: i64) -> Vec<u64> {
+    let v = Vec::new();
+    let i = 0;
+    while i < n {
+        v.push(0u64);
+        i = i + 1;
+    }
+    return v;
+}
+
+fn __go_flate_zeros_i64(n: i64) -> Vec<i64> {
+    let v = Vec::new();
+    let i = 0;
+    while i < n {
+        v.push(0);
+        i = i + 1;
+    }
+    return v;
+}
+
+fn __go_flate_zeros_u8(n: i64) -> Vec<u8> {
+    let v = Vec::new();
+    let i = 0;
+    while i < n {
+        v.push(0u8);
+        i = i + 1;
+    }
+    return v;
+}
+
+fn __go_flate_vec_slice_i64(v: &Vec<i64>, lo: i64, hi: i64) -> Vec<i64> {
+    let out = Vec::new();
+    let i = lo;
+    while i < hi {
+        out.push(v[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn __go_flate_vec_slice_u64(v: &Vec<u64>, lo: i64, hi: i64) -> Vec<u64> {
+    let out = Vec::new();
+    let i = lo;
+    while i < hi {
+        out.push(v[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn __go_flate_vec_slice_u8(v: &Vec<u8>, lo: i64, hi: i64) -> Vec<u8> {
+    let out = Vec::new();
+    let i = lo;
+    while i < hi {
+        out.push(v[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+// Drop the first n bytes of v (Go's v = v[n:]).
+fn __go_flate_vec_drop_prefix_u8(v: &Vec<u8>, n: i64) -> Vec<u8> {
+    let out = Vec::new();
+    let i = n;
+    while i < len(v) {
+        out.push(v[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+// Append src[src_off..src_off+n] to dst.
+fn __go_flate_append_slice_u8(dst: &Vec<u8>, src: &Vec<u8>, src_off: i64, n: i64) -> void {
+    let i = 0;
+    while i < n {
+        dst.push(src[src_off + i]);
+        i = i + 1;
+    }
+}
+
+// Copy n bytes within one buffer, memmove semantics (Go's copy).
+// Returns n.
+fn __go_flate_copy_within(hist: &Vec<u8>, dst_off: i64, src_off: i64, n: i64) -> i64 {
+    if n <= 0 {
+        return 0;
+    };
+    if dst_off <= src_off {
+        let i = 0;
+        while i < n {
+            hist[dst_off + i] = hist[src_off + i];
+            i = i + 1;
+        }
+    } else {
+        let i = n - 1;
+        while i >= 0 {
+            hist[dst_off + i] = hist[src_off + i];
+            i = i - 1;
+        }
+    };
+    return n;
+}
+
+// Copy n bytes from src[src_off..] into dst[dst_off..] (separate buffers).
+fn __go_flate_copy_vec(dst: &Vec<u8>, dst_off: i64, src: &Vec<u8>, src_off: i64, n: i64) -> i64 {
+    let i = 0;
+    while i < n {
+        dst[dst_off + i] = src[src_off + i];
+        i = i + 1;
+    }
+    return n;
+}
+
+// ---------- bit helpers (load_store.go, huffman_code.go) ----------
+
+// reverseBits: the b-bit reversal of x (Go's bits.Reverse16 shift trick).
+fn __go_flate_reverse_bits16(x: u64, b: u64) -> u64 {
+    let shifted = (x << ((16 - b) & 15)) & 65535u64;
+    let r = 0u64;
+    let i = 0u64;
+    while i < 16 {
+        let bit = (shifted >> i) & 1u64;
+        r = r | (bit << (15 - i));
+        i = i + 1;
+    }
+    return r;
+}
+
+// bits.Reverse8 as used by the fixed-distance path in huffmanBlock.
+fn __go_flate_reverse8(x: u64) -> u64 {
+    let r = 0u64;
+    let i = 0u64;
+    while i < 8 {
+        let bit = (x >> i) & 1u64;
+        r = r | (bit << (7 - i));
+        i = i + 1;
+    }
+    return r;
+}
+
+// bits.Reverse16 as used by huffmanDecoder.init.
+fn __go_flate_reverse16(x: u64) -> u64 {
+    let r = 0u64;
+    let i = 0u64;
+    while i < 16 {
+        let bit = (x >> i) & 1u64;
+        r = r | (bit << (15 - i));
+        i = i + 1;
+    }
+    return r;
+}
+
+fn __go_flate_trailing_zeros64(x: u64) -> u64 {
+    if x == 0u64 {
+        return 64u64;
+    };
+    let n = 0u64;
+    while (x & 1u64) == 0u64 {
+        x = x >> 1;
+        n = n + 1u64;
+    }
+    return n;
+}
+
+// loadLE32: little-endian u32 at index i (caller guarantees 4 bytes).
+fn __go_flate_load_le32_at(b: &Vec<u8>, i: i64) -> u64 {
+    let v0 = b[i] as u64;
+    let v1 = b[i + 1] as u64;
+    let v2 = b[i + 2] as u64;
+    let v3 = b[i + 3] as u64;
+    return v0 | (v1 << 8) | (v2 << 16) | (v3 << 24);
+}
+
+// loadLE64: little-endian u64 at index i (caller guarantees 8 bytes).
+fn __go_flate_load_le64_at(b: &Vec<u8>, i: i64) -> u64 {
+    let v0 = b[i] as u64;
+    let v1 = b[i + 1] as u64;
+    let v2 = b[i + 2] as u64;
+    let v3 = b[i + 3] as u64;
+    let v4 = b[i + 4] as u64;
+    let v5 = b[i + 5] as u64;
+    let v6 = b[i + 6] as u64;
+    let v7 = b[i + 7] as u64;
+    return v0 | (v1 << 8) | (v2 << 16) | (v3 << 24) | (v4 << 32) | (v5 << 40) | (v6 << 48) | (v7 << 56);
+}
+
+// storeLE64: store v little-endian at buf[at..at+8] (Go's storeLE64).
+fn __go_flate_store_le64_at(buf: &Vec<u8>, at: i64, v: u64) -> void {
+    buf[at] = (v & 255u64) as u8;
+    buf[at + 1] = ((v >> 8) & 255u64) as u8;
+    buf[at + 2] = ((v >> 16) & 255u64) as u8;
+    buf[at + 3] = ((v >> 24) & 255u64) as u8;
+    buf[at + 4] = ((v >> 32) & 255u64) as u8;
+    buf[at + 5] = ((v >> 40) & 255u64) as u8;
+    buf[at + 6] = ((v >> 48) & 255u64) as u8;
+    buf[at + 7] = ((v >> 56) & 255u64) as u8;
+}
+
+// hashLen (deflatefast.go): hash of the first n bytes of u, b output bits.
+// Cases 3 and default are uint32 arithmetic in Go: mask to 32 bits after
+// the multiply (u64 arithmetic wraps mod 2^64, not mod 2^32).
+fn __go_flate_hash_len(u: u64, b: u64, n: u64) -> u64 {
+    if n == 3u64 {
+        return ((((u << 8) & 4294967295u64) * GO_FLATE_PRIME3BYTES) & 4294967295u64) >> (32 - b);
+    } else if n == 5u64 {
+        return ((u << (64 - 40)) * GO_FLATE_PRIME5BYTES) >> (64 - b);
+    } else if n == 6u64 {
+        return ((u << (64 - 48)) * GO_FLATE_PRIME6BYTES) >> (64 - b);
+    } else if n == 7u64 {
+        return ((u << (64 - 56)) * GO_FLATE_PRIME7BYTES) >> (64 - b);
+    } else if n == 8u64 {
+        return (u * __go_flate_prime8bytes()) >> (64 - b);
+    };
+    return (((u & 4294967295u64) * GO_FLATE_PRIME4BYTES) & 4294967295u64) >> (32 - b);
+}
+
+// hash4u: hash of u to fit a table with h bits (uint32 arithmetic in Go).
+fn __go_flate_hash4u(u: u64, h: u64) -> u64 {
+    return ((u * GO_FLATE_PRIME4BYTES) & 4294967295u64) >> (32 - h);
+}
+
+fn __go_flate_hash4(b: &Vec<u8>, off: i64) -> u64 {
+    return __go_flate_hash4u(__go_flate_load_le32_at(b, off), 17u64);
+}
+
+// bulkHash4: dst[i] = hash4(b[i..i+4]) for all i <= len(b)-4.
+// b_off/dst_off let the caller address a window sub-range; dst is the
+// compressor state's hashMatch vec, dst_len entries are written.
+fn __go_flate_bulk_hash4(b: &Vec<u8>, b_off: i64, dst: &Vec<u64>, dst_off: i64, dst_len: i64) -> void {
+    let blen = dst_len + 3;
+    if blen < 4 {
+        return;
+    };
+    let hb = __go_flate_load_le32_at(b, b_off);
+    dst[dst_off] = __go_flate_hash4u(hb, 17u64);
+    let end = blen - 4 + 1;
+    let i = 1;
+    while i < end {
+        hb = (hb >> 8) | ((b[b_off + i + 3] as u64) << 24);
+        dst[dst_off + i] = __go_flate_hash4u(hb, 17u64);
+        i = i + 1;
+    }
+}
+
+// matchLen: maximum common prefix length of src[a_off..a_off+a_len]
+// and src[b_off..] (b is at least a_len long from b_off).
+fn __go_flate_match_len_at(src: &Vec<u8>, a_off: i64, a_len: i64, b_off: i64) -> i64 {
+    let n = 0;
+    let left = a_len;
+    while left >= 8 {
+        let diff = __go_flate_load_le64_at(src, a_off + n) ^ __go_flate_load_le64_at(src, b_off + n);
+        if diff != 0u64 {
+            return n + ((__go_flate_trailing_zeros64(diff) >> 3) as i64);
+        };
+        n = n + 8;
+        left = left - 8;
+    }
+    while n < a_len {
+        if src[a_off + n] != src[b_off + n] {
+            break;
+        };
+        n = n + 1;
+    }
+    return n;
+}
+
+// ---------- tokens (token.go) ----------
+
+fn __go_flate_new_tokens() -> GosFlateTokens {
+    return GosFlateTokens {
+        extra_hist: __go_flate_zeros_u64(32),
+        off_hist: __go_flate_zeros_u64(32),
+        lit_hist: __go_flate_zeros_u64(256),
+        n_filled: 0,
+        n: 0,
+        tokens: __go_flate_zeros_u64(65536),
+    };
+}
+
+fn __go_flate_tokens_reset(t: &GosFlateTokens) -> void {
+    if t.n == 0 {
+        return;
+    };
+    t.n = 0;
+    t.n_filled = 0;
+    let i = 0;
+    while i < 256 {
+        t.lit_hist[i] = 0u64;
+        i = i + 1;
+    }
+    let j = 0;
+    while j < 32 {
+        t.extra_hist[j] = 0u64;
+        t.off_hist[j] = 0u64;
+        j = j + 1;
+    }
+}
+
+// token accessors: token = matchType | xlength<<22 | xoffset (xoffset
+// carries the offset code in bits 16..21).
+fn __go_flate_token_is_match(tok: u64) -> bool {
+    return (tok & GO_FLATE_TYPE_MASK) == GO_FLATE_MATCH_TYPE;
+}
+
+fn __go_flate_token_literal(tok: u64) -> u64 {
+    return tok & 255u64;
+}
+
+fn __go_flate_token_offset(tok: u64) -> u64 {
+    return tok & GO_FLATE_OFFSET_MASK;
+}
+
+fn __go_flate_token_length(tok: u64) -> u64 {
+    return (tok >> 22) & 255u64;
+}
+
+fn __go_flate_length_code(len: u64) -> u64 {
+    let lc = __go_flate_length_codes();
+    return lc[len];
+}
+
+fn __go_flate_offset_code(off: u64) -> u64 {
+    if off < 256u64 {
+        let oc = __go_flate_offset_codes();
+        return oc[off];
+    };
+    let oc14 = __go_flate_offset_codes14();
+    return oc14[off >> 7];
+}
+
+fn __go_flate_tokens_add_literal(t: &GosFlateTokens, lit: u64) -> void {
+    t.tokens[t.n] = lit;
+    t.lit_hist[lit] = t.lit_hist[lit] + 1u64;
+    t.n = t.n + 1;
+}
+
+// emitLiterals: add each byte of data[off..off+n] as a literal.
+fn __go_flate_tokens_emit_literals(t: &GosFlateTokens, data: &Vec<u8>, off: i64, n: i64) -> void {
+    let i = 0;
+    while i < n {
+        let v = data[off + i] as u64;
+        t.tokens[t.n] = v;
+        t.lit_hist[v] = t.lit_hist[v] + 1u64;
+        t.n = t.n + 1;
+        i = i + 1;
+    }
+}
+
+// AddMatch: xlength = length-3, xoffset = offset-1.
+fn __go_flate_tokens_add_match(t: &GosFlateTokens, xlength: u64, xoffset: u64) -> void {
+    let lc1 = __go_flate_length_codes1();
+    let o_code = __go_flate_offset_code(xoffset);
+    let xo = xoffset | (o_code << 16);
+    t.extra_hist[lc1[xlength]] = t.extra_hist[lc1[xlength]] + 1u64;
+    t.off_hist[o_code & 31u64] = t.off_hist[o_code & 31u64] + 1u64;
+    t.tokens[t.n] = GO_FLATE_MATCH_TYPE | (xlength << 22) | xo;
+    t.n = t.n + 1;
+}
+
+// AddMatchLong: like AddMatch but splits lengths over 258.
+// xlength is the full length (base NOT subtracted); xoffset = offset-1.
+fn __go_flate_tokens_add_match_long(t: &GosFlateTokens, xlength: i64, xoffset: u64) -> void {
+    let lc1 = __go_flate_length_codes1();
+    let oc = __go_flate_offset_code(xoffset);
+    let xo = xoffset | (oc << 16);
+    let xl_total = xlength;
+    while xl_total > 0 {
+        let xl = xl_total;
+        if xl > 258 {
+            if xl > 258 + GO_FLATE_BASE_MATCH_LENGTH {
+                xl = 258;
+            } else {
+                xl = 258 - GO_FLATE_BASE_MATCH_LENGTH;
+            };
+        };
+        let rem = xl_total - xl;
+        let xl2 = xl - GO_FLATE_BASE_MATCH_LENGTH;
+        t.extra_hist[lc1[xl2]] = t.extra_hist[lc1[xl2]] + 1u64;
+        t.off_hist[oc & 31u64] = t.off_hist[oc & 31u64] + 1u64;
+        t.tokens[t.n] = GO_FLATE_MATCH_TYPE | ((xl2 as u64) << 22) | xo;
+        t.n = t.n + 1;
+        xl_total = rem;
+    }
+}
+
+fn __go_flate_tokens_add_eob(t: &GosFlateTokens) -> void {
+    t.tokens[t.n] = 256u64;
+    t.extra_hist[0] = t.extra_hist[0] + 1u64;
+    t.n = t.n + 1;
+}
+
+// EstimatedBits (token.go): Shannon estimate using exact log2 (D0:
+// Go uses the mFastLog2 float32 approximation; values differ slightly).
+fn __go_flate_tokens_estimated_bits(t: &GosFlateTokens) -> i64 {
+    let length_extra = __go_flate_length_extra_bits();
+    let offset_extra = __go_flate_offset_extra_bits();
+    let shannon = 0.0;
+    let bits = 0;
+    let n_matches = 0;
+    let total = t.n + t.n_filled;
+    if total > 0 {
+        let inv_total = 1.0 / (total as f64);
+        let i = 0;
+        while i < 256 {
+            let v = t.lit_hist[i];
+            if v > 0u64 {
+                let n = v as f64;
+                let lg = go_math_log2(n * inv_total);
+                let term = 0.0 - lg;
+                if term < 1.0 {
+                    shannon = shannon + 1.0 * n;
+                } else if term > 15.0 {
+                    shannon = shannon + 15.0 * n;
+                } else {
+                    shannon = shannon + term * n;
+                };
+            };
+            i = i + 1;
+        }
+        shannon = shannon + 15.0;
+        let j = 1;
+        while j < 30 {
+            let v = t.extra_hist[j];
+            if v > 0u64 {
+                let n = v as f64;
+                let lg = go_math_log2(n * inv_total);
+                let term = 0.0 - lg;
+                if term < 1.0 {
+                    shannon = shannon + 1.0 * n;
+                } else if term > 15.0 {
+                    shannon = shannon + 15.0 * n;
+                } else {
+                    shannon = shannon + term * n;
+                };
+                bits = bits + (length_extra[j] as i64) * (v as i64);
+                n_matches = n_matches + (v as i64);
+            };
+            j = j + 1;
+        }
+    };
+    if n_matches > 0 {
+        let inv_total = 1.0 / (n_matches as f64);
+        let k = 0;
+        while k < 30 {
+            let v = t.off_hist[k];
+            if v > 0u64 {
+                let n = v as f64;
+                let lg = go_math_log2(n * inv_total);
+                let term = 0.0 - lg;
+                if term < 1.0 {
+                    shannon = shannon + 1.0 * n;
+                } else if term > 15.0 {
+                    shannon = shannon + 15.0 * n;
+                } else {
+                    shannon = shannon + term * n;
+                };
+                bits = bits + (offset_extra[k] as i64) * (v as i64);
+            };
+            k = k + 1;
+        }
+    };
+    return (shannon as i64) + bits;
+}
+
+// ---------- huffmanEncoder (huffman_code.go) ----------
+
+// hcode layout: low 8 bits = length, high bits = code.
+fn __go_flate_hcode_len(h: u64) -> u64 {
+    return h & 255u64;
+}
+
+fn __go_flate_hcode_code64(h: u64) -> u64 {
+    return h >> 8;
+}
+
+fn __go_flate_hcode_zero(h: u64) -> bool {
+    return h == 0u64;
+}
+
+fn __go_flate_new_hcode(code: u64, length: u64) -> u64 {
+    return length | (code << 8);
+}
+
+fn __go_flate_new_huffman_encoder(size: i64) -> GosFlateHuffmanEncoder {
+    let freqcache = Vec::new();
+    let i = 0;
+    while i < 287 {
+        freqcache.push(GosFlateLiteralNode { literal: 0u64, freq: 0u64 });
+        i = i + 1;
+    }
+    return GosFlateHuffmanEncoder {
+        codes: __go_flate_zeros_u64(size),
+        bit_count: __go_flate_zeros_i64(17),
+        freqcache: freqcache,
+    };
+}
+
+// Clone an encoder (all three tables). The bit-writer helpers take the
+// writer and an encoder in the same call, so callers clone the encoder
+// first: passing w and &w.literal_encoding together is a borrow conflict.
+fn __go_flate_huffman_encoder_clone(h: &GosFlateHuffmanEncoder) -> GosFlateHuffmanEncoder {
+    let fc: Vec<GosFlateLiteralNode> = Vec::new();
+    let i = 0;
+    while i < len(h.freqcache) {
+        fc.push(h.freqcache[i]);
+        i = i + 1;
+    }
+    return GosFlateHuffmanEncoder {
+        codes: __go_flate_vec_slice_u64(&h.codes, 0, len(h.codes)),
+        bit_count: __go_flate_vec_slice_i64(&h.bit_count, 0, len(h.bit_count)),
+        freqcache: fc,
+    };
+}
+
+// generateFixedLiteralEncoding (RFC 1951 3.2.6).
+fn __go_flate_fixed_literal_encoding() -> GosFlateHuffmanEncoder {
+    let h = __go_flate_new_huffman_encoder(286);
+    let ch = 0;
+    while ch < 286 {
+        let bits = 0u64;
+        let size = 0u64;
+        if ch < 144 {
+            bits = (ch + 48) as u64;
+            size = 8u64;
+        } else if ch < 256 {
+            bits = (ch + 400 - 144) as u64;
+            size = 9u64;
+        } else if ch < 280 {
+            bits = (ch - 256) as u64;
+            size = 7u64;
+        } else {
+            bits = (ch + 192 - 280) as u64;
+            size = 8u64;
+        };
+        h.codes[ch] = __go_flate_new_hcode(__go_flate_reverse_bits16(bits, size), size);
+        ch = ch + 1;
+    }
+    return h;
+}
+
+fn __go_flate_fixed_offset_encoding() -> GosFlateHuffmanEncoder {
+    let h = __go_flate_new_huffman_encoder(30);
+    let ch = 0;
+    while ch < 30 {
+        h.codes[ch] = __go_flate_new_hcode(__go_flate_reverse_bits16(ch as u64, 5u64), 5u64);
+        ch = ch + 1;
+    }
+    return h;
+}
+
+fn __go_flate_huffman_encoder_bit_length(h: &GosFlateHuffmanEncoder, freq: &Vec<u64>) -> i64 {
+    let total = 0;
+    let i = 0;
+    while i < len(freq) {
+        let f = freq[i];
+        if f != 0u64 {
+            total = total + (f as i64) * ((h.codes[i] & 255u64) as i64);
+        };
+        i = i + 1;
+    }
+    return total;
+}
+
+fn __go_flate_huffman_encoder_bit_length_raw(h: &GosFlateHuffmanEncoder, data: &Vec<u8>, off: i64, n: i64) -> i64 {
+    let total = 0;
+    let i = 0;
+    while i < n {
+        let c = __go_flate_hcode_len(h.codes[data[off + i] as u64]);
+        if c < 1u64 {
+            total = total + 1;
+        } else {
+            total = total + (c as i64);
+        };
+        i = i + 1;
+    }
+    return total;
+}
+
+fn __go_flate_huffman_encoder_can_encode_len(h: &GosFlateHuffmanEncoder, freq: &Vec<u64>) -> i64 {
+    let total = 0;
+    let i = 0;
+    while i < len(freq) {
+        let f = freq[i];
+        if f != 0u64 {
+            let code = h.codes[i];
+            if __go_flate_hcode_zero(code) {
+                return 2147483647;
+            };
+            total = total + (f as i64) * ((code & 255u64) as i64);
+        };
+        i = i + 1;
+    }
+    return total;
+}
+
+// less for go_sort_vec: (freq, literal) ascending.
+fn __go_flate_less_literal_node(a: &GosFlateLiteralNode, b: &GosFlateLiteralNode) -> bool {
+    return (a.freq << 10) + a.literal < (b.freq << 10) + b.literal;
+}
+
+// less for go_sort_vec: literal ascending.
+fn __go_flate_less_literal_node_by_literal(a: &GosFlateLiteralNode, b: &GosFlateLiteralNode) -> bool {
+    return a.literal < b.literal;
+}
+
+// bitCounts (huffman_code.go). list is sorted by (freq, literal) and has
+// list_len entries; returns bitCount[0..maxBits] (index = bit length).
+// Panics: 77473 maxBits too large, 77474 leafCounts mismatch.
+fn __go_flate_bit_counts(list: &Vec<GosFlateLiteralNode>, list_len: i64, max_bits_in: i64) -> Vec<i64> {
+    if max_bits_in >= 16 {
+        panic(77473);
+    };
+    let n = list_len;
+    // Local copy of list plus the maxNode sentinel at index n.
+    let l2 = Vec::new();
+    let i = 0;
+    while i < n {
+        l2.push(list[i]);
+        i = i + 1;
+    }
+    l2.push(GosFlateLiteralNode { literal: 65535u64, freq: 65535u64 });
+    let mbf = max_bits_in;
+    if mbf > n - 1 {
+        mbf = n - 1;
+    };
+    // levels[0..16], leafCounts[16][16] (D3: Vecs, read-modify-write
+    // for struct entries).
+    let levels = Vec::new();
+    let li = 0;
+    while li < 16 {
+        levels.push(GosFlateLevelInfo { level: 0, last_freq: 0, next_char_freq: 0, next_pair_freq: 0, needed: 0 });
+        li = li + 1;
+    }
+    let leaf_counts = Vec::new();
+    let lj = 0;
+    while lj < 16 {
+        leaf_counts.push(__go_flate_zeros_i64(16));
+        lj = lj + 1;
+    }
+    let level = 1;
+    while level <= mbf {
+        let l0 = l2[0];
+        let l1 = l2[1];
+        let l2v = l2[2];
+        let info = GosFlateLevelInfo {
+            level: level,
+            last_freq: l1.freq as i64,
+            next_char_freq: l2v.freq as i64,
+            next_pair_freq: (l0.freq as i64) + (l1.freq as i64),
+            needed: 0,
+        };
+        levels[level] = info;
+        leaf_counts[level][level] = 2;
+        if level == 1 {
+            let inf1 = levels[1];
+            inf1.next_pair_freq = 2147483647;
+            levels[1] = inf1;
+        };
+        level = level + 1;
+    }
+    let top = levels[mbf];
+    top.needed = 2 * n - 4;
+    levels[mbf] = top;
+    let lvl = mbf;
+    while lvl < 16 {
+        let lv = levels[lvl];
+        if lv.next_pair_freq == 2147483647 && lv.next_char_freq == 2147483647 {
+            let lv2 = levels[lvl];
+            lv2.needed = 0;
+            levels[lvl] = lv2;
+            let nx = levels[lvl + 1];
+            nx.next_pair_freq = 2147483647;
+            levels[lvl + 1] = nx;
+            lvl = lvl + 1;
+            continue;
+        };
+        let prev_freq = lv.last_freq;
+        if lv.next_char_freq < lv.next_pair_freq {
+            let nn = leaf_counts[lvl][lvl] + 1;
+            let lv4 = levels[lvl];
+            lv4.last_freq = lv4.next_char_freq;
+            levels[lvl] = lv4;
+            leaf_counts[lvl][lvl] = nn;
+            let e = l2[nn];
+            let lv5 = levels[lvl];
+            if e.literal < 65535u64 {
+                lv5.next_char_freq = e.freq as i64;
+            } else {
+                lv5.next_char_freq = 2147483647;
+            };
+            levels[lvl] = lv5;
+        } else {
+            let lv6 = levels[lvl];
+            lv6.last_freq = lv6.next_pair_freq;
+            let lv6_level = lv6.level;
+            levels[lvl] = lv6;
+            let save = leaf_counts[lvl][lvl];
+            let r = 0;
+            while r < 16 {
+                leaf_counts[lvl][r] = leaf_counts[lvl - 1][r];
+                r = r + 1;
+            }
+            leaf_counts[lvl][lvl] = save;
+            let below = levels[lv6_level - 1];
+            below.needed = 2;
+            levels[lv6_level - 1] = below;
+        };
+        let lv7 = levels[lvl];
+        lv7.needed = lv7.needed - 1;
+        let lv7_needed = lv7.needed;
+        let lv7_level = lv7.level;
+        let lv7_last = lv7.last_freq;
+        levels[lvl] = lv7;
+        if lv7_needed == 0 {
+            if lv7_level == mbf {
+                break;
+            };
+            let up = levels[lv7_level + 1];
+            up.next_pair_freq = prev_freq + lv7_last;
+            levels[lv7_level + 1] = up;
+            lvl = lvl + 1;
+        } else {
+            while levels[lvl - 1].needed > 0 {
+                lvl = lvl - 1;
+            }
+        };
+    }
+    if leaf_counts[mbf][mbf] != n {
+        panic(77474);
+    };
+    let bit_count = __go_flate_zeros_i64(mbf + 1);
+    let bits = 1;
+    let level2 = mbf;
+    while level2 > 0 {
+        bit_count[bits] = leaf_counts[mbf][level2] - leaf_counts[mbf][level2 - 1];
+        bits = bits + 1;
+        level2 = level2 - 1;
+    }
+    return bit_count;
+}
+
+// assignEncodingAndSize (huffman_code.go). bit_count is indexed by bit
+// length; list has list_len entries sorted by (freq, literal).
+fn __go_flate_assign_encoding_and_size(h: &GosFlateHuffmanEncoder, bit_count: Vec<i64>, list: &Vec<GosFlateLiteralNode>, list_len: i64) -> void {
+    let code = 0u64;
+    let remaining = list_len;
+    let n = 0;
+    while n < len(bit_count) {
+        let bits = bit_count[n];
+        code = code << 1;
+        if n == 0 || bits == 0 {
+            n = n + 1;
+            continue;
+        };
+        let chunk: Vec<GosFlateLiteralNode> = Vec::new();
+        let ci = 0;
+        while ci < bits {
+            chunk.push(list[remaining - bits + ci]);
+            ci = ci + 1;
+        }
+        go_sort_vec(&chunk, __go_flate_less_literal_node_by_literal);
+        let j = 0;
+        while j < len(chunk) {
+            let node = chunk[j];
+            h.codes[node.literal as i64] = __go_flate_new_hcode(__go_flate_reverse_bits16(code, n as u64), n as u64);
+            code = code + 1u64;
+            j = j + 1;
+        }
+        remaining = remaining - bits;
+        n = n + 1;
+    }
+}
+
+// generate (huffman_code.go): rewrite h for the given frequency table.
+fn __go_flate_huffman_encoder_generate(h: &GosFlateHuffmanEncoder, freq: &Vec<u64>, max_bits: i64) -> void {
+    let list: Vec<GosFlateLiteralNode> = Vec::new();
+    let count = 0;
+    let i = 0;
+    while i < len(freq) {
+        let f = freq[i];
+        if f != 0u64 {
+            list.push(GosFlateLiteralNode { literal: i as u64, freq: f });
+            count = count + 1;
+        } else {
+            h.codes[i] = 0u64;
+        };
+        i = i + 1;
+    }
+    if count <= 2 {
+        let j = 0;
+        while j < count {
+            let node = list[j];
+            h.codes[node.literal as i64] = __go_flate_new_hcode(j as u64, 1u64);
+            j = j + 1;
+        }
+        return;
+    };
+    go_sort_vec(&list, __go_flate_less_literal_node);
+    let bit_count = __go_flate_bit_counts(&list, count, max_bits);
+    __go_flate_assign_encoding_and_size(h, bit_count, &list, count);
+}
+
+// histogram over data[off..off+n] into freq (D2: plain loop only).
+fn __go_flate_histogram_range(data: &Vec<u8>, off: i64, n: i64, freq: &Vec<u64>) -> void {
+    let i = 0;
+    while i < n {
+        let v = data[off + i] as u64;
+        freq[v] = freq[v] + 1u64;
+        i = i + 1;
+    }
+}
+
+// ---------- huffmanBitWriter (huffman_bit_writer.go) ----------
+
+fn __go_flate_new_huffman_bit_writer() -> GosFlateHuffmanBitWriter {
+    return GosFlateHuffmanBitWriter {
+        out: Vec::new(),
+        bits: 0u64,
+        nbits: 0,
+        nbytes: 0,
+        wrote_huffman: false,
+        literal_encoding: __go_flate_new_huffman_encoder(286),
+        tmp_lit_encoding: __go_flate_new_huffman_encoder(286),
+        offset_encoding: __go_flate_new_huffman_encoder(30),
+        codegen_encoding: __go_flate_new_huffman_encoder(19),
+        err: go_errors_nil(),
+        prev_header: 0,
+        log_new_table_penalty: 0,
+        bytes: __go_flate_zeros_u8(264),
+        literal_freq: __go_flate_zeros_u64(289),
+        offset_freq: __go_flate_zeros_u64(32),
+        codegen_freq: __go_flate_zeros_u64(19),
+        codegen: __go_flate_zeros_u64(317),
+    };
+}
+
+// reset: fresh output stream (Go's reset replaces the writer). The
+// encoders and frequency tables persist, as in Go.
+fn __go_flate_bw_reset(w: &GosFlateHuffmanBitWriter) -> void {
+    w.out = Vec::new();
+    w.bits = 0u64;
+    w.nbits = 0;
+    w.nbytes = 0;
+    w.err = go_errors_nil();
+    w.prev_header = 0;
+    w.wrote_huffman = false;
+}
+
+// detach: used by compressor close; keeps the accumulated output.
+fn __go_flate_bw_detach(w: &GosFlateHuffmanBitWriter) -> void {
+    w.bits = 0u64;
+    w.nbits = 0;
+    w.nbytes = 0;
+    w.err = go_errors_nil();
+    w.prev_header = 0;
+    w.wrote_huffman = false;
+}
+
+// Append w.bytes[0..n] to the output.
+fn __go_flate_bw_append_bytes_prefix(w: &GosFlateHuffmanBitWriter, n: i64) -> void {
+    __go_flate_append_slice_u8(&w.out, &w.bytes, 0, n);
+}
+
+// Append data[off..off+n] to the output.
+fn __go_flate_bw_append_out(w: &GosFlateHuffmanBitWriter, data: &Vec<u8>, off: i64, n: i64) -> void {
+    __go_flate_append_slice_u8(&w.out, data, off, n);
+}
+
+fn __go_flate_bw_can_reuse(w: &GosFlateHuffmanBitWriter, t: &GosFlateTokens) -> bool {
+    let i = 0;
+    while i < 30 {
+        let v = t.off_hist[i];
+        if v != 0u64 && __go_flate_hcode_zero(w.offset_encoding.codes[i]) {
+            return false;
+        };
+        i = i + 1;
+    }
+    let j = 0;
+    while j < 30 {
+        let v = t.extra_hist[j];
+        if v != 0u64 && __go_flate_hcode_zero(w.literal_encoding.codes[256 + j]) {
+            return false;
+        };
+        j = j + 1;
+    }
+    let k = 0;
+    while k < 256 {
+        let v = t.lit_hist[k];
+        if v != 0u64 && __go_flate_hcode_zero(w.literal_encoding.codes[k]) {
+            return false;
+        };
+        k = k + 1;
+    }
+    return true;
+}
+
+fn __go_flate_bw_flush(w: &GosFlateHuffmanBitWriter) -> void {
+    if !__go_flate_is_nil(w.err) {
+        w.nbits = 0;
+        return;
+    };
+    if w.prev_header > 0 {
+        __go_flate_bw_write_code(w, w.literal_encoding.codes[256]);
+        w.prev_header = 0;
+    };
+    let n = w.nbytes;
+    while w.nbits != 0 {
+        w.bytes[n] = (w.bits & 255u64) as u8;
+        w.bits = w.bits >> 8;
+        if w.nbits > 8 {
+            w.nbits = w.nbits - 8;
+        } else {
+            w.nbits = 0;
+        };
+        n = n + 1;
+    }
+    w.bits = 0u64;
+    if n > 0 {
+        __go_flate_bw_append_bytes_prefix(w, n);
+    };
+    w.nbytes = 0;
+}
+
+fn __go_flate_bw_write_bits(w: &GosFlateHuffmanBitWriter, b: i64, nb: i64) -> void {
+    w.bits = w.bits | ((b as u64) << ((w.nbits % 64) as u64));
+    w.nbits = w.nbits + nb;
+    if w.nbits >= 48 {
+        __go_flate_bw_flush_bits(w);
+    };
+}
+
+fn __go_flate_bw_write_bytes(w: &GosFlateHuffmanBitWriter, data: &Vec<u8>) -> void {
+    if !__go_flate_is_nil(w.err) {
+        return;
+    };
+    let n = w.nbytes;
+    if (w.nbits % 8) != 0 {
+        w.err = __go_flate_err_internal_write_bytes();
+        return;
+    };
+    while w.nbits != 0 {
+        w.bytes[n] = (w.bits & 255u64) as u8;
+        w.bits = w.bits >> 8;
+        w.nbits = w.nbits - 8;
+        n = n + 1;
+    }
+    if n != 0 {
+        __go_flate_bw_append_bytes_prefix(w, n);
+    };
+    w.nbytes = 0;
+    __go_flate_bw_append_out(w, data, 0, len(data));
+}
+
+// generateCodegen (RFC 1951 3.2.7 run-length encoding of code sizes).
+fn __go_flate_bw_generate_codegen(w: &GosFlateHuffmanBitWriter, num_literals: i64, num_offsets: i64, lit_enc: &GosFlateHuffmanEncoder, off_enc: &GosFlateHuffmanEncoder) -> void {
+    let i = 0;
+    while i < 19 {
+        w.codegen_freq[i] = 0u64;
+        i = i + 1;
+    }
+    let j = 0;
+    while j < num_literals {
+        w.codegen[j] = __go_flate_hcode_len(lit_enc.codes[j]);
+        j = j + 1;
+    }
+    let k = 0;
+    while k < num_offsets {
+        w.codegen[num_literals + k] = __go_flate_hcode_len(off_enc.codes[k]);
+        k = k + 1;
+    }
+    w.codegen[num_literals + num_offsets] = 255u64;
+    let size = w.codegen[0];
+    let count = 1;
+    let out_index = 0;
+    let in_index = 1;
+    while size != 255u64 {
+        let next_size = w.codegen[in_index];
+        if next_size == size {
+            count = count + 1;
+            in_index = in_index + 1;
+            continue;
+        };
+        if size != 0u64 {
+            w.codegen[out_index] = size;
+            out_index = out_index + 1;
+            w.codegen_freq[size] = w.codegen_freq[size] + 1u64;
+            count = count - 1;
+            while count >= 3 {
+                let nn = __go_flate_min_i64(6, count);
+                w.codegen[out_index] = 16u64;
+                out_index = out_index + 1;
+                w.codegen[out_index] = (nn - 3) as u64;
+                out_index = out_index + 1;
+                w.codegen_freq[16] = w.codegen_freq[16] + 1u64;
+                count = count - nn;
+            }
+        } else {
+            while count >= 11 {
+                let nn = __go_flate_min_i64(138, count);
+                w.codegen[out_index] = 18u64;
+                out_index = out_index + 1;
+                w.codegen[out_index] = (nn - 11) as u64;
+                out_index = out_index + 1;
+                w.codegen_freq[18] = w.codegen_freq[18] + 1u64;
+                count = count - nn;
+            }
+            if count >= 3 {
+                w.codegen[out_index] = 17u64;
+                out_index = out_index + 1;
+                w.codegen[out_index] = (count - 3) as u64;
+                out_index = out_index + 1;
+                w.codegen_freq[17] = w.codegen_freq[17] + 1u64;
+                count = 0;
+            };
+        };
+        count = count - 1;
+        while count >= 0 {
+            w.codegen[out_index] = size;
+            out_index = out_index + 1;
+            w.codegen_freq[size] = w.codegen_freq[size] + 1u64;
+            count = count - 1;
+        }
+        size = next_size;
+        count = 1;
+        in_index = in_index + 1;
+    }
+    w.codegen[out_index] = 255u64;
+}
+
+fn __go_flate_bw_num_codegens(w: &GosFlateHuffmanBitWriter) -> i64 {
+    let order = __go_flate_codegen_order();
+    let num = 19;
+    while num > 4 && w.codegen_freq[order[num - 1]] == 0u64 {
+        num = num - 1;
+    }
+    return num;
+}
+
+// headerSize: (size, numCodegens).
+fn __go_flate_bw_header_size(w: &GosFlateHuffmanBitWriter) -> GosFlateNumPair {
+    let num = __go_flate_bw_num_codegens(w);
+    let size = 3 + 5 + 5 + 4 + (3 * num) +
+        __go_flate_huffman_encoder_bit_length(&w.codegen_encoding, &w.codegen_freq) +
+        (w.codegen_freq[16] as i64) * 2 +
+        (w.codegen_freq[17] as i64) * 3 +
+        (w.codegen_freq[18] as i64) * 7;
+    return GosFlateNumPair { a: size, b: num };
+}
+
+fn __go_flate_bw_dynamic_reuse_size(w: &GosFlateHuffmanBitWriter, lit_enc: &GosFlateHuffmanEncoder, off_enc: &GosFlateHuffmanEncoder) -> i64 {
+    return __go_flate_huffman_encoder_bit_length(lit_enc, &w.literal_freq) +
+        __go_flate_huffman_encoder_bit_length(off_enc, &w.offset_freq);
+}
+
+// dynamicSize: (size, numCodegens).
+fn __go_flate_bw_dynamic_size(w: &GosFlateHuffmanBitWriter, lit_enc: &GosFlateHuffmanEncoder, off_enc: &GosFlateHuffmanEncoder, extra_bits: i64) -> GosFlateNumPair {
+    let hs = __go_flate_bw_header_size(w);
+    let size = hs.a +
+        __go_flate_huffman_encoder_bit_length(lit_enc, &w.literal_freq) +
+        __go_flate_huffman_encoder_bit_length(off_enc, &w.offset_freq) +
+        extra_bits;
+    return GosFlateNumPair { a: size, b: hs.b };
+}
+
+fn __go_flate_bw_extra_bit_size(w: &GosFlateHuffmanBitWriter) -> i64 {
+    let length_extra = __go_flate_length_extra_bits();
+    let offset_extra = __go_flate_offset_extra_bits();
+    let total = 0;
+    let i = 0;
+    while i < 29 {
+        total = total + (w.literal_freq[257 + i] as i64) * (length_extra[i] as i64);
+        i = i + 1;
+    }
+    let j = 0;
+    while j < 30 {
+        total = total + (w.offset_freq[j] as i64) * (offset_extra[j] as i64);
+        j = j + 1;
+    }
+    return total;
+}
+
+fn __go_flate_bw_fixed_size(w: &GosFlateHuffmanBitWriter, extra_bits: i64) -> i64 {
+    let fl = __go_flate_fixed_literal_encoding();
+    let fo = __go_flate_fixed_offset_encoding();
+    return 3 +
+        __go_flate_huffman_encoder_bit_length(&fl, &w.literal_freq) +
+        __go_flate_huffman_encoder_bit_length(&fo, &w.offset_freq) +
+        extra_bits;
+}
+
+// storedSize: (size, storable as 1/0). has_input false means Go nil input.
+fn __go_flate_bw_stored_size(input_len: i64, has_input: bool) -> GosFlateNumPair {
+    if !has_input {
+        return GosFlateNumPair { a: 0, b: 0 };
+    };
+    if input_len <= 65535 {
+        return GosFlateNumPair { a: (input_len + 5) * 8, b: 1 };
+    };
+    return GosFlateNumPair { a: 0, b: 0 };
+}
+
+fn __go_flate_bw_write_code(w: &GosFlateHuffmanBitWriter, c: u64) -> void {
+    w.bits = w.bits | (__go_flate_hcode_code64(c) << ((w.nbits % 64) as u64));
+    w.nbits = w.nbits + (__go_flate_hcode_len(c) as i64);
+    if w.nbits >= 48 {
+        __go_flate_bw_flush_bits(w);
+    };
+}
+
+fn __go_flate_bw_flush_bits(w: &GosFlateHuffmanBitWriter) -> void {
+    let bits = w.bits;
+    w.bits = w.bits >> 48;
+    w.nbits = w.nbits - 48;
+    let n = w.nbytes;
+    __go_flate_store_le64_at(&w.bytes, n, bits);
+    let n2 = n + 6;
+    if n2 >= 246 {
+        if !__go_flate_is_nil(w.err) {
+            return;
+        };
+        __go_flate_bw_append_bytes_prefix(w, n2);
+        w.nbytes = 0;
+        return;
+    };
+    w.nbytes = n2;
+}
+
+fn __go_flate_bw_write_dynamic_header(w: &GosFlateHuffmanBitWriter, num_literals: i64, num_offsets: i64, num_codegens: i64, is_eof: bool) -> void {
+    if !__go_flate_is_nil(w.err) {
+        return;
+    };
+    let first_bits = 4;
+    if is_eof {
+        first_bits = 5;
+    };
+    __go_flate_bw_write_bits(w, first_bits, 3);
+    __go_flate_bw_write_bits(w, num_literals - 257, 5);
+    __go_flate_bw_write_bits(w, num_offsets - 1, 5);
+    __go_flate_bw_write_bits(w, num_codegens - 4, 4);
+    let order = __go_flate_codegen_order();
+    let i = 0;
+    while i < num_codegens {
+        let value = __go_flate_hcode_len(w.codegen_encoding.codes[order[i]]);
+        __go_flate_bw_write_bits(w, value as i64, 3);
+        i = i + 1;
+    }
+    let j = 0;
+    while true {
+        let code_word = w.codegen[j];
+        let j2 = j + 1;
+        if code_word == 255u64 {
+            break;
+        };
+        __go_flate_bw_write_code(w, w.codegen_encoding.codes[code_word]);
+        if code_word == 16u64 {
+            __go_flate_bw_write_bits(w, w.codegen[j2] as i64, 2);
+            j = j2 + 1;
+        } else if code_word == 17u64 {
+            __go_flate_bw_write_bits(w, w.codegen[j2] as i64, 3);
+            j = j2 + 1;
+        } else if code_word == 18u64 {
+            __go_flate_bw_write_bits(w, w.codegen[j2] as i64, 7);
+            j = j2 + 1;
+        } else {
+            j = j2;
+        };
+    }
+}
+
+fn __go_flate_bw_write_stored_header(w: &GosFlateHuffmanBitWriter, length: i64, is_eof: bool) -> void {
+    if !__go_flate_is_nil(w.err) {
+        return;
+    };
+    if w.prev_header > 0 {
+        __go_flate_bw_write_code(w, w.literal_encoding.codes[256]);
+        w.prev_header = 0;
+    };
+    if length == 0 && is_eof {
+        __go_flate_bw_write_fixed_header(w, is_eof);
+        __go_flate_bw_write_bits(w, 0, 7);
+        __go_flate_bw_flush(w);
+        return;
+    };
+    let flag = 0;
+    if is_eof {
+        flag = 1;
+    };
+    __go_flate_bw_write_bits(w, flag, 3);
+    __go_flate_bw_flush(w);
+    __go_flate_bw_write_bits(w, length, 16);
+    __go_flate_bw_write_bits(w, 65535 - length, 16);
+}
+
+fn __go_flate_bw_write_fixed_header(w: &GosFlateHuffmanBitWriter, is_eof: bool) -> void {
+    if !__go_flate_is_nil(w.err) {
+        return;
+    };
+    if w.prev_header > 0 {
+        __go_flate_bw_write_code(w, w.literal_encoding.codes[256]);
+        w.prev_header = 0;
+    };
+    let value = 2;
+    if is_eof {
+        value = 3;
+    };
+    __go_flate_bw_write_bits(w, value, 3);
+}
+
+// Emit one code into the bit state; returns true if the caller must
+// abort (a write error was already recorded).
+fn __go_flate_bw_emit(w: &GosFlateHuffmanBitWriter, st: &GosFlateBitState, code: u64, clen: i64) -> bool {
+    st.bits = st.bits | (code << ((st.nbits % 64) as u64));
+    st.nbits = st.nbits + clen;
+    if st.nbits >= 48 {
+        __go_flate_store_le64_at(&w.bytes, st.nbytes, st.bits);
+        st.bits = st.bits >> 48;
+        st.nbits = st.nbits - 48;
+        st.nbytes = st.nbytes + 6;
+        if st.nbytes >= 246 {
+            if !__go_flate_is_nil(w.err) {
+                st.nbytes = 0;
+                return true;
+            };
+            __go_flate_bw_append_bytes_prefix(w, st.nbytes);
+            st.nbytes = 0;
+        };
+    };
+    return false;
+}
+
+// indexTokens: (numLiterals, numOffsets).
+fn __go_flate_bw_index_tokens(w: &GosFlateHuffmanBitWriter, t: &GosFlateTokens) -> GosFlateNumPair {
+    let i = 0;
+    while i < 256 {
+        w.literal_freq[i] = t.lit_hist[i];
+        i = i + 1;
+    }
+    let j = 0;
+    while j < 32 {
+        w.literal_freq[256 + j] = t.extra_hist[j];
+        w.offset_freq[j] = t.off_hist[j];
+        j = j + 1;
+    }
+    if t.n == 0 {
+        return GosFlateNumPair { a: 0, b: 0 };
+    };
+    let num_literals = 289;
+    while w.literal_freq[num_literals - 1] == 0u64 {
+        num_literals = num_literals - 1;
+    }
+    let num_offsets = 32;
+    while num_offsets > 0 && w.offset_freq[num_offsets - 1] == 0u64 {
+        num_offsets = num_offsets - 1;
+    }
+    if num_offsets == 0 {
+        w.offset_freq[0] = 1u64;
+        num_offsets = 1;
+    };
+    return GosFlateNumPair { a: num_literals, b: num_offsets };
+}
+
+fn __go_flate_bw_generate(w: &GosFlateHuffmanBitWriter) -> void {
+    __go_flate_huffman_encoder_generate(&w.literal_encoding, &__go_flate_vec_slice_u64(&w.literal_freq, 0, 286), 15);
+    __go_flate_huffman_encoder_generate(&w.offset_encoding, &__go_flate_vec_slice_u64(&w.offset_freq, 0, 30), 15);
+}
+
+// writeTokens: write the first t.n tokens (minus a trailing EOB,
+// which is deferred) using the given code tables.
+fn __go_flate_bw_write_tokens(w: &GosFlateHuffmanBitWriter, t: &GosFlateTokens, len_codes: &Vec<u64>, off_codes: &Vec<u64>) -> void {
+    if !__go_flate_is_nil(w.err) {
+        return;
+    };
+    if t.n == 0 {
+        return;
+    };
+    let defer_eob = false;
+    let n_tokens = t.n;
+    if t.tokens[t.n - 1] == 256u64 {
+        n_tokens = t.n - 1;
+        defer_eob = true;
+    };
+    let length_base = __go_flate_length_base();
+    let length_extra = __go_flate_length_extra_bits();
+    let offset_combined = __go_flate_offset_combined();
+    let st = GosFlateBitState { bits: w.bits, nbits: w.nbits, nbytes: w.nbytes };
+    let i = 0;
+    while i < n_tokens {
+        let tok = t.tokens[i];
+        if tok < 256u64 {
+            let c = len_codes[tok];
+            if __go_flate_bw_emit(w, &st, __go_flate_hcode_code64(c), __go_flate_hcode_len(c) as i64) {
+                return;
+            };
+            i = i + 1;
+            continue;
+        };
+        let length = __go_flate_token_length(tok);
+        let len_code = __go_flate_length_code(length) & 31u64;
+        let c = len_codes[257 + len_code];
+        if __go_flate_bw_emit(w, &st, __go_flate_hcode_code64(c), __go_flate_hcode_len(c) as i64) {
+            return;
+        };
+        if len_code >= 8u64 {
+            let extra_bits = length_extra[len_code];
+            let extra_length = length - length_base[len_code];
+            if __go_flate_bw_emit(w, &st, extra_length, extra_bits as i64) {
+                return;
+            };
+        };
+        let offset = __go_flate_token_offset(tok);
+        let off_code = (offset >> 16) & 31u64;
+        let c2 = off_codes[off_code];
+        if __go_flate_bw_emit(w, &st, __go_flate_hcode_code64(c2), __go_flate_hcode_len(c2) as i64) {
+            return;
+        };
+        if off_code >= 4u64 {
+            let offset_comb = offset_combined[off_code];
+            let extra = (offset - (offset_comb >> 8)) & 65535u64;
+            if __go_flate_bw_emit(w, &st, extra, (offset_comb & 255u64) as i64) {
+                return;
+            };
+        };
+        i = i + 1;
+    }
+    w.bits = st.bits;
+    w.nbits = st.nbits;
+    w.nbytes = st.nbytes;
+    if defer_eob {
+        __go_flate_bw_write_code(w, len_codes[256]);
+    };
+}
+
+// huffOffset: the static offset encoder for Huffman-only blocks.
+fn __go_flate_huff_offset() -> GosFlateHuffmanEncoder {
+    let freq = __go_flate_zeros_u64(30);
+    freq[0] = 1u64;
+    let h = __go_flate_new_huffman_encoder(30);
+    __go_flate_huffman_encoder_generate(&h, &freq, 15);
+    return h;
+}
+
+// writeBlock: write a block using the smallest encoding.
+fn __go_flate_bw_write_block(w: &GosFlateHuffmanBitWriter, t: &GosFlateTokens, eof: bool, input: &Vec<u8>, has_input: bool) -> void {
+    if !__go_flate_is_nil(w.err) {
+        return;
+    };
+    __go_flate_tokens_add_eob(t);
+    if w.prev_header > 0 {
+        __go_flate_bw_write_code(w, w.literal_encoding.codes[256]);
+        w.prev_header = 0;
+    };
+    let idx = __go_flate_bw_index_tokens(w, t);
+    let num_literals = idx.a;
+    let num_offsets = idx.b;
+    __go_flate_bw_generate(w);
+    let extra_bits = 0;
+    let ss = __go_flate_bw_stored_size(len(input), has_input);
+    let stored_size = ss.a;
+    let storable = ss.b == 1;
+    if storable {
+        extra_bits = __go_flate_bw_extra_bit_size(w);
+    };
+    let use_fixed = true;
+    let size = 2147483647;
+    if t.n < 250 {
+        size = __go_flate_bw_fixed_size(w, extra_bits);
+    };
+    let lit_enc_c = __go_flate_huffman_encoder_clone(&w.literal_encoding);
+    let off_enc_c = __go_flate_huffman_encoder_clone(&w.offset_encoding);
+    __go_flate_bw_generate_codegen(w, num_literals, num_offsets, &lit_enc_c, &off_enc_c);
+    __go_flate_huffman_encoder_generate(&w.codegen_encoding, &w.codegen_freq, 7);
+    let ds = __go_flate_bw_dynamic_size(w, &lit_enc_c, &off_enc_c, extra_bits);
+    let dynamic_size = ds.a;
+    let num_codegens = ds.b;
+    if dynamic_size < size {
+        size = dynamic_size;
+        use_fixed = false;
+    };
+    if storable && stored_size <= size {
+        __go_flate_bw_write_stored_header(w, len(input), eof);
+        __go_flate_bw_write_bytes(w, input);
+        return;
+    };
+    if use_fixed {
+        __go_flate_bw_write_fixed_header(w, eof);
+        let fl = __go_flate_fixed_literal_encoding();
+        let fo = __go_flate_fixed_offset_encoding();
+        __go_flate_bw_write_tokens(w, t, &fl.codes, &fo.codes);
+    } else {
+        __go_flate_bw_write_dynamic_header(w, num_literals, num_offsets, num_codegens, eof);
+        let len_codes_c = __go_flate_vec_slice_u64(&w.literal_encoding.codes, 0, len(w.literal_encoding.codes));
+        let off_codes_c = __go_flate_vec_slice_u64(&w.offset_encoding.codes, 0, len(w.offset_encoding.codes));
+        __go_flate_bw_write_tokens(w, t, &len_codes_c, &off_codes_c);
+    };
+}
+
+// writeBlockDynamic: encode a block with a dynamic Huffman table,
+// reusing the previous table when that is smaller.
+fn __go_flate_bw_write_block_dynamic(w: &GosFlateHuffmanBitWriter, t: &GosFlateTokens, eof: bool, input: &Vec<u8>, has_input: bool, sync_in: bool) -> void {
+    if !__go_flate_is_nil(w.err) {
+        return;
+    };
+    let sync = sync_in || eof;
+    if sync {
+        __go_flate_tokens_add_eob(t);
+    } else {
+        t.extra_hist[0] = 1u64;
+    };
+    if (w.wrote_huffman || eof) && w.prev_header > 0 {
+        __go_flate_bw_write_code(w, w.literal_encoding.codes[256]);
+        w.prev_header = 0;
+        w.wrote_huffman = false;
+    };
+    if w.prev_header > 0 && !__go_flate_bw_can_reuse(w, t) {
+        __go_flate_bw_write_code(w, w.literal_encoding.codes[256]);
+        w.prev_header = 0;
+    };
+    let idx = __go_flate_bw_index_tokens(w, t);
+    let num_literals = idx.a;
+    let num_offsets = idx.b;
+    let extra_bits = 0;
+    let ss = __go_flate_bw_stored_size(len(input), has_input);
+    let ssize = ss.a;
+    let storable = ss.b == 1;
+    if storable || w.prev_header > 0 {
+        extra_bits = __go_flate_bw_extra_bit_size(w);
+    };
+    let size = 0;
+    if w.prev_header > 0 {
+        let new_size = w.prev_header + __go_flate_tokens_estimated_bits(t);
+        let new_size2 = new_size + (__go_flate_hcode_len(w.literal_encoding.codes[256]) as i64) + (new_size >> (w.log_new_table_penalty as u64));
+        let lit_enc_c = __go_flate_huffman_encoder_clone(&w.literal_encoding);
+        let off_enc_c = __go_flate_huffman_encoder_clone(&w.offset_encoding);
+        let reuse_size = __go_flate_bw_dynamic_reuse_size(w, &lit_enc_c, &off_enc_c) + extra_bits;
+        if new_size2 < reuse_size {
+            __go_flate_bw_write_code(w, w.literal_encoding.codes[256]);
+            size = new_size2;
+            w.prev_header = 0;
+        } else {
+            size = reuse_size;
+        };
+        if t.n < 250 {
+            let pre_size = __go_flate_bw_fixed_size(w, extra_bits) + 7;
+            if pre_size < size {
+                if storable && ssize <= size {
+                    __go_flate_bw_write_stored_header(w, len(input), eof);
+                    __go_flate_bw_write_bytes(w, input);
+                    return;
+                };
+                __go_flate_bw_write_fixed_header(w, eof);
+                if !sync {
+                    __go_flate_tokens_add_eob(t);
+                };
+                let fl = __go_flate_fixed_literal_encoding();
+                let fo = __go_flate_fixed_offset_encoding();
+                __go_flate_bw_write_tokens(w, t, &fl.codes, &fo.codes);
+                return;
+            };
+        };
+        if storable && ssize <= size {
+            __go_flate_bw_write_stored_header(w, len(input), eof);
+            __go_flate_bw_write_bytes(w, input);
+            return;
+        };
+    };
+    if w.prev_header == 0 {
+        w.literal_freq[256] = 1u64;
+        __go_flate_bw_generate(w);
+        let lit_enc_c = __go_flate_huffman_encoder_clone(&w.literal_encoding);
+        let off_enc_c = __go_flate_huffman_encoder_clone(&w.offset_encoding);
+        __go_flate_bw_generate_codegen(w, num_literals, num_offsets, &lit_enc_c, &off_enc_c);
+        __go_flate_huffman_encoder_generate(&w.codegen_encoding, &w.codegen_freq, 7);
+        let ds = __go_flate_bw_dynamic_size(w, &lit_enc_c, &off_enc_c, extra_bits);
+        size = ds.a;
+        let num_codegens = ds.b;
+        if t.n < 250 {
+            let pre_size = __go_flate_bw_fixed_size(w, extra_bits);
+            if pre_size <= size {
+                if storable && ssize <= pre_size {
+                    __go_flate_bw_write_stored_header(w, len(input), eof);
+                    __go_flate_bw_write_bytes(w, input);
+                    return;
+                };
+                __go_flate_bw_write_fixed_header(w, eof);
+                if !sync {
+                    __go_flate_tokens_add_eob(t);
+                };
+                let fl = __go_flate_fixed_literal_encoding();
+                let fo = __go_flate_fixed_offset_encoding();
+                __go_flate_bw_write_tokens(w, t, &fl.codes, &fo.codes);
+                return;
+            };
+        };
+        if storable && ssize <= size {
+            __go_flate_bw_write_stored_header(w, len(input), eof);
+            __go_flate_bw_write_bytes(w, input);
+            return;
+        };
+        __go_flate_bw_write_dynamic_header(w, num_literals, num_offsets, num_codegens, eof);
+        if !sync {
+            let hs = __go_flate_bw_header_size(w);
+            w.prev_header = hs.a;
+        };
+        w.wrote_huffman = false;
+    };
+    if sync {
+        w.prev_header = 0;
+    };
+    let len_codes_c = __go_flate_vec_slice_u64(&w.literal_encoding.codes, 0, len(w.literal_encoding.codes));
+    let off_codes_c = __go_flate_vec_slice_u64(&w.offset_encoding.codes, 0, len(w.offset_encoding.codes));
+    __go_flate_bw_write_tokens(w, t, &len_codes_c, &off_codes_c);
+}
+
+// writeBlockHuff: Huffman-only encoding (level -2 and small blocks).
+fn __go_flate_bw_write_block_huff(w: &GosFlateHuffmanBitWriter, eof: bool, input: &Vec<u8>, sync: bool) -> void {
+    if !__go_flate_is_nil(w.err) {
+        return;
+    };
+    let i = 0;
+    while i < 289 {
+        w.literal_freq[i] = 0u64;
+        i = i + 1;
+    }
+    if !w.wrote_huffman {
+        let j = 0;
+        while j < 32 {
+            w.offset_freq[j] = 0u64;
+            j = j + 1;
+        }
+    };
+    let ss = __go_flate_bw_stored_size(len(input), true);
+    let ssize = ss.a;
+    let storable = ss.b == 1;
+    __go_flate_histogram_range(input, 0, len(input), &w.literal_freq);
+    if storable && len(input) > 1024 {
+        let abs = 0.0;
+        let avg = (len(input) as f64) / 256.0;
+        let maxv = ((len(input) * 2) as f64);
+        let k = 0;
+        while k < 256 {
+            let diff = (w.literal_freq[k] as f64) - avg;
+            abs = abs + diff * diff;
+            if abs >= maxv {
+                break;
+            };
+            k = k + 1;
+        }
+        if abs < maxv {
+            __go_flate_bw_write_stored_header(w, len(input), eof);
+            __go_flate_bw_write_bytes(w, input);
+            return;
+        };
+    };
+    w.literal_freq[256] = 1u64;
+    __go_flate_huffman_encoder_generate(&w.tmp_lit_encoding, &__go_flate_vec_slice_u64(&w.literal_freq, 0, 257), 15);
+    let est_bits = __go_flate_huffman_encoder_can_encode_len(&w.tmp_lit_encoding, &__go_flate_vec_slice_u64(&w.literal_freq, 0, 257));
+    let est = __go_flate_bw_write_block_huff_est(w, est_bits);
+    if storable && ssize <= est {
+        __go_flate_bw_write_stored_header(w, len(input), eof);
+        __go_flate_bw_write_bytes(w, input);
+        return;
+    };
+    if w.prev_header > 0 {
+        let reuse_size = __go_flate_huffman_encoder_can_encode_len(&w.literal_encoding, &__go_flate_vec_slice_u64(&w.literal_freq, 0, 256));
+        if est < reuse_size {
+            __go_flate_bw_write_code(w, w.literal_encoding.codes[256]);
+            w.prev_header = 0;
+        };
+    };
+    if w.prev_header == 0 {
+        let tmp = w.literal_encoding;
+        w.literal_encoding = w.tmp_lit_encoding;
+        w.tmp_lit_encoding = tmp;
+        let ho = __go_flate_huff_offset();
+        let lit_enc_c = __go_flate_huffman_encoder_clone(&w.literal_encoding);
+        __go_flate_bw_generate_codegen(w, 257, 1, &lit_enc_c, &ho);
+        __go_flate_huffman_encoder_generate(&w.codegen_encoding, &w.codegen_freq, 7);
+        let num_codegens = __go_flate_bw_num_codegens(w);
+        __go_flate_bw_write_dynamic_header(w, 257, 1, num_codegens, eof);
+        w.wrote_huffman = true;
+        let hs = __go_flate_bw_header_size(w);
+        w.prev_header = hs.a;
+    };
+    let st = GosFlateBitState { bits: w.bits, nbits: w.nbits, nbytes: w.nbytes };
+    let m = 0;
+    while m < len(input) {
+        let c = w.literal_encoding.codes[input[m] as u64];
+        if __go_flate_bw_emit(w, &st, __go_flate_hcode_code64(c), __go_flate_hcode_len(c) as i64) {
+            return;
+        };
+        m = m + 1;
+    }
+    w.bits = st.bits;
+    w.nbits = st.nbits;
+    w.nbytes = st.nbytes;
+    if w.nbits >= 48 {
+        __go_flate_bw_flush_bits(w);
+    };
+    if eof || sync {
+        __go_flate_bw_write_code(w, w.literal_encoding.codes[256]);
+        w.prev_header = 0;
+        w.wrote_huffman = false;
+    };
+}
+
+// estBits for writeBlockHuff: canEncodeLen + prevHeader (+ 560 when no
+// previous header) + penalty shift.
+fn __go_flate_bw_write_block_huff_est(w: &GosFlateHuffmanBitWriter, est_bits: i64) -> i64 {
+    if est_bits >= 2147483647 {
+        return est_bits;
+    };
+    let eb = est_bits + w.prev_header;
+    let eb2 = eb;
+    if w.prev_header == 0 {
+        eb2 = eb2 + 560;
+    };
+    eb2 = eb2 + (eb2 >> (w.log_new_table_penalty as u64));
+    return eb2;
+}
+
+// ---------- fastEnc (deflatefast.go, level1-6.go) ----------
+// D8: the six Go level types share one struct; the level field selects
+// the algorithm. table/table_prev hold short-hash entries (L3's prev
+// is table_prev); b_table/b_table_prev hold long-hash entries (L5/L6
+// prev is b_table_prev). All entries are absolute offsets (i64).
+
+fn __go_flate_clear_i64(v: &Vec<i64>) -> void {
+    let i = 0;
+    while i < len(v) {
+        v[i] = 0;
+        i = i + 1;
+    }
+}
+
+fn __go_flate_new_fast_enc(level: i64) -> GosFlateFastEnc {
+    let gen = GosFlateFastGen { hist: Vec::new(), cur: 65535 };
+    if level == 1 {
+        return GosFlateFastEnc { level: 1, gen: gen, table: __go_flate_zeros_i64(32768), table_prev: Vec::new(), b_table: Vec::new(), b_table_prev: Vec::new() };
+    } else if level == 2 {
+        return GosFlateFastEnc { level: 2, gen: gen, table: __go_flate_zeros_i64(131072), table_prev: Vec::new(), b_table: Vec::new(), b_table_prev: Vec::new() };
+    } else if level == 3 {
+        return GosFlateFastEnc { level: 3, gen: gen, table: __go_flate_zeros_i64(65536), table_prev: __go_flate_zeros_i64(65536), b_table: Vec::new(), b_table_prev: Vec::new() };
+    } else if level == 4 {
+        return GosFlateFastEnc { level: 4, gen: gen, table: __go_flate_zeros_i64(32768), table_prev: Vec::new(), b_table: __go_flate_zeros_i64(32768), b_table_prev: Vec::new() };
+    } else if level == 5 {
+        return GosFlateFastEnc { level: 5, gen: gen, table: __go_flate_zeros_i64(32768), table_prev: Vec::new(), b_table: __go_flate_zeros_i64(32768), b_table_prev: __go_flate_zeros_i64(32768) };
+    } else if level == 6 {
+        return GosFlateFastEnc { level: 6, gen: gen, table: __go_flate_zeros_i64(32768), table_prev: Vec::new(), b_table: __go_flate_zeros_i64(32768), b_table_prev: __go_flate_zeros_i64(32768) };
+    };
+    panic(77475);
+}
+
+// fastGen.addBlock: append src to the history; return the start offset.
+fn __go_flate_fastgen_add_block(gen: &GosFlateFastGen, src: &Vec<u8>) -> i64 {
+    let cap_hist = 327675;
+    if len(gen.hist) + len(src) > cap_hist {
+        if len(gen.hist) == 0 {
+            // First block: allocate (no-op in this model).
+        } else {
+            if cap_hist < 65536 {
+                panic(77476);
+            };
+            let offset = (len(gen.hist) as i64) - 32768;
+            __go_flate_copy_within(&gen.hist, 0, offset, 32768);
+            gen.hist = __go_flate_vec_slice_u8(&gen.hist, 0, 32768);
+            gen.cur = gen.cur + offset;
+        };
+    };
+    let s = len(gen.hist) as i64;
+    __go_flate_append_slice_u8(&gen.hist, src, 0, len(src));
+    return s;
+}
+
+fn __go_flate_fastgen_match_len_limited(s: i64, t: i64, src: &Vec<u8>) -> i64 {
+    let end = __go_flate_min_i64(s + 254, len(src));
+    return __go_flate_match_len_at(src, s, end - s, t);
+}
+
+fn __go_flate_fastgen_match_len_long(s: i64, t: i64, src: &Vec<u8>) -> i64 {
+    return __go_flate_match_len_at(src, s, len(src) - s, t);
+}
+
+fn __go_flate_fastgen_reset(gen: &GosFlateFastGen) -> void {
+    if gen.cur <= 2147090437 {
+        gen.cur = gen.cur + 32768 + (len(gen.hist) as i64);
+    };
+    gen.hist = Vec::new();
+}
+
+fn __go_flate_fast_reset(e: &GosFlateFastEnc) -> void {
+    __go_flate_fastgen_reset(&e.gen);
+}
+
+fn __go_flate_fast_encode(e: &GosFlateFastEnc, dst: &GosFlateTokens, src: &Vec<u8>) -> void {
+    if e.level == 1 {
+        __go_flate_fast_encode_l1(e, dst, src);
+    } else if e.level == 2 {
+        __go_flate_fast_encode_l2(e, dst, src);
+    } else if e.level == 3 {
+        __go_flate_fast_encode_l3(e, dst, src);
+    } else if e.level == 4 {
+        __go_flate_fast_encode_l4(e, dst, src);
+    } else if e.level == 5 {
+        __go_flate_fast_encode_l5(e, dst, src);
+    } else if e.level == 6 {
+        __go_flate_fast_encode_l6(e, dst, src);
+    } else {
+        panic(77475);
+    };
+}
+
+// Wraparound guards: shift table offsets down when cur reaches
+// bufferReset. Independent rule (L1-L4): each entry is zeroed when
+// at/below minOff, else shifted by cur-maxMatchOffset. Coupled rule
+// (L5/L6 long table): when the cur entry is zeroed, its prev is
+// zeroed too.
+fn __go_flate_shift_table_independent(tab: &Vec<i64>, min_off: i64, cur0: i64) -> void {
+    let i = 0;
+    while i < len(tab) {
+        let v = tab[i];
+        if v <= min_off {
+            tab[i] = 0;
+        } else {
+            tab[i] = v - cur0 + 32768;
+        };
+        i = i + 1;
+    }
+}
+
+fn __go_flate_shift_table_coupled(cur_tab: &Vec<i64>, prev_tab: &Vec<i64>, min_off: i64, cur0: i64) -> void {
+    let i = 0;
+    while i < len(cur_tab) {
+        let v = cur_tab[i];
+        if v <= min_off {
+            cur_tab[i] = 0;
+            prev_tab[i] = 0;
+        } else {
+            cur_tab[i] = v - cur0 + 32768;
+            let pv = prev_tab[i];
+            if pv <= min_off {
+                prev_tab[i] = 0;
+            } else {
+                prev_tab[i] = pv - cur0 + 32768;
+            };
+        };
+        i = i + 1;
+    }
+}
+
+// Guard for levels 1-2 (single table).
+fn __go_flate_fast_guard_12(e: &GosFlateFastEnc) -> void {
+    while e.gen.cur >= 2147090437 {
+        if len(e.gen.hist) == 0 {
+            __go_flate_clear_i64(&e.table);
+            e.gen.cur = 32768;
+            break;
+        };
+        let min_off = e.gen.cur + (len(e.gen.hist) as i64) - 32768;
+        __go_flate_shift_table_independent(&e.table, min_off, e.gen.cur);
+        e.gen.cur = 32768;
+    }
+}
+
+// Guard for level 3 (cur/prev tables, independent shift).
+fn __go_flate_fast_guard_3(e: &GosFlateFastEnc) -> void {
+    while e.gen.cur >= 2147090437 {
+        if len(e.gen.hist) == 0 {
+            __go_flate_clear_i64(&e.table);
+            __go_flate_clear_i64(&e.table_prev);
+            e.gen.cur = 32768;
+            break;
+        };
+        let min_off = e.gen.cur + (len(e.gen.hist) as i64) - 32768;
+        __go_flate_shift_table_independent(&e.table, min_off, e.gen.cur);
+        __go_flate_shift_table_independent(&e.table_prev, min_off, e.gen.cur);
+        e.gen.cur = 32768;
+    }
+}
+
+// Guard for level 4 (short + long tables, independent shift).
+fn __go_flate_fast_guard_4(e: &GosFlateFastEnc) -> void {
+    while e.gen.cur >= 2147090437 {
+        if len(e.gen.hist) == 0 {
+            __go_flate_clear_i64(&e.table);
+            __go_flate_clear_i64(&e.b_table);
+            e.gen.cur = 32768;
+            break;
+        };
+        let min_off = e.gen.cur + (len(e.gen.hist) as i64) - 32768;
+        __go_flate_shift_table_independent(&e.table, min_off, e.gen.cur);
+        __go_flate_shift_table_independent(&e.b_table, min_off, e.gen.cur);
+        e.gen.cur = 32768;
+    }
+}
+
+// Guard for levels 5-6 (short table independent, long table coupled).
+fn __go_flate_fast_guard_56(e: &GosFlateFastEnc) -> void {
+    while e.gen.cur >= 2147090437 {
+        if len(e.gen.hist) == 0 {
+            __go_flate_clear_i64(&e.table);
+            __go_flate_clear_i64(&e.b_table);
+            __go_flate_clear_i64(&e.b_table_prev);
+            e.gen.cur = 32768;
+            break;
+        };
+        let min_off = e.gen.cur + (len(e.gen.hist) as i64) - 32768;
+        __go_flate_shift_table_independent(&e.table, min_off, e.gen.cur);
+        __go_flate_shift_table_coupled(&e.b_table, &e.b_table_prev, min_off, e.gen.cur);
+        e.gen.cur = 32768;
+    }
+}
+
+// Level 1: single small table, 5-byte hashes, sparse indexing.
+fn __go_flate_fast_encode_l1(e: &GosFlateFastEnc, dst: &GosFlateTokens, src: &Vec<u8>) -> void {
+    __go_flate_fast_guard_12(e);
+    let s = __go_flate_fastgen_add_block(&e.gen, src);
+    if len(src) < 13 {
+        dst.n = len(src);
+        return;
+    };
+    let next_emit = s;
+    let s_limit = (len(e.gen.hist) as i64) - 11;
+    let cv = __go_flate_load_le64_at(&e.gen.hist, s);
+    let done = false;
+    while !done {
+        // SEARCH: find the next match (s, t, next_s) or set done.
+        let next_s = s;
+        let t = 0;
+        let found = false;
+        while !found {
+            let next_hash = __go_flate_hash_len(cv, 15u64, 5u64);
+            let candidate = e.table[next_hash];
+            next_s = s + 2 + ((s - next_emit) >> 5);
+            if next_s > s_limit {
+                done = true;
+                break;
+            };
+            let now = __go_flate_load_le64_at(&e.gen.hist, next_s);
+            e.table[next_hash] = s + e.gen.cur;
+            let next_hash2 = __go_flate_hash_len(now, 15u64, 5u64);
+            t = candidate - e.gen.cur;
+            if s - t < 32768 && (cv & 4294967295u64) == __go_flate_load_le32_at(&e.gen.hist, t) {
+                e.table[next_hash2] = next_s + e.gen.cur;
+                found = true;
+                break;
+            };
+            // Do one right away at next_s.
+            cv = now;
+            s = next_s;
+            next_s = next_s + 1;
+            let candidate2 = e.table[next_hash2];
+            now = now >> 8;
+            e.table[next_hash2] = s + e.gen.cur;
+            t = candidate2 - e.gen.cur;
+            if s - t < 32768 && (cv & 4294967295u64) == __go_flate_load_le32_at(&e.gen.hist, t) {
+                e.table[next_hash2] = next_s + e.gen.cur;
+                found = true;
+                break;
+            };
+            cv = now;
+            s = next_s;
+        }
+        if done {
+            break;
+        };
+        // EXTEND: extend the match, emit literals + match, advance.
+        let extend_done = false;
+        while !extend_done {
+            let l = __go_flate_fastgen_match_len_long(s + 4, t + 4, &e.gen.hist) + 4;
+            while t > 0 && s > next_emit && e.gen.hist[t - 1] == e.gen.hist[s - 1] {
+                s = s - 1;
+                t = t - 1;
+                l = l + 1;
+            }
+            if next_emit < s {
+                __go_flate_tokens_emit_literals(dst, &e.gen.hist, next_emit, s - next_emit);
+            };
+            __go_flate_tokens_add_match_long(dst, l, (s - t - 1) as u64);
+            s = s + l;
+            next_emit = s;
+            if next_s >= s {
+                s = next_s + 1;
+            };
+            if s >= s_limit {
+                if s + l + 8 < (len(e.gen.hist) as i64) {
+                    let cvx = __go_flate_load_le64_at(&e.gen.hist, s);
+                    e.table[__go_flate_hash_len(cvx, 15u64, 5u64)] = s + e.gen.cur;
+                };
+                done = true;
+                break;
+            };
+            let x = __go_flate_load_le64_at(&e.gen.hist, s - 2);
+            let o = e.gen.cur + s - 2;
+            let prev_hash = __go_flate_hash_len(x, 15u64, 5u64);
+            e.table[prev_hash] = o;
+            x = x >> 16;
+            let curr_hash = __go_flate_hash_len(x, 15u64, 5u64);
+            let candidate3 = e.table[curr_hash];
+            e.table[curr_hash] = o + 2;
+            t = candidate3 - e.gen.cur;
+            if s - t > 32768 || (x & 4294967295u64) != __go_flate_load_le32_at(&e.gen.hist, t) {
+                cv = x >> 8;
+                s = s + 1;
+                extend_done = true;
+                break;
+            };
+            // Match at the new s,t: continue extending.
+        }
+        if done {
+            break;
+        };
+        // Back to SEARCH with current s/cv.
+    }
+    // emitRemainder
+    if next_emit < (len(e.gen.hist) as i64) {
+        if dst.n == 0 {
+            return;
+        };
+        __go_flate_tokens_emit_literals(dst, &e.gen.hist, next_emit, (len(e.gen.hist) as i64) - next_emit);
+    };
+}
+
+// Level 2: like level 1, larger table (17 bits).
+fn __go_flate_fast_encode_l2(e: &GosFlateFastEnc, dst: &GosFlateTokens, src: &Vec<u8>) -> void {
+    __go_flate_fast_guard_12(e);
+    let s = __go_flate_fastgen_add_block(&e.gen, src);
+    if len(src) < 13 {
+        dst.n = len(src);
+        return;
+    };
+    let next_emit = s;
+    let s_limit = (len(e.gen.hist) as i64) - 11;
+    let cv = __go_flate_load_le64_at(&e.gen.hist, s);
+    let done = false;
+    while !done {
+        // SEARCH.
+        let next_s = s;
+        let candidate = 0;
+        let found = false;
+        while !found {
+            let next_hash = __go_flate_hash_len(cv, 17u64, 5u64);
+            s = next_s;
+            next_s = s + 2 + ((s - next_emit) >> 5);
+            if next_s > s_limit {
+                done = true;
+                break;
+            };
+            candidate = e.table[next_hash];
+            let now = __go_flate_load_le64_at(&e.gen.hist, next_s);
+            e.table[next_hash] = s + e.gen.cur;
+            let next_hash2 = __go_flate_hash_len(now, 17u64, 5u64);
+            let offset = s - (candidate - e.gen.cur);
+            if offset < 32768 && (cv & 4294967295u64) == __go_flate_load_le32_at(&e.gen.hist, candidate - e.gen.cur) {
+                e.table[next_hash2] = next_s + e.gen.cur;
+                found = true;
+                break;
+            };
+            cv = now;
+            s = next_s;
+            next_s = next_s + 1;
+            candidate = e.table[next_hash2];
+            now = now >> 8;
+            e.table[next_hash2] = s + e.gen.cur;
+            let offset2 = s - (candidate - e.gen.cur);
+            if offset2 < 32768 && (cv & 4294967295u64) == __go_flate_load_le32_at(&e.gen.hist, candidate - e.gen.cur) {
+                found = true;
+                break;
+            };
+            cv = now;
+        }
+        if done {
+            break;
+        };
+        // EXTEND.
+        let t = candidate - e.gen.cur;
+        let extend_done = false;
+        while !extend_done {
+            let l = __go_flate_fastgen_match_len_long(s + 4, t + 4, &e.gen.hist) + 4;
+            while t > 0 && s > next_emit && e.gen.hist[t - 1] == e.gen.hist[s - 1] {
+                s = s - 1;
+                t = t - 1;
+                l = l + 1;
+            }
+            if next_emit < s {
+                __go_flate_tokens_emit_literals(dst, &e.gen.hist, next_emit, s - next_emit);
+            };
+            __go_flate_tokens_add_match_long(dst, l, (s - t - 1) as u64);
+            s = s + l;
+            next_emit = s;
+            if next_s >= s {
+                s = next_s + 1;
+            };
+            if s >= s_limit {
+                if s + l + 8 < (len(e.gen.hist) as i64) {
+                    let cvx = __go_flate_load_le64_at(&e.gen.hist, s);
+                    e.table[__go_flate_hash_len(cvx, 17u64, 5u64)] = s + e.gen.cur;
+                };
+                done = true;
+                break;
+            };
+            // Store every second hash in-between, offset by 1.
+            let i = s - l + 2;
+            while i < s - 5 {
+                let x = __go_flate_load_le64_at(&e.gen.hist, i);
+                e.table[__go_flate_hash_len(x, 17u64, 5u64)] = e.gen.cur + i;
+                let x2 = x >> 16;
+                e.table[__go_flate_hash_len(x2, 17u64, 5u64)] = e.gen.cur + i + 2;
+                let x3 = x2 >> 16;
+                e.table[__go_flate_hash_len(x3, 17u64, 5u64)] = e.gen.cur + i + 4;
+                i = i + 7;
+            }
+            let x = __go_flate_load_le64_at(&e.gen.hist, s - 2);
+            let o = e.gen.cur + s - 2;
+            let prev_hash = __go_flate_hash_len(x, 17u64, 5u64);
+            let prev_hash2 = __go_flate_hash_len(x >> 8, 17u64, 5u64);
+            e.table[prev_hash] = o;
+            e.table[prev_hash2] = o + 1;
+            let curr_hash = __go_flate_hash_len(x >> 16, 17u64, 5u64);
+            let candidate2 = e.table[curr_hash];
+            e.table[curr_hash] = o + 2;
+            let offset = s - (candidate2 - e.gen.cur);
+            if offset > 32768 || ((x >> 16) & 4294967295u64) != __go_flate_load_le32_at(&e.gen.hist, candidate2 - e.gen.cur) {
+                cv = x >> 24;
+                s = s + 1;
+                extend_done = true;
+                break;
+            };
+            t = candidate2 - e.gen.cur;
+            // Continue extending at the new s,t.
+        }
+        if done {
+            break;
+        };
+    }
+    // emitRemainder
+    if next_emit < (len(e.gen.hist) as i64) {
+        if dst.n == 0 {
+            return;
+        };
+        __go_flate_tokens_emit_literals(dst, &e.gen.hist, next_emit, (len(e.gen.hist) as i64) - next_emit);
+    };
+}
+
+// Level 3: like level 2, smaller table, two candidates per entry.
+fn __go_flate_fast_encode_l3(e: &GosFlateFastEnc, dst: &GosFlateTokens, src: &Vec<u8>) -> void {
+    __go_flate_fast_guard_3(e);
+    let s = __go_flate_fastgen_add_block(&e.gen, src);
+    if len(src) < 13 {
+        dst.n = len(src);
+        return;
+    };
+    let next_emit = s;
+    let s_limit = (len(e.gen.hist) as i64) - 11;
+    let cv = __go_flate_load_le64_at(&e.gen.hist, s);
+    let done = false;
+    while !done {
+        // SEARCH (two candidates per hash entry).
+        let next_s = s;
+        let candidate = 0;
+        let found = false;
+        while !found {
+            let next_hash = __go_flate_hash_len(cv, 16u64, 5u64);
+            s = next_s;
+            next_s = s + 1 + ((s - next_emit) >> 7);
+            if next_s > s_limit {
+                done = true;
+                break;
+            };
+            let cand_cur = e.table[next_hash];
+            let cand_prev = e.table_prev[next_hash];
+            let now = __go_flate_load_le64_at(&e.gen.hist, next_s);
+            let min_offset = e.gen.cur + s - (32768 - 4);
+            e.table_prev[next_hash] = cand_cur;
+            e.table[next_hash] = s + e.gen.cur;
+            candidate = cand_cur;
+            if candidate < min_offset {
+                cv = now;
+                continue;
+            };
+            if (cv & 4294967295u64) == __go_flate_load_le32_at(&e.gen.hist, candidate - e.gen.cur) {
+                if cand_prev < min_offset || (cv & 4294967295u64) != __go_flate_load_le32_at(&e.gen.hist, cand_prev - e.gen.cur) {
+                    found = true;
+                    break;
+                };
+                // Both match; pick the longest.
+                let offset = s - (candidate - e.gen.cur);
+                let o2 = s - (cand_prev - e.gen.cur);
+                let l1 = __go_flate_match_len_at(&e.gen.hist, s + 4, (len(e.gen.hist) as i64) - (s + 4), s - offset + 4);
+                let l2 = __go_flate_match_len_at(&e.gen.hist, s + 4, (len(e.gen.hist) as i64) - (s + 4), s - o2 + 4);
+                if l2 > l1 {
+                    candidate = cand_prev;
+                };
+                found = true;
+                break;
+            } else {
+                candidate = cand_prev;
+                if candidate > min_offset && (cv & 4294967295u64) == __go_flate_load_le32_at(&e.gen.hist, candidate - e.gen.cur) {
+                    found = true;
+                    break;
+                };
+            };
+            cv = now;
+        }
+        if done {
+            break;
+        };
+        // EXTEND.
+        let t = candidate - e.gen.cur;
+        let extend_done = false;
+        while !extend_done {
+            let l = __go_flate_fastgen_match_len_long(s + 4, t + 4, &e.gen.hist) + 4;
+            while t > 0 && s > next_emit && e.gen.hist[t - 1] == e.gen.hist[s - 1] {
+                s = s - 1;
+                t = t - 1;
+                l = l + 1;
+            }
+            if next_emit < s {
+                __go_flate_tokens_emit_literals(dst, &e.gen.hist, next_emit, s - next_emit);
+            };
+            __go_flate_tokens_add_match_long(dst, l, (s - t - 1) as u64);
+            s = s + l;
+            next_emit = s;
+            if next_s >= s {
+                s = next_s + 1;
+            };
+            if s >= s_limit {
+                t = t + l;
+                if t + 8 < (len(e.gen.hist) as i64) && t > 0 {
+                    let cvx = __go_flate_load_le64_at(&e.gen.hist, t);
+                    let nh = __go_flate_hash_len(cvx, 16u64, 5u64);
+                    e.table_prev[nh] = e.table[nh];
+                    e.table[nh] = e.gen.cur + t;
+                };
+                done = true;
+                break;
+            };
+            // Store every 5th hash in-between.
+            let i = s - l + 2;
+            while i < s - 5 {
+                let nh = __go_flate_hash_len(__go_flate_load_le64_at(&e.gen.hist, i), 16u64, 5u64);
+                e.table_prev[nh] = e.table[nh];
+                e.table[nh] = e.gen.cur + i;
+                i = i + 6;
+            }
+            let x = __go_flate_load_le64_at(&e.gen.hist, s - 2);
+            let prev_hash = __go_flate_hash_len(x, 16u64, 5u64);
+            e.table_prev[prev_hash] = e.table[prev_hash];
+            e.table[prev_hash] = e.gen.cur + s - 2;
+            let x2 = x >> 8;
+            let prev_hash2 = __go_flate_hash_len(x2, 16u64, 5u64);
+            e.table_prev[prev_hash2] = e.table[prev_hash2];
+            e.table[prev_hash2] = e.gen.cur + s - 1;
+            let x3 = x2 >> 8;
+            let curr_hash = __go_flate_hash_len(x3, 16u64, 5u64);
+            let cand_cur2 = e.table[curr_hash];
+            let cand_prev2 = e.table_prev[curr_hash];
+            cv = x3;
+            e.table_prev[curr_hash] = cand_cur2;
+            e.table[curr_hash] = s + e.gen.cur;
+            let candidate2 = cand_cur2;
+            let min_offset2 = e.gen.cur + s - (32768 - 4);
+            if candidate2 > min_offset2 {
+                if (cv & 4294967295u64) == __go_flate_load_le32_at(&e.gen.hist, candidate2 - e.gen.cur) {
+                    t = candidate2 - e.gen.cur;
+                    continue;
+                };
+                let candidate3 = cand_prev2;
+                if candidate3 > min_offset2 && (cv & 4294967295u64) == __go_flate_load_le32_at(&e.gen.hist, candidate3 - e.gen.cur) {
+                    t = candidate3 - e.gen.cur;
+                    continue;
+                };
+            };
+            cv = x3 >> 8;
+            s = s + 1;
+            extend_done = true;
+            break;
+        }
+        if done {
+            break;
+        };
+    }
+    // emitRemainder
+    if next_emit < (len(e.gen.hist) as i64) {
+        if dst.n == 0 {
+            return;
+        };
+        __go_flate_tokens_emit_literals(dst, &e.gen.hist, next_emit, (len(e.gen.hist) as i64) - next_emit);
+    };
+}
+
+// Level 4: two tables, 4-byte short and 7-byte long hashes.
+fn __go_flate_fast_encode_l4(e: &GosFlateFastEnc, dst: &GosFlateTokens, src: &Vec<u8>) -> void {
+    __go_flate_fast_guard_4(e);
+    let s = __go_flate_fastgen_add_block(&e.gen, src);
+    if len(src) < 13 {
+        dst.n = len(src);
+        return;
+    };
+    let next_emit = s;
+    let s_limit = (len(e.gen.hist) as i64) - 11;
+    let cv = __go_flate_load_le64_at(&e.gen.hist, s);
+    let done = false;
+    while !done {
+        // SEARCH (short + long candidates).
+        let next_s = s;
+        let t = 0;
+        let found = false;
+        while !found {
+            let next_hash_s = __go_flate_hash_len(cv, 15u64, 4u64);
+            let next_hash_l = __go_flate_hash_len(cv, 15u64, 7u64);
+            s = next_s;
+            next_s = s + 1 + ((s - next_emit) >> 6);
+            if next_s > s_limit {
+                done = true;
+                break;
+            };
+            let s_candidate = e.table[next_hash_s];
+            let l_candidate = e.b_table[next_hash_l];
+            let next = __go_flate_load_le64_at(&e.gen.hist, next_s);
+            let entry = s + e.gen.cur;
+            e.table[next_hash_s] = entry;
+            e.b_table[next_hash_l] = entry;
+            t = l_candidate - e.gen.cur;
+            if s - t < 32768 && (cv & 4294967295u64) == __go_flate_load_le32_at(&e.gen.hist, t) {
+                found = true;
+                break;
+            };
+            t = s_candidate - e.gen.cur;
+            if s - t < 32768 && (cv & 4294967295u64) == __go_flate_load_le32_at(&e.gen.hist, t) {
+                let l_candidate2 = e.b_table[__go_flate_hash_len(next, 15u64, 7u64)];
+                let l_off = l_candidate2 - e.gen.cur;
+                if next_s - l_off < 32768 && __go_flate_load_le32_at(&e.gen.hist, l_off) == (next & 4294967295u64) {
+                    let l1 = __go_flate_match_len_at(&e.gen.hist, s + 4, (len(e.gen.hist) as i64) - (s + 4), t + 4);
+                    let l2 = __go_flate_match_len_at(&e.gen.hist, next_s + 4, (len(e.gen.hist) as i64) - (next_s + 4), next_s - l_off + 4);
+                    if l2 > l1 {
+                        s = next_s;
+                        t = l_candidate2 - e.gen.cur;
+                    };
+                };
+                found = true;
+                break;
+            };
+            cv = next;
+        }
+        if done {
+            break;
+        };
+        // EXTEND (single match; L4 has no inner extend loop).
+        let l = __go_flate_fastgen_match_len_long(s + 4, t + 4, &e.gen.hist) + 4;
+        while t > 0 && s > next_emit && e.gen.hist[t - 1] == e.gen.hist[s - 1] {
+            s = s - 1;
+            t = t - 1;
+            l = l + 1;
+        }
+        if next_emit < s {
+            __go_flate_tokens_emit_literals(dst, &e.gen.hist, next_emit, s - next_emit);
+        };
+        __go_flate_tokens_add_match_long(dst, l, (s - t - 1) as u64);
+        s = s + l;
+        next_emit = s;
+        if next_s >= s {
+            s = next_s + 1;
+        };
+        if s >= s_limit {
+            if s + 8 < (len(e.gen.hist) as i64) {
+                let cvx = __go_flate_load_le64_at(&e.gen.hist, s);
+                e.table[__go_flate_hash_len(cvx, 15u64, 4u64)] = s + e.gen.cur;
+                e.b_table[__go_flate_hash_len(cvx, 15u64, 7u64)] = s + e.gen.cur;
+            };
+            done = true;
+            break;
+        };
+        // Store every 3rd hash in-between.
+        let i = next_s;
+        if i < s - 1 {
+            let cvx = __go_flate_load_le64_at(&e.gen.hist, i);
+            let tt = i + e.gen.cur;
+            let t2 = tt + 1;
+            e.b_table[__go_flate_hash_len(cvx, 15u64, 7u64)] = tt;
+            e.b_table[__go_flate_hash_len(cvx >> 8, 15u64, 7u64)] = t2;
+            e.table[__go_flate_hash_len(cvx >> 8, 15u64, 4u64)] = t2;
+            i = i + 3;
+            while i < s - 1 {
+                let cvy = __go_flate_load_le64_at(&e.gen.hist, i);
+                let tty = i + e.gen.cur;
+                let t2y = tty + 1;
+                e.b_table[__go_flate_hash_len(cvy, 15u64, 7u64)] = tty;
+                e.b_table[__go_flate_hash_len(cvy >> 8, 15u64, 7u64)] = t2y;
+                e.table[__go_flate_hash_len(cvy >> 8, 15u64, 4u64)] = t2y;
+                i = i + 3;
+            }
+        };
+        let x = __go_flate_load_le64_at(&e.gen.hist, s - 1);
+        let o = e.gen.cur + s - 1;
+        e.table[__go_flate_hash_len(x, 15u64, 4u64)] = o;
+        e.b_table[__go_flate_hash_len(x, 15u64, 7u64)] = o;
+        cv = x >> 8;
+        // Back to SEARCH.
+    }
+    // emitRemainder
+    if next_emit < (len(e.gen.hist) as i64) {
+        if dst.n == 0 {
+            return;
+        };
+        __go_flate_tokens_emit_literals(dst, &e.gen.hist, next_emit, (len(e.gen.hist) as i64) - next_emit);
+    };
+}
+
+// Level 5: like level 4, two long candidates, end-of-match check.
+fn __go_flate_fast_encode_l5(e: &GosFlateFastEnc, dst: &GosFlateTokens, src: &Vec<u8>) -> void {
+    __go_flate_fast_guard_56(e);
+    let s = __go_flate_fastgen_add_block(&e.gen, src);
+    if len(src) < 13 {
+        dst.n = len(src);
+        return;
+    };
+    let next_emit = s;
+    let s_limit = (len(e.gen.hist) as i64) - 11;
+    let cv = __go_flate_load_le64_at(&e.gen.hist, s);
+    let done = false;
+    while !done {
+        // SEARCH.
+        let next_s = s;
+        let l = 0;
+        let t = 0;
+        let found = false;
+        while !found {
+            let next_hash_s = __go_flate_hash_len(cv, 15u64, 4u64);
+            let next_hash_l = __go_flate_hash_len(cv, 15u64, 7u64);
+            s = next_s;
+            next_s = s + 1 + ((s - next_emit) >> 6);
+            if next_s > s_limit {
+                done = true;
+                break;
+            };
+            let s_candidate = e.table[next_hash_s];
+            let l_candidate_cur = e.b_table[next_hash_l];
+            let l_candidate_prev = e.b_table_prev[next_hash_l];
+            let next = __go_flate_load_le64_at(&e.gen.hist, next_s);
+            let entry = s + e.gen.cur;
+            e.table[next_hash_s] = entry;
+            e.b_table_prev[next_hash_l] = l_candidate_cur;
+            e.b_table[next_hash_l] = entry;
+            let next_hash_s2 = __go_flate_hash_len(next, 15u64, 4u64);
+            let next_hash_l2 = __go_flate_hash_len(next, 15u64, 7u64);
+            t = l_candidate_cur - e.gen.cur;
+            if s - t < 32768 {
+                if (cv & 4294967295u64) == __go_flate_load_le32_at(&e.gen.hist, t) {
+                    e.table[next_hash_s2] = next_s + e.gen.cur;
+                    e.b_table_prev[next_hash_l2] = e.b_table[next_hash_l2];
+                    e.b_table[next_hash_l2] = next_s + e.gen.cur;
+                    let t2 = l_candidate_prev - e.gen.cur;
+                    if s - t2 < 32768 && (cv & 4294967295u64) == __go_flate_load_le32_at(&e.gen.hist, t2) {
+                        l = __go_flate_fastgen_match_len_limited(s + 4, t + 4, &e.gen.hist) + 4;
+                        let ml1 = __go_flate_fastgen_match_len_limited(s + 4, t2 + 4, &e.gen.hist) + 4;
+                        if ml1 > l {
+                            t = t2;
+                            l = ml1;
+                            found = true;
+                            break;
+                        };
+                    };
+                    found = true;
+                    break;
+                };
+                t = l_candidate_prev - e.gen.cur;
+                if s - t < 32768 && (cv & 4294967295u64) == __go_flate_load_le32_at(&e.gen.hist, t) {
+                    e.table[next_hash_s2] = next_s + e.gen.cur;
+                    e.b_table_prev[next_hash_l2] = e.b_table[next_hash_l2];
+                    e.b_table[next_hash_l2] = next_s + e.gen.cur;
+                    found = true;
+                    break;
+                };
+            };
+            t = s_candidate - e.gen.cur;
+            if s - t < 32768 && (cv & 4294967295u64) == __go_flate_load_le32_at(&e.gen.hist, t) {
+                l = __go_flate_fastgen_match_len_limited(s + 4, t + 4, &e.gen.hist) + 4;
+                let l_candidate2_cur = e.b_table[next_hash_l2];
+                let l_candidate2_prev = e.b_table_prev[next_hash_l2];
+                e.table[next_hash_s2] = next_s + e.gen.cur;
+                e.b_table_prev[next_hash_l2] = l_candidate2_cur;
+                e.b_table[next_hash_l2] = next_s + e.gen.cur;
+                let t2 = l_candidate2_cur - e.gen.cur;
+                if next_s - t2 < 32768 {
+                    if __go_flate_load_le32_at(&e.gen.hist, t2) == (next & 4294967295u64) {
+                        let ml = __go_flate_fastgen_match_len_limited(next_s + 4, t2 + 4, &e.gen.hist) + 4;
+                        if ml > l {
+                            t = t2;
+                            s = next_s;
+                            l = ml;
+                            found = true;
+                            break;
+                        };
+                    };
+                    let t3 = l_candidate2_prev - e.gen.cur;
+                    if next_s - t3 < 32768 && __go_flate_load_le32_at(&e.gen.hist, t3) == (next & 4294967295u64) {
+                        let ml2 = __go_flate_fastgen_match_len_limited(next_s + 4, t3 + 4, &e.gen.hist) + 4;
+                        if ml2 > l {
+                            t = t3;
+                            s = next_s;
+                            l = ml2;
+                            found = true;
+                            break;
+                        };
+                    };
+                };
+                found = true;
+                break;
+            };
+            cv = next;
+        }
+        if done {
+            break;
+        };
+        // EXTEND (l may be precomputed).
+        if l == 0 {
+            l = __go_flate_fastgen_match_len_long(s + 4, t + 4, &e.gen.hist) + 4;
+        } else if l == 258 {
+            l = l + __go_flate_fastgen_match_len_long(s + l, t + l, &e.gen.hist);
+        };
+        // Better match at the end of the best match?
+        let s_at = s + l;
+        if l < 30 && s_at < s_limit {
+            let e_long = e.b_table[__go_flate_hash_len(__go_flate_load_le64_at(&e.gen.hist, s_at), 15u64, 7u64)];
+            let t2 = e_long - e.gen.cur - l + 2;
+            let s2 = s + 2;
+            let off = s2 - t2;
+            if t2 >= 0 && off < 32768 && off > 0 {
+                let l2 = __go_flate_fastgen_match_len_long(s2, t2, &e.gen.hist);
+                if l2 > l {
+                    t = t2;
+                    l = l2;
+                    s = s2;
+                };
+            };
+        };
+        while t > 0 && s > next_emit && e.gen.hist[t - 1] == e.gen.hist[s - 1] {
+            s = s - 1;
+            t = t - 1;
+            l = l + 1;
+        }
+        if next_emit < s {
+            __go_flate_tokens_emit_literals(dst, &e.gen.hist, next_emit, s - next_emit);
+        };
+        __go_flate_tokens_add_match_long(dst, l, (s - t - 1) as u64);
+        s = s + l;
+        next_emit = s;
+        if next_s >= s {
+            s = next_s + 1;
+        };
+        if s >= s_limit {
+            done = true;
+            break;
+        };
+        // Store every 3rd hash in-between.
+        let i = s - l + 1;
+        if i < s - 1 {
+            let cvx = __go_flate_load_le64_at(&e.gen.hist, i);
+            let tt = i + e.gen.cur;
+            e.table[__go_flate_hash_len(cvx, 15u64, 4u64)] = tt;
+            let hh = __go_flate_hash_len(cvx, 15u64, 7u64);
+            e.b_table_prev[hh] = e.b_table[hh];
+            e.b_table[hh] = tt;
+            let cvx2 = cvx >> 8;
+            let tt2 = tt + 1;
+            let hh2 = __go_flate_hash_len(cvx2, 15u64, 7u64);
+            e.b_table_prev[hh2] = e.b_table[hh2];
+            e.b_table[hh2] = tt2;
+            let cvx3 = cvx2 >> 8;
+            let tt3 = tt2 + 1;
+            e.table[__go_flate_hash_len(cvx3, 15u64, 4u64)] = tt3;
+            i = i + 4;
+            while i < s - 1 {
+                let cvy = __go_flate_load_le64_at(&e.gen.hist, i);
+                let tty = i + e.gen.cur;
+                let t2y = tty + 1;
+                let hhy = __go_flate_hash_len(cvy, 15u64, 7u64);
+                e.b_table_prev[hhy] = e.b_table[hhy];
+                e.b_table[hhy] = tty;
+                e.table[__go_flate_hash_len(cvy >> 8, 15u64, 4u64)] = t2y;
+                i = i + 3;
+            }
+        };
+        let x = __go_flate_load_le64_at(&e.gen.hist, s - 1);
+        let o = e.gen.cur + s - 1;
+        e.table[__go_flate_hash_len(x, 15u64, 4u64)] = o;
+        let hhl = __go_flate_hash_len(x, 15u64, 7u64);
+        e.b_table_prev[hhl] = e.b_table[hhl];
+        e.b_table[hhl] = o;
+        cv = x >> 8;
+        // Back to SEARCH (l resets to 0).
+    }
+    // emitRemainder
+    if next_emit < (len(e.gen.hist) as i64) {
+        if dst.n == 0 {
+            return;
+        };
+        __go_flate_tokens_emit_literals(dst, &e.gen.hist, next_emit, (len(e.gen.hist) as i64) - next_emit);
+    };
+}
+
+// Level 6: like level 5, plus a repeat-offset check and denser indexing.
+fn __go_flate_fast_encode_l6(e: &GosFlateFastEnc, dst: &GosFlateTokens, src: &Vec<u8>) -> void {
+    __go_flate_fast_guard_56(e);
+    let s = __go_flate_fastgen_add_block(&e.gen, src);
+    if len(src) < 13 {
+        dst.n = len(src);
+        return;
+    };
+    let next_emit = s;
+    let s_limit = (len(e.gen.hist) as i64) - 11;
+    let cv = __go_flate_load_le64_at(&e.gen.hist, s);
+    let repeat = 1;
+    let done = false;
+    while !done {
+        // SEARCH.
+        let next_s = s;
+        let l = 0;
+        let t = 0;
+        let found = false;
+        while !found {
+            let next_hash_s = __go_flate_hash_len(cv, 15u64, 4u64);
+            let next_hash_l = __go_flate_hash_len(cv, 15u64, 7u64);
+            s = next_s;
+            next_s = s + 1 + ((s - next_emit) >> 7);
+            if next_s > s_limit {
+                done = true;
+                break;
+            };
+            let s_candidate = e.table[next_hash_s];
+            let l_candidate_cur = e.b_table[next_hash_l];
+            let l_candidate_prev = e.b_table_prev[next_hash_l];
+            let next = __go_flate_load_le64_at(&e.gen.hist, next_s);
+            let entry = s + e.gen.cur;
+            e.table[next_hash_s] = entry;
+            e.b_table_prev[next_hash_l] = l_candidate_cur;
+            e.b_table[next_hash_l] = entry;
+            let next_hash_s2 = __go_flate_hash_len(next, 15u64, 4u64);
+            let next_hash_l2 = __go_flate_hash_len(next, 15u64, 7u64);
+            t = l_candidate_cur - e.gen.cur;
+            if s - t < 32768 {
+                if (cv & 4294967295u64) == __go_flate_load_le32_at(&e.gen.hist, t) {
+                    e.table[next_hash_s2] = next_s + e.gen.cur;
+                    e.b_table_prev[next_hash_l2] = e.b_table[next_hash_l2];
+                    e.b_table[next_hash_l2] = next_s + e.gen.cur;
+                    let t2 = l_candidate_prev - e.gen.cur;
+                    if s - t2 < 32768 && (cv & 4294967295u64) == __go_flate_load_le32_at(&e.gen.hist, t2) {
+                        l = __go_flate_fastgen_match_len_limited(s + 4, t + 4, &e.gen.hist) + 4;
+                        let ml1 = __go_flate_fastgen_match_len_limited(s + 4, t2 + 4, &e.gen.hist) + 4;
+                        if ml1 > l {
+                            t = t2;
+                            l = ml1;
+                            found = true;
+                            break;
+                        };
+                    };
+                    found = true;
+                    break;
+                };
+                t = l_candidate_prev - e.gen.cur;
+                if s - t < 32768 && (cv & 4294967295u64) == __go_flate_load_le32_at(&e.gen.hist, t) {
+                    e.table[next_hash_s2] = next_s + e.gen.cur;
+                    e.b_table_prev[next_hash_l2] = e.b_table[next_hash_l2];
+                    e.b_table[next_hash_l2] = next_s + e.gen.cur;
+                    found = true;
+                    break;
+                };
+            };
+            t = s_candidate - e.gen.cur;
+            if s - t < 32768 && (cv & 4294967295u64) == __go_flate_load_le32_at(&e.gen.hist, t) {
+                l = __go_flate_fastgen_match_len_limited(s + 4, t + 4, &e.gen.hist) + 4;
+                let l_candidate2_cur = e.b_table[next_hash_l2];
+                let l_candidate2_prev = e.b_table_prev[next_hash_l2];
+                e.table[next_hash_s2] = next_s + e.gen.cur;
+                e.b_table_prev[next_hash_l2] = l_candidate2_cur;
+                e.b_table[next_hash_l2] = next_s + e.gen.cur;
+                // Check repeat at s + 1.
+                let t2 = s - repeat + 1;
+                if __go_flate_load_le32_at(&e.gen.hist, t2) == ((cv >> 8) & 4294967295u64) {
+                    let ml = __go_flate_fastgen_match_len_limited(s + 5, t2 + 4, &e.gen.hist) + 4;
+                    if ml > l {
+                        t = t2;
+                        l = ml;
+                        s = s + 1;
+                        found = true;
+                        break;
+                    };
+                };
+                // If the next long is a candidate, use that...
+                let t3 = l_candidate2_cur - e.gen.cur;
+                if next_s - t3 < 32768 {
+                    if __go_flate_load_le32_at(&e.gen.hist, t3) == (next & 4294967295u64) {
+                        let ml2 = __go_flate_fastgen_match_len_limited(next_s + 4, t3 + 4, &e.gen.hist) + 4;
+                        if ml2 > l {
+                            t = t3;
+                            s = next_s;
+                            l = ml2;
+                        };
+                    };
+                    let t4 = l_candidate2_prev - e.gen.cur;
+                    if next_s - t4 < 32768 && __go_flate_load_le32_at(&e.gen.hist, t4) == (next & 4294967295u64) {
+                        let ml3 = __go_flate_fastgen_match_len_limited(next_s + 4, t4 + 4, &e.gen.hist) + 4;
+                        if ml3 > l {
+                            t = t4;
+                            s = next_s;
+                            l = ml3;
+                            found = true;
+                            break;
+                        };
+                    };
+                };
+                found = true;
+                break;
+            };
+            cv = next;
+        }
+        if done {
+            break;
+        };
+        // EXTEND (l may be precomputed).
+        if l == 0 {
+            l = __go_flate_fastgen_match_len_long(s + 4, t + 4, &e.gen.hist) + 4;
+        } else if l == 258 {
+            l = l + __go_flate_fastgen_match_len_long(s + l, t + l, &e.gen.hist);
+        };
+        // Better match at the end of the best match? (cur and prev)
+        let s_at = s + l;
+        if s_at < s_limit {
+            let hh = __go_flate_hash_len(__go_flate_load_le64_at(&e.gen.hist, s_at), 15u64, 7u64);
+            let e_long_cur = e.b_table[hh];
+            let e_long_prev = e.b_table_prev[hh];
+            let t2 = e_long_cur - e.gen.cur - l + 2;
+            let s2 = s + 2;
+            let off = s2 - t2;
+            if off < 32768 {
+                if off > 0 && t2 >= 0 {
+                    let l2 = __go_flate_fastgen_match_len_long(s2, t2, &e.gen.hist);
+                    if l2 > l {
+                        t = t2;
+                        l = l2;
+                        s = s2;
+                    };
+                };
+                let t3 = e_long_prev - e.gen.cur - l + 2;
+                let off2 = s2 - t3;
+                if off2 > 0 && off2 < 32768 && t3 >= 0 {
+                    let l3 = __go_flate_fastgen_match_len_long(s2, t3, &e.gen.hist);
+                    if l3 > l {
+                        t = t3;
+                        l = l3;
+                        s = s2;
+                    };
+                };
+            };
+        };
+        while t > 0 && s > next_emit && e.gen.hist[t - 1] == e.gen.hist[s - 1] {
+            s = s - 1;
+            t = t - 1;
+            l = l + 1;
+        }
+        if next_emit < s {
+            __go_flate_tokens_emit_literals(dst, &e.gen.hist, next_emit, s - next_emit);
+        };
+        __go_flate_tokens_add_match_long(dst, l, (s - t - 1) as u64);
+        repeat = s - t;
+        s = s + l;
+        next_emit = s;
+        if next_s >= s {
+            s = next_s + 1;
+        };
+        if s >= s_limit {
+            let i = next_s + 1;
+            while i < (len(e.gen.hist) as i64) - 8 {
+                let cvx = __go_flate_load_le64_at(&e.gen.hist, i);
+                e.table[__go_flate_hash_len(cvx, 15u64, 4u64)] = i + e.gen.cur;
+                let hhx = __go_flate_hash_len(cvx, 15u64, 7u64);
+                e.b_table_prev[hhx] = e.b_table[hhx];
+                e.b_table[hhx] = i + e.gen.cur;
+                i = i + 2;
+            }
+            done = true;
+            break;
+        };
+        // Store every long hash in-between and every second short.
+        let j = next_s + 1;
+        while j < s - 1 {
+            let cvx = __go_flate_load_le64_at(&e.gen.hist, j);
+            let tt = j + e.gen.cur;
+            let t2e = tt + 1;
+            let hh = __go_flate_hash_len(cvx, 15u64, 7u64);
+            e.b_table_prev[hh] = e.b_table[hh];
+            e.b_table[hh] = tt;
+            let hh2 = __go_flate_hash_len(cvx >> 8, 15u64, 7u64);
+            e.b_table_prev[hh2] = e.b_table[hh2];
+            e.b_table[hh2] = t2e;
+            e.table[__go_flate_hash_len(cvx, 15u64, 4u64)] = tt;
+            j = j + 2;
+        }
+        cv = __go_flate_load_le64_at(&e.gen.hist, s);
+        // Back to SEARCH (l resets to 0; repeat persists).
+    }
+    // emitRemainder
+    if next_emit < (len(e.gen.hist) as i64) {
+        if dst.n == 0 {
+            return;
+        };
+        __go_flate_tokens_emit_literals(dst, &e.gen.hist, next_emit, (len(e.gen.hist) as i64) - next_emit);
+    };
+}
+
+// ---------- compressor (deflate.go) ----------
+
+// Compressor step modes: 0 = store, 1 = deflateHuff, 2 = deflateFast,
+// 3 = deflateLazy. Fill modes: 0 = fillBlock, 1 = fillDeflate.
+
+fn __go_flate_comp_step(d: &GosFlateCompressor) -> void {
+    if d.step_mode == 0 {
+        __go_flate_comp_store(d);
+        return;
+    };
+    if d.step_mode == 1 {
+        __go_flate_comp_deflate_huff(d);
+        return;
+    };
+    if d.step_mode == 2 {
+        __go_flate_comp_deflate_fast(d);
+        return;
+    };
+    __go_flate_comp_deflate_lazy(d);
+}
+
+fn __go_flate_comp_fill(d: &GosFlateCompressor, b: &Vec<u8>, pos: i64) -> i64 {
+    if d.fill_mode == 1 {
+        return __go_flate_comp_fill_deflate(d, b, pos);
+    };
+    return __go_flate_comp_fill_block(d, b, pos);
+}
+
+// initDeflate initializes d for levels 7-9.
+fn __go_flate_comp_init_deflate(d: &GosFlateCompressor) -> void {
+    d.window = __go_flate_zeros_u8(65536);
+    d.byte_available = false;
+    d.err = go_errors_nil();
+    if !d.has_state {
+        return;
+    };
+    d.state.index = 0;
+    d.state.hash_offset = 1;
+    d.state.length = 3;
+    d.state.offset = 0;
+    d.state.chain_head = -1;
+}
+
+// fillDeflate will add b[pos..] to the current window for levels 7-9.
+fn __go_flate_comp_fill_deflate(d: &GosFlateCompressor, b: &Vec<u8>, pos: i64) -> i64 {
+    if d.state.index >= 65536 - (4 + 258) {
+        // Shift the window by windowSize.
+        __go_flate_copy_within(&d.window, 0, 32768, 32768);
+        d.state.index = d.state.index - 32768;
+        d.window_end = d.window_end - 32768;
+        if d.block_start >= 32768 {
+            d.block_start = d.block_start - 32768;
+        } else {
+            d.block_start = 2147483647;
+        };
+        d.state.hash_offset = d.state.hash_offset + 32768;
+        if d.state.hash_offset > 268435456 {
+            let delta = d.state.hash_offset - 1;
+            d.state.hash_offset = d.state.hash_offset - delta;
+            d.state.chain_head = d.state.chain_head - delta;
+            let i = 0;
+            while i < len(d.state.hash_prev) {
+                let v = d.state.hash_prev[i] - delta;
+                if v < 0 {
+                    v = 0;
+                };
+                d.state.hash_prev[i] = v;
+                i = i + 1;
+            }
+            let j = 0;
+            while j < len(d.state.hash_head) {
+                let w = d.state.hash_head[j] - delta;
+                if w < 0 {
+                    w = 0;
+                };
+                d.state.hash_head[j] = w;
+                j = j + 1;
+            }
+        };
+    };
+    let n = __go_flate_min_i64((len(b) as i64) - pos, (len(d.window) as i64) - d.window_end);
+    __go_flate_copy_vec(&d.window, d.window_end, b, pos, n);
+    d.window_end = d.window_end + n;
+    return n;
+}
+
+// fillBlock appends b[pos..] to d.window, returning bytes copied.
+fn __go_flate_comp_fill_block(d: &GosFlateCompressor, b: &Vec<u8>, pos: i64) -> i64 {
+    let n = __go_flate_min_i64((len(b) as i64) - pos, (len(d.window) as i64) - d.window_end);
+    __go_flate_copy_vec(&d.window, d.window_end, b, pos, n);
+    d.window_end = d.window_end + n;
+    return n;
+}
+
+// writeBlock will write tokens to output.
+fn __go_flate_comp_write_block(d: &GosFlateCompressor, index: i64, eof: bool) -> void {
+    if index > 0 || eof {
+        let window = Vec::new();
+        let has_window = false;
+        if d.block_start <= index {
+            window = __go_flate_vec_slice_u8(&d.window, d.block_start, index);
+            has_window = true;
+        };
+        d.block_start = index;
+        __go_flate_bw_write_block_dynamic(&d.w, &d.tokens, eof, &window, has_window, d.sync);
+        d.err = d.w.err;
+    };
+}
+
+// writeBlockSkip writes the current block, storing it when there are no
+// matches, or Huffman-encoding it when few literals were removed.
+fn __go_flate_comp_write_block_skip(d: &GosFlateCompressor, index: i64, eof: bool) -> void {
+    if index > 0 || eof {
+        if d.block_start <= index {
+            let window = __go_flate_vec_slice_u8(&d.window, d.block_start, index);
+            if d.tokens.n > ((len(window) as i64) - ((len(window) as i64) >> 6)) {
+                __go_flate_bw_write_block_huff(&d.w, eof, &window, d.sync);
+            } else {
+                __go_flate_bw_write_block_dynamic(&d.w, &d.tokens, eof, &window, true, d.sync);
+            };
+        } else {
+            let empty = Vec::new();
+            __go_flate_bw_write_block(&d.w, &d.tokens, eof, &empty, false);
+        };
+        d.block_start = index;
+        d.err = d.w.err;
+    };
+}
+
+// fillWindow fills the current window with the supplied dictionary and
+// calculates all hashes. Only used after a start/reset.
+fn __go_flate_comp_fill_window(d: &GosFlateCompressor, b: &Vec<u8>) -> void {
+    if d.level <= 0 {
+        return;
+    };
+    if d.has_fast {
+        let b2 = Vec::new();
+        if len(b) > 32768 {
+            b2 = __go_flate_vec_drop_prefix_u8(b, (len(b) as i64) - 32768);
+        } else {
+            b2 = __go_flate_vec_slice_u8(b, 0, len(b));
+        };
+        __go_flate_fast_encode(&d.fast, &d.tokens, &b2);
+        __go_flate_tokens_reset(&d.tokens);
+        return;
+    };
+    let b3 = Vec::new();
+    if len(b) > 32768 {
+        b3 = __go_flate_vec_drop_prefix_u8(b, (len(b) as i64) - 32768);
+    } else {
+        b3 = __go_flate_vec_slice_u8(b, 0, len(b));
+    };
+    let n = __go_flate_copy_vec(&d.window, d.window_end, &b3, 0, len(b3));
+    let loops = (n + 256 - 4) / 256;
+    let j = 0;
+    while j < loops {
+        let startindex = j * 256;
+        let end = __go_flate_min_i64(startindex + 256 + 4 - 1, n);
+        let tocheck_len = end - startindex;
+        let dst_size = tocheck_len - 4 + 1;
+        if dst_size > 0 {
+            __go_flate_bulk_hash4(&d.window, startindex, &d.state.hash_match, 0, dst_size);
+            let i = 0;
+            while i < dst_size {
+                let val = d.state.hash_match[i];
+                let di = i + startindex;
+                let new_h = (val & 131071u64) as i64;
+                d.state.hash_prev[di & 32767] = d.state.hash_head[new_h];
+                d.state.hash_head[new_h] = di + d.state.hash_offset;
+                i = i + 1;
+            }
+        };
+        j = j + 1;
+    }
+    d.window_end = d.window_end + n;
+    d.state.index = n;
+    d.block_start = d.window_end;
+}
+
+// findMatch finds the longest match starting at pos in the hash chain
+// starting at prevHead. Returns (length, offset); length >= 4 means a
+// match was found (Go's ok).
+fn __go_flate_comp_find_match(d: &GosFlateCompressor, pos: i64, prev_head: i64, lookahead: i64) -> GosFlateNumPair {
+    let min_match_look = __go_flate_min_i64(lookahead, 258);
+    let nice = __go_flate_min_i64(d.nice, min_match_look);
+    let tries = d.chain;
+    let length = 3;
+    let w_end = d.window[pos + length];
+    let min_index = __go_flate_max_i64(pos - 32768, 0);
+    let offset = 0;
+    let c_gain = 4;
+    let lc = __go_flate_length_codes();
+    let leb = __go_flate_length_extra_bits();
+    let oeb = __go_flate_offset_extra_bits();
+    let i = prev_head;
+    while tries > 0 {
+        if w_end == d.window[i + length] {
+            let n = __go_flate_match_len_at(&d.window, i, min_match_look, pos);
+            if n > length {
+                let accept = true;
+                if d.chain >= 100 {
+                    let wpos = __go_flate_vec_slice_u8(&d.window, pos, pos + n);
+                    let new_gain = __go_flate_huffman_encoder_bit_length_raw(&d.h, &wpos, 0, n) - (oeb[__go_flate_offset_code((pos - i) as u64)] as i64) - 3 - (leb[lc[n - 3]] as i64);
+                    if new_gain <= c_gain {
+                        accept = false;
+                    } else {
+                        c_gain = new_gain;
+                    };
+                };
+                if accept {
+                    length = n;
+                    offset = pos - i;
+                    if n >= nice {
+                        break;
+                    };
+                    w_end = d.window[pos + n];
+                };
+            };
+        };
+        if i <= min_index {
+            break;
+        };
+        i = d.state.hash_prev[i & 32767] - d.state.hash_offset;
+        if i < min_index {
+            break;
+        };
+        tries = tries - 1;
+    }
+    return GosFlateNumPair { a: length, b: offset };
+}
+
+// writeStoredBlock writes an uncompressed block to the stream.
+fn __go_flate_comp_write_stored_block(d: &GosFlateCompressor, n: i64) -> void {
+    let buf = __go_flate_vec_slice_u8(&d.window, 0, n);
+    __go_flate_bw_write_stored_header(&d.w, n, false);
+    if !__go_flate_is_nil(d.w.err) {
+        d.err = d.w.err;
+        return;
+    };
+    __go_flate_bw_write_bytes(&d.w, &buf);
+    d.err = d.w.err;
+}
+
+// tryBetterMatchAtEnd checks whether a better match exists at the end of
+// the previous match. Returns (possibly updated) (prevLength, prevOffset).
+fn __go_flate_comp_try_better_match_at_end(d: &GosFlateCompressor, prev_length: i64, prev_offset: i64, lookahead: i64) -> GosFlateNumPair {
+    if prev_length >= 258 - 2 {
+        return GosFlateNumPair { a: prev_length, b: prev_offset };
+    };
+    let prev_index = d.state.index - 1;
+    if prev_index + prev_length >= d.state.max_insert_index {
+        return GosFlateNumPair { a: prev_length, b: prev_offset };
+    };
+    let end = __go_flate_min_i64(lookahead, 258 + 2) + prev_index;
+    let min_index = __go_flate_max_i64(d.state.index - 32768, 0);
+    let h = __go_flate_hash4(&d.window, prev_index + prev_length);
+    let ch2 = d.state.hash_head[h as i64] - d.state.hash_offset - prev_length;
+    if prev_index - ch2 == prev_offset || ch2 <= min_index + 2 {
+        return GosFlateNumPair { a: prev_length, b: prev_offset };
+    };
+    let a_len = end - (prev_index + 2);
+    let b_avail = (len(d.window) as i64) - (ch2 + 2);
+    if a_len > b_avail {
+        a_len = b_avail;
+    };
+    let length = __go_flate_match_len_at(&d.window, prev_index + 2, a_len, ch2 + 2);
+    if length <= prev_length {
+        return GosFlateNumPair { a: prev_length, b: prev_offset };
+    };
+    prev_length = length;
+    prev_offset = prev_index - ch2;
+    let i = 1;
+    while i >= 0 {
+        if prev_length >= 258 || d.window[prev_index + i] != d.window[ch2 + i] {
+            let j = 0;
+            while j <= i {
+                __go_flate_tokens_add_literal(&d.tokens, d.window[prev_index + j] as u64);
+                if d.tokens.n == 32768 {
+                    __go_flate_comp_write_block(d, d.state.index, false);
+                    if !__go_flate_is_nil(d.err) {
+                        return GosFlateNumPair { a: prev_length, b: prev_offset };
+                    };
+                    __go_flate_tokens_reset(&d.tokens);
+                };
+                d.state.index = d.state.index + 1;
+                if d.state.index < d.state.max_insert_index {
+                    let h2 = __go_flate_hash4(&d.window, d.state.index);
+                    let ch = d.state.hash_head[h2 as i64];
+                    d.state.chain_head = ch;
+                    d.state.hash_prev[d.state.index & 32767] = ch;
+                    d.state.hash_head[h2 as i64] = d.state.index + d.state.hash_offset;
+                };
+                j = j + 1;
+            }
+            break;
+        };
+        prev_length = prev_length + 1;
+        i = i - 1;
+    }
+    return GosFlateNumPair { a: prev_length, b: prev_offset };
+}
+
+// skipLiterals emits extra literal bytes during long runs of
+// incompressible data. Returns false on write error.
+fn __go_flate_comp_skip_literals(d: &GosFlateCompressor) -> bool {
+    let n = (d.state.literal_counter as i64) - d.chain;
+    if n <= 0 {
+        return true;
+    };
+    let n2 = 1 + (n >> 6);
+    let k = 0;
+    while k < n2 {
+        if d.state.index >= d.window_end - 1 {
+            break;
+        };
+        __go_flate_tokens_add_literal(&d.tokens, d.window[d.state.index - 1] as u64);
+        if d.tokens.n == 32768 {
+            __go_flate_comp_write_block(d, d.state.index, false);
+            if !__go_flate_is_nil(d.err) {
+                return false;
+            };
+            __go_flate_tokens_reset(&d.tokens);
+        };
+        if d.state.index < d.state.max_insert_index {
+            let h = __go_flate_hash4(&d.window, d.state.index);
+            let ch = d.state.hash_head[h as i64];
+            d.state.chain_head = ch;
+            d.state.hash_prev[d.state.index & 32767] = ch;
+            d.state.hash_head[h as i64] = d.state.index + d.state.hash_offset;
+        };
+        d.state.index = d.state.index + 1;
+        k = k + 1;
+    }
+    __go_flate_tokens_add_literal(&d.tokens, d.window[d.state.index - 1] as u64);
+    d.byte_available = false;
+    if d.tokens.n == 32768 {
+        __go_flate_comp_write_block(d, d.state.index, false);
+        if !__go_flate_is_nil(d.err) {
+            return false;
+        };
+        __go_flate_tokens_reset(&d.tokens);
+    };
+    return true;
+}
+
+// deflateLazy encodes the current window using lazy matching (levels 7-9).
+fn __go_flate_comp_deflate_lazy(d: &GosFlateCompressor) -> void {
+    if d.window_end - d.state.index < 4 + 258 && !d.sync {
+        return;
+    };
+    if d.window_end != d.state.index && d.chain > 100 {
+        if !d.has_h {
+            d.h = __go_flate_new_huffman_encoder(32768);
+            d.has_h = true;
+        };
+        let tmp = __go_flate_zeros_u64(256);
+        let to_index_len = __go_flate_min_i64(d.window_end - d.state.index, 32768);
+        let k = 0;
+        while k < to_index_len {
+            let v = d.window[d.state.index + k] as i64;
+            tmp[v] = tmp[v] + 1u64;
+            k = k + 1;
+        }
+        __go_flate_huffman_encoder_generate(&d.h, &tmp, 15);
+    };
+    d.state.max_insert_index = d.window_end - 3;
+    while true {
+        let lookahead = d.window_end - d.state.index;
+        if lookahead < 4 + 258 {
+            if !d.sync {
+                return;
+            };
+            if lookahead == 0 {
+                if d.byte_available {
+                    __go_flate_tokens_add_literal(&d.tokens, d.window[d.state.index - 1] as u64);
+                    d.byte_available = false;
+                };
+                if d.tokens.n > 0 {
+                    __go_flate_comp_write_block(d, d.state.index, false);
+                    if !__go_flate_is_nil(d.err) {
+                        return;
+                    };
+                    __go_flate_tokens_reset(&d.tokens);
+                };
+                return;
+            };
+        };
+        if d.state.index < d.state.max_insert_index {
+            let h = __go_flate_hash4(&d.window, d.state.index);
+            let ch = d.state.hash_head[h as i64];
+            d.state.chain_head = ch;
+            d.state.hash_prev[d.state.index & 32767] = ch;
+            d.state.hash_head[h as i64] = d.state.index + d.state.hash_offset;
+        };
+        let prev_length = d.state.length;
+        let prev_offset = d.state.offset;
+        d.state.length = 3;
+        d.state.offset = 0;
+        let min_index = __go_flate_max_i64(d.state.index - 32768, 0);
+        if d.state.chain_head - d.state.hash_offset >= min_index && lookahead > prev_length && prev_length < d.lazy {
+            let fm = __go_flate_comp_find_match(d, d.state.index, d.state.chain_head - d.state.hash_offset, lookahead);
+            if fm.a >= 4 {
+                d.state.length = fm.a;
+                d.state.offset = fm.b;
+            };
+        };
+        if prev_length >= 4 && d.state.length <= prev_length {
+            let tb = __go_flate_comp_try_better_match_at_end(d, prev_length, prev_offset, lookahead);
+            prev_length = tb.a;
+            prev_offset = tb.b;
+            if !__go_flate_is_nil(d.err) {
+                return;
+            };
+            __go_flate_tokens_add_match(&d.tokens, (prev_length - 3) as u64, (prev_offset - 1) as u64);
+            let new_index = d.state.index + prev_length - 1;
+            let end = __go_flate_min_i64(new_index, d.state.max_insert_index) + 3;
+            let startindex = __go_flate_min_i64(d.state.index + 1, d.state.max_insert_index);
+            let tocheck_len = end - startindex;
+            let dst_size = tocheck_len - 4 + 1;
+            if dst_size > 0 {
+                __go_flate_bulk_hash4(&d.window, startindex, &d.state.hash_match, 0, dst_size);
+                let i = 0;
+                while i < dst_size {
+                    let val = d.state.hash_match[i];
+                    let di = i + startindex;
+                    let new_h = (val & 131071u64) as i64;
+                    d.state.hash_prev[di & 32767] = d.state.hash_head[new_h];
+                    d.state.hash_head[new_h] = di + d.state.hash_offset;
+                    i = i + 1;
+                }
+            };
+            d.state.index = new_index;
+            d.byte_available = false;
+            d.state.length = 3;
+            if d.tokens.n == 32768 {
+                __go_flate_comp_write_block(d, d.state.index, false);
+                if !__go_flate_is_nil(d.err) {
+                    return;
+                };
+                __go_flate_tokens_reset(&d.tokens);
+            };
+            d.state.literal_counter = 0u64;
+            continue;
+        };
+        if d.state.length >= 4 {
+            d.state.literal_counter = 0u64;
+        };
+        if d.byte_available {
+            d.state.literal_counter = d.state.literal_counter + 1u64;
+            __go_flate_tokens_add_literal(&d.tokens, d.window[d.state.index - 1] as u64);
+            if d.tokens.n == 32768 {
+                __go_flate_comp_write_block(d, d.state.index, false);
+                if !__go_flate_is_nil(d.err) {
+                    return;
+                };
+                __go_flate_tokens_reset(&d.tokens);
+            };
+            d.state.index = d.state.index + 1;
+            if !__go_flate_comp_skip_literals(d) {
+                return;
+            };
+        } else {
+            d.state.index = d.state.index + 1;
+            d.byte_available = true;
+        };
+    }
+}
+
+// store will store the current window if it has filled or if we are in sync.
+fn __go_flate_comp_store(d: &GosFlateCompressor) -> void {
+    if d.window_end > 0 && (d.window_end == 65535 || d.sync) {
+        __go_flate_comp_write_stored_block(d, d.window_end);
+        d.window_end = 0;
+    };
+}
+
+// deflateHuff compresses and stores the current window using
+// Huffman-only encoding.
+fn __go_flate_comp_deflate_huff(d: &GosFlateCompressor) -> void {
+    if (d.window_end < (len(d.window) as i64) && !d.sync) || d.window_end == 0 {
+        return;
+    };
+    let input = __go_flate_vec_slice_u8(&d.window, 0, d.window_end);
+    __go_flate_bw_write_block_huff(&d.w, false, &input, d.sync);
+    d.err = d.w.err;
+    d.window_end = 0;
+}
+
+// deflateFast encodes the current window using the level 1-6 fast encoding.
+fn __go_flate_comp_deflate_fast(d: &GosFlateCompressor) -> void {
+    if d.window_end < (len(d.window) as i64) {
+        if !d.sync {
+            return;
+        };
+        if d.window_end < 128 {
+            if d.window_end == 0 {
+                return;
+            };
+            if d.window_end <= 32 {
+                __go_flate_comp_write_stored_block(d, d.window_end);
+            } else {
+                let small = __go_flate_vec_slice_u8(&d.window, 0, d.window_end);
+                __go_flate_bw_write_block_huff(&d.w, false, &small, true);
+                d.err = d.w.err;
+            };
+            __go_flate_tokens_reset(&d.tokens);
+            d.window_end = 0;
+            __go_flate_fast_reset(&d.fast);
+            return;
+        };
+    };
+    let input = __go_flate_vec_slice_u8(&d.window, 0, d.window_end);
+    __go_flate_fast_encode(&d.fast, &d.tokens, &input);
+    if d.tokens.n == 0 {
+        __go_flate_comp_write_stored_block(d, d.window_end);
+    } else if d.tokens.n > d.window_end - (d.window_end >> 4) {
+        __go_flate_bw_write_block_huff(&d.w, false, &input, d.sync);
+        d.err = d.w.err;
+    } else {
+        __go_flate_bw_write_block_dynamic(&d.w, &d.tokens, false, &input, true, d.sync);
+        d.err = d.w.err;
+    };
+    __go_flate_tokens_reset(&d.tokens);
+    d.window_end = 0;
+}
+
+// write adds b to the compressor.
+fn __go_flate_comp_write(d: &GosFlateCompressor, b: &Vec<u8>) -> GoIoResult {
+    if !__go_flate_is_nil(d.err) {
+        return GoIoResult { n: 0, err: d.err };
+    };
+    let total = len(b);
+    let pos = 0;
+    while pos < total {
+        if d.window_end == (len(d.window) as i64) || d.sync {
+            __go_flate_comp_step(d);
+        };
+        let n = __go_flate_comp_fill(d, b, pos);
+        pos = pos + n;
+        if !__go_flate_is_nil(d.err) {
+            return GoIoResult { n: 0, err: d.err };
+        };
+    }
+    return GoIoResult { n: total, err: d.err };
+}
+
+// syncFlush flushes the compressor by writing any remaining window and a
+// stored block to byte-align the output.
+fn __go_flate_comp_sync_flush(d: &GosFlateCompressor) -> ptr {
+    if !__go_flate_is_nil(d.err) {
+        return d.err;
+    };
+    d.sync = true;
+    __go_flate_comp_step(d);
+    if __go_flate_is_nil(d.err) {
+        __go_flate_bw_write_stored_header(&d.w, 0, false);
+        __go_flate_bw_flush(&d.w);
+        d.err = d.w.err;
+    };
+    d.sync = false;
+    return d.err;
+}
+
+// init a new encode with a compression level.
+fn __go_flate_comp_init(d: &GosFlateCompressor, level: i64) -> ptr {
+    d.w = __go_flate_new_huffman_bit_writer();
+    if level == 0 {
+        d.window = __go_flate_zeros_u8(65535);
+        d.fill_mode = 0;
+        d.step_mode = 0;
+    } else if level == -2 {
+        d.w.log_new_table_penalty = 10;
+        d.window = __go_flate_zeros_u8(32768);
+        d.fill_mode = 0;
+        d.step_mode = 1;
+    } else if level == -1 {
+        d.w.log_new_table_penalty = 7;
+        d.fast = __go_flate_new_fast_enc(6);
+        d.has_fast = true;
+        d.window = __go_flate_zeros_u8(65535);
+        d.fill_mode = 0;
+        d.step_mode = 2;
+        d.level = 6;
+        return go_errors_nil();
+    } else if level >= 1 && level <= 6 {
+        d.w.log_new_table_penalty = 7;
+        d.fast = __go_flate_new_fast_enc(level);
+        d.has_fast = true;
+        d.window = __go_flate_zeros_u8(65535);
+        d.fill_mode = 0;
+        d.step_mode = 2;
+    } else if level >= 7 && level <= 9 {
+        d.w.log_new_table_penalty = 8;
+        d.state = GosFlateAdvancedState { length: 0, offset: 0, max_insert_index: 0, chain_head: 0, hash_offset: 0, literal_counter: 0u64, index: 0, hash_match: __go_flate_zeros_u64(262), hash_head: __go_flate_zeros_i64(131072), hash_prev: __go_flate_zeros_i64(32768) };
+        d.has_state = true;
+        if level == 7 {
+            d.good = 8;
+            d.lazy = 12;
+            d.nice = 16;
+            d.chain = 24;
+        };
+        if level == 8 {
+            d.good = 16;
+            d.lazy = 30;
+            d.nice = 40;
+            d.chain = 64;
+        };
+        if level == 9 {
+            d.good = 32;
+            d.lazy = 258;
+            d.nice = 258;
+            d.chain = 1024;
+        };
+        __go_flate_comp_init_deflate(d);
+        d.fill_mode = 1;
+        d.step_mode = 3;
+    } else {
+        return __go_flate_err_invalid_level(level);
+    };
+    d.level = level;
+    return go_errors_nil();
+}
+
+// reset resets the compressor for a new output stream.
+fn __go_flate_comp_reset(d: &GosFlateCompressor) -> void {
+    __go_flate_bw_reset(&d.w);
+    d.sync = false;
+    d.err = go_errors_nil();
+    d.window_end = 0;
+    if d.has_fast {
+        __go_flate_fast_reset(&d.fast);
+        __go_flate_tokens_reset(&d.tokens);
+        return;
+    };
+    if d.chain == 0 {
+        return;
+    };
+    d.state.chain_head = -1;
+    __go_flate_clear_i64(&d.state.hash_head);
+    __go_flate_clear_i64(&d.state.hash_prev);
+    d.state.hash_offset = 1;
+    d.state.index = 0;
+    d.block_start = 0;
+    d.byte_available = false;
+    __go_flate_tokens_reset(&d.tokens);
+    d.state.length = 3;
+    d.state.offset = 0;
+    d.state.literal_counter = 0u64;
+    d.state.max_insert_index = 0;
+}
+
+// close flushes any uncompressed data and writes an EOF block.
+// DIVERGENCE: Go's close calls d.w.reset(nil) after flushing; in SLA the
+// output IS w.out, so clearing it would destroy the result. We keep w.out
+// and only mark the writer closed.
+fn __go_flate_comp_close(d: &GosFlateCompressor) -> ptr {
+    if go_errors_is(d.err, __go_flate_err_writer_closed()) {
+        return go_errors_nil();
+    };
+    if !__go_flate_is_nil(d.err) {
+        return d.err;
+    };
+    d.sync = true;
+    __go_flate_comp_step(d);
+    if !__go_flate_is_nil(d.err) {
+        return d.err;
+    };
+    __go_flate_bw_write_stored_header(&d.w, 0, true);
+    if !__go_flate_is_nil(d.w.err) {
+        return d.w.err;
+    };
+    __go_flate_bw_flush(&d.w);
+    if !__go_flate_is_nil(d.w.err) {
+        return d.w.err;
+    };
+    d.err = __go_flate_err_writer_closed();
+    return go_errors_nil();
+}
+
+// ---------- Writer public API (deflate.go) ----------
+
+fn __go_flate_new_compressor() -> GosFlateCompressor {
+    return GosFlateCompressor {
+        level: 0,
+        good: 0,
+        lazy: 0,
+        nice: 0,
+        chain: 0,
+        w: __go_flate_new_huffman_bit_writer(),
+        fill_mode: 0,
+        step_mode: 0,
+        window: Vec::new(),
+        window_end: 0,
+        block_start: 0,
+        err: go_errors_nil(),
+        tokens: __go_flate_new_tokens(),
+        fast: GosFlateFastEnc { level: 0, gen: GosFlateFastGen { hist: Vec::new(), cur: 0 }, table: Vec::new(), table_prev: Vec::new(), b_table: Vec::new(), b_table_prev: Vec::new() },
+        has_fast: false,
+        state: GosFlateAdvancedState { length: 0, offset: 0, max_insert_index: 0, chain_head: 0, hash_offset: 0, literal_counter: 0u64, index: 0, hash_match: Vec::new(), hash_head: Vec::new(), hash_prev: Vec::new() },
+        has_state: false,
+        has_h: false,
+        h: __go_flate_new_huffman_encoder(1),
+        sync: false,
+        byte_available: false,
+    };
+}
+
+fn go_flate_new_writer(level: i64) -> GosFlateWriterResult {
+    let w = GosFlateWriter { d: __go_flate_new_compressor(), dict: Vec::new() };
+    let err = __go_flate_comp_init(&w.d, level);
+    if !__go_flate_is_nil(err) {
+        return GosFlateWriterResult { w: w, err: err };
+    };
+    return GosFlateWriterResult { w: w, err: go_errors_nil() };
+}
+
+fn go_flate_new_writer_dict(level: i64, dict: &Vec<u8>) -> GosFlateWriterResult {
+    let r = go_flate_new_writer(level);
+    if !__go_flate_is_nil(r.err) {
+        return r;
+    };
+    __go_flate_comp_fill_window(&r.w.d, dict);
+    r.w.dict = __go_flate_vec_slice_u8(dict, 0, len(dict));
+    return r;
+}
+
+fn go_flate_writer_write(w: &GosFlateWriter, data: &Vec<u8>) -> GoIoResult {
+    return __go_flate_comp_write(&w.d, data);
+}
+
+fn go_flate_writer_flush(w: &GosFlateWriter) -> ptr {
+    return __go_flate_comp_sync_flush(&w.d);
+}
+
+fn go_flate_writer_close(w: &GosFlateWriter) -> ptr {
+    return __go_flate_comp_close(&w.d);
+}
+
+fn go_flate_writer_reset(w: &GosFlateWriter) -> void {
+    __go_flate_comp_reset(&w.d);
+    let dict = __go_flate_vec_slice_u8(&w.dict, 0, len(w.dict));
+    __go_flate_comp_fill_window(&w.d, &dict);
+}
+
+// The compressed bytes accumulated so far (a copy).
+fn go_flate_writer_bytes(w: &GosFlateWriter) -> Vec<u8> {
+    return __go_flate_vec_slice_u8(&w.d.w.out, 0, len(w.d.w.out));
+}
+
+// ---------- dictDecoder (dict_decoder.go) ----------
+
+fn __go_flate_dict_init(dd: &GosFlateDictDecoder, size: i64, dict: &Vec<u8>) -> void {
+    dd.hist = __go_flate_zeros_u8(size);
+    dd.wr_pos = 0;
+    dd.rd_pos = 0;
+    dd.full = false;
+    let start = 0;
+    if len(dict) > size {
+        start = len(dict) - size;
+    };
+    let n = (len(dict) as i64) - start;
+    __go_flate_copy_vec(&dd.hist, 0, dict, start, n);
+    dd.wr_pos = n;
+    if dd.wr_pos == size {
+        dd.wr_pos = 0;
+        dd.full = true;
+    };
+    dd.rd_pos = dd.wr_pos;
+}
+
+fn __go_flate_dict_hist_size(dd: &GosFlateDictDecoder) -> i64 {
+    if dd.full {
+        return len(dd.hist) as i64;
+    };
+    return dd.wr_pos;
+}
+
+fn __go_flate_dict_avail_read(dd: &GosFlateDictDecoder) -> i64 {
+    return dd.wr_pos - dd.rd_pos;
+}
+
+fn __go_flate_dict_avail_write(dd: &GosFlateDictDecoder) -> i64 {
+    return (len(dd.hist) as i64) - dd.wr_pos;
+}
+
+fn __go_flate_dict_write_mark(dd: &GosFlateDictDecoder, cnt: i64) -> void {
+    dd.wr_pos = dd.wr_pos + cnt;
+}
+
+fn __go_flate_dict_write_byte(dd: &GosFlateDictDecoder, c: u8) -> void {
+    dd.hist[dd.wr_pos] = c;
+    dd.wr_pos = dd.wr_pos + 1;
+}
+
+// writeCopy copies a string at (dist, length) to the output (forward copy,
+// so overlapping runs repeat correctly). Returns bytes copied.
+fn __go_flate_dict_write_copy(dd: &GosFlateDictDecoder, dist: i64, length: i64) -> i64 {
+    let dst_base = dd.wr_pos;
+    let dst_pos = dst_base;
+    let src_pos = dst_pos - dist;
+    let end_pos = __go_flate_min_i64(dst_pos + length, len(dd.hist) as i64);
+    let sp = src_pos;
+    let dp = dst_pos;
+    if sp < 0 {
+        sp = sp + (len(dd.hist) as i64);
+        while dp < end_pos && sp < (len(dd.hist) as i64) {
+            dd.hist[dp] = dd.hist[sp];
+            dp = dp + 1;
+            sp = sp + 1;
+        }
+        sp = 0;
+    };
+    while dp < end_pos {
+        dd.hist[dp] = dd.hist[sp];
+        dp = dp + 1;
+        sp = sp + 1;
+    }
+    dd.wr_pos = dp;
+    return dp - dst_base;
+}
+
+// tryWriteCopy is the short-distance fast path; returns 0 if it cannot run.
+fn __go_flate_dict_try_write_copy(dd: &GosFlateDictDecoder, dist: i64, length: i64) -> i64 {
+    let dst_pos = dd.wr_pos;
+    let end_pos = dst_pos + length;
+    if dst_pos < dist || end_pos > (len(dd.hist) as i64) {
+        return 0;
+    };
+    let dst_base = dst_pos;
+    let src_pos = dst_pos - dist;
+    let sp = src_pos;
+    let dp = dst_pos;
+    while dp < end_pos {
+        dd.hist[dp] = dd.hist[sp];
+        dp = dp + 1;
+        sp = sp + 1;
+    }
+    dd.wr_pos = dp;
+    return dp - dst_base;
+}
+
+fn __go_flate_dict_read_flush(dd: &GosFlateDictDecoder) -> Vec<u8> {
+    let out = __go_flate_vec_slice_u8(&dd.hist, dd.rd_pos, dd.wr_pos);
+    dd.rd_pos = dd.wr_pos;
+    if dd.wr_pos == (len(dd.hist) as i64) {
+        dd.wr_pos = 0;
+        dd.rd_pos = 0;
+        dd.full = true;
+    };
+    return out;
+}
+
+// ---------- huffmanDecoder (inflate.go) ----------
+
+// Initialize Huffman decoding tables from code lengths. Returns a fresh
+// decoder; min == -1 marks failure (incomplete/over-subscribed coding).
+// An empty tree (max == 0) returns min == 0 and is valid until used.
+fn __go_flate_huff_decoder_init(lengths: &Vec<i64>) -> GosFlateHuffmanDecoder {
+    let dec = GosFlateHuffmanDecoder { min: 0, chunks: __go_flate_zeros_u64(512), links: Vec::new(), link_mask: 0u64 };
+    let count = __go_flate_zeros_i64(16);
+    let min = 0;
+    let max = 0;
+    let i = 0;
+    while i < len(lengths) {
+        let n = lengths[i];
+        if n != 0 {
+            if min == 0 || n < min {
+                min = n;
+            };
+            if n > max {
+                max = n;
+            };
+            count[n] = count[n] + 1;
+        };
+        i = i + 1;
+    }
+    if max == 0 {
+        return dec;
+    };
+    let code = 0;
+    let nextcode = __go_flate_zeros_i64(16);
+    let j = min;
+    while j <= max {
+        code = code << 1;
+        nextcode[j] = code;
+        code = code + count[j];
+        j = j + 1;
+    }
+    if code != (1 << (max as u64)) && !(code == 1 && max == 1) {
+        dec.min = -1;
+        return dec;
+    };
+    dec.min = min;
+    if max > 9 {
+        let num_links = 1 << (max - 9);
+        dec.link_mask = (num_links - 1) as u64;
+        let link = nextcode[10] >> 1;
+        let k = link;
+        while k < 512 {
+            let reverse = (__go_flate_reverse16(k as u64) >> 7) as i64;
+            let off = k - link;
+            dec.chunks[reverse] = ((off << 4) | 10) as u64;
+            dec.links.push(__go_flate_zeros_u64(num_links));
+            k = k + 1;
+        }
+    };
+    let idx = 0;
+    while idx < len(lengths) {
+        let n = lengths[idx];
+        if n != 0 {
+            let code_i = nextcode[n];
+            nextcode[n] = nextcode[n] + 1;
+            let chunk = ((idx << 4) | n) as u64;
+            let reverse = (__go_flate_reverse16(code_i as u64) >> ((16 - n) as u64)) as i64;
+            if n <= 9 {
+                let off = reverse;
+                while off < 512 {
+                    dec.chunks[off] = chunk;
+                    off = off + (1 << (n as u64));
+                }
+            } else {
+                let jj = reverse & 511;
+                let value = (dec.chunks[jj] >> 4) as i64;
+                let rev2 = reverse >> 9;
+                let off = rev2;
+                while off < (len(dec.links[value]) as i64) {
+                    dec.links[value][off] = chunk;
+                    off = off + (1 << ((n - 9) as u64));
+                }
+            };
+        };
+        idx = idx + 1;
+    }
+    return dec;
+}
+
+// Fixed Huffman decoder (RFC 1951 section 3.2.6).
+fn __go_flate_fixed_decoder() -> GosFlateHuffmanDecoder {
+    let bits = __go_flate_zeros_i64(288);
+    let i = 0;
+    while i < 144 {
+        bits[i] = 8;
+        i = i + 1;
+    }
+    while i < 256 {
+        bits[i] = 9;
+        i = i + 1;
+    }
+    while i < 280 {
+        bits[i] = 7;
+        i = i + 1;
+    }
+    while i < 288 {
+        bits[i] = 8;
+        i = i + 1;
+    }
+    return __go_flate_huff_decoder_init(&bits);
+}
+
+// Decoder selectors: 1 = h1, 2 = h2, 3 = fixed. hl_sel is 1 or 3;
+// hd_sel is 0 (fixed 5-bit distance) or 2.
+fn __go_flate_reader_dec_min(r: &GosFlateReader, sel: i64) -> i64 {
+    if sel == 1 {
+        return r.h1.min;
+    };
+    if sel == 2 {
+        return r.h2.min;
+    };
+    return r.fixed.min;
+}
+
+fn __go_flate_reader_dec_link_mask(r: &GosFlateReader, sel: i64) -> u64 {
+    if sel == 1 {
+        return r.h1.link_mask;
+    };
+    if sel == 2 {
+        return r.h2.link_mask;
+    };
+    return r.fixed.link_mask;
+}
+
+fn __go_flate_reader_chunk(r: &GosFlateReader, sel: i64, idx: i64) -> u64 {
+    if sel == 1 {
+        return r.h1.chunks[idx];
+    };
+    if sel == 2 {
+        return r.h2.chunks[idx];
+    };
+    return r.fixed.chunks[idx];
+}
+
+fn __go_flate_reader_link(r: &GosFlateReader, sel: i64, link: i64, off: i64) -> u64 {
+    if sel == 1 {
+        return r.h1.links[link][off];
+    };
+    if sel == 2 {
+        return r.h2.links[link][off];
+    };
+    return r.fixed.links[link][off];
+}
+
+// ---------- decompressor (inflate.go) ----------
+
+// moreBits reads one more input byte into the bit buffer.
+// Returns false on truncated input (r.err set).
+fn __go_flate_reader_more_bits(r: &GosFlateReader) -> bool {
+    if r.pos >= (len(r.src) as i64) {
+        r.err = go_io_err_unexpected_eof();
+        return false;
+    };
+    let c = r.src[r.pos];
+    r.pos = r.pos + 1;
+    r.roffset = r.roffset + 1;
+    r.b = (r.b | ((c as u64) << (r.nb as u64))) & 4294967295u64;
+    r.nb = r.nb + 8;
+    return true;
+}
+
+// huffSym reads the next Huffman-encoded symbol from the selected decoder.
+// Returns -1 on error (r.err set).
+fn __go_flate_reader_huff_sym(r: &GosFlateReader, sel: i64) -> i64 {
+    let n = __go_flate_reader_dec_min(r, sel);
+    let nb = r.nb;
+    let b = r.b;
+    while true {
+        while nb < n {
+            if r.pos >= (len(r.src) as i64) {
+                r.b = b;
+                r.nb = nb;
+                r.err = go_io_err_unexpected_eof();
+                return -1;
+            };
+            let c = r.src[r.pos];
+            r.pos = r.pos + 1;
+            r.roffset = r.roffset + 1;
+            b = (b | ((c as u64) << ((nb % 32) as u64))) & 4294967295u64;
+            nb = nb + 8;
+        }
+        let chunk = __go_flate_reader_chunk(r, sel, (b & 511u64) as i64);
+        n = (chunk & 15u64) as i64;
+        if n > 9 {
+            chunk = __go_flate_reader_link(r, sel, (chunk >> 4) as i64, ((b >> 9) & __go_flate_reader_dec_link_mask(r, sel)) as i64);
+            n = (chunk & 15u64) as i64;
+        };
+        if n <= nb {
+            if n == 0 {
+                r.b = b;
+                r.nb = nb;
+                r.err = __go_flate_err_corrupt(r.roffset);
+                return -1;
+            };
+            r.b = (b >> (n as u64)) & 4294967295u64;
+            r.nb = nb - n;
+            return (chunk >> 4) as i64;
+        };
+    }
+}
+
+// Step dispatch: 0 = nextBlock, 1 = huffmanBlock, 2 = copyData.
+fn __go_flate_reader_step(r: &GosFlateReader) -> void {
+    if r.step == 0 {
+        __go_flate_reader_next_block(r);
+        return;
+    };
+    if r.step == 1 {
+        __go_flate_reader_huffman_block(r);
+        return;
+    };
+    __go_flate_reader_copy_data(r);
+}
+
+fn __go_flate_reader_next_block(r: &GosFlateReader) -> void {
+    while r.nb < 3 {
+        if !__go_flate_reader_more_bits(r) {
+            return;
+        };
+    }
+    r.final = (r.b & 1u64) == 1u64;
+    r.b = r.b >> 1;
+    let typ = r.b & 3u64;
+    r.b = r.b >> 2;
+    r.nb = r.nb - 3;
+    if typ == 0u64 {
+        __go_flate_reader_data_block(r);
+    } else if typ == 1u64 {
+        r.hl_sel = 3;
+        r.hd_sel = 0;
+        __go_flate_reader_huffman_block(r);
+    } else if typ == 2u64 {
+        if !__go_flate_reader_read_huffman(r) {
+            return;
+        };
+        r.hl_sel = 1;
+        r.hd_sel = 2;
+        __go_flate_reader_huffman_block(r);
+    } else {
+        r.err = __go_flate_err_corrupt(r.roffset);
+    };
+}
+
+// Read mirrors Go's decompressor.Read: copies up to want bytes into
+// buf[off..], stepping the decompressor as needed.
+fn __go_flate_reader_read(r: &GosFlateReader, buf: &Vec<u8>, off: i64, want: i64) -> GoIoResult {
+    let copied = 0;
+    while true {
+        if len(r.to_read) > 0 {
+            let n = __go_flate_min_i64(len(r.to_read) as i64, want - copied);
+            __go_flate_copy_vec(buf, off + copied, &r.to_read, 0, n);
+            r.to_read = __go_flate_vec_drop_prefix_u8(&r.to_read, n);
+            copied = copied + n;
+            if len(r.to_read) == 0 {
+                return GoIoResult { n: copied, err: r.err };
+            };
+            return GoIoResult { n: copied, err: go_errors_nil() };
+        };
+        if !__go_flate_is_nil(r.err) {
+            return GoIoResult { n: copied, err: r.err };
+        };
+        __go_flate_reader_step(r);
+        if !__go_flate_is_nil(r.err) && len(r.to_read) == 0 {
+            r.to_read = __go_flate_dict_read_flush(&r.dict);
+        };
+    }
+}
+
+fn __go_flate_reader_close(r: &GosFlateReader) -> ptr {
+    if go_errors_is(r.err, go_io_eof()) {
+        return go_errors_nil();
+    };
+    return r.err;
+}
+
+// readHuffman reads a dynamic Huffman block header (RFC 1951 3.2.7).
+// Returns false on corrupt/truncated input (r.err set).
+fn __go_flate_reader_read_huffman(r: &GosFlateReader) -> bool {
+    while r.nb < 14 {
+        if !__go_flate_reader_more_bits(r) {
+            return false;
+        };
+    }
+    let nlit = ((r.b & 31u64) as i64) + 257;
+    if nlit > 286 {
+        r.err = __go_flate_err_corrupt(r.roffset);
+        return false;
+    };
+    r.b = r.b >> 5;
+    let ndist = ((r.b & 31u64) as i64) + 1;
+    if ndist > 30 {
+        r.err = __go_flate_err_corrupt(r.roffset);
+        return false;
+    };
+    r.b = r.b >> 5;
+    let nclen = ((r.b & 15u64) as i64) + 4;
+    r.b = r.b >> 4;
+    r.nb = r.nb - 14;
+    let order = __go_flate_codegen_order();
+    let i = 0;
+    while i < nclen {
+        while r.nb < 3 {
+            if !__go_flate_reader_more_bits(r) {
+                return false;
+            };
+        }
+        r.codebits[order[i]] = (r.b & 7u64) as i64;
+        r.b = r.b >> 3;
+        r.nb = r.nb - 3;
+        i = i + 1;
+    }
+    let j = nclen;
+    while j < 19 {
+        r.codebits[order[j]] = 0;
+        j = j + 1;
+    }
+    let h1t = __go_flate_huff_decoder_init(&r.codebits);
+    if h1t.min < 0 {
+        r.err = __go_flate_err_corrupt(r.roffset);
+        return false;
+    };
+    r.h1 = h1t;
+    let k = 0;
+    let n = nlit + ndist;
+    while k < n {
+        let x = __go_flate_reader_huff_sym(r, 1);
+        if !__go_flate_is_nil(r.err) {
+            return false;
+        };
+        if x < 16 {
+            r.bits[k] = x;
+            k = k + 1;
+            continue;
+        };
+        let rep = 0;
+        let nb = 0;
+        let b = 0;
+        if x == 16 {
+            rep = 3;
+            nb = 2;
+            if k == 0 {
+                r.err = __go_flate_err_corrupt(r.roffset);
+                return false;
+            };
+            b = r.bits[k - 1];
+        } else if x == 17 {
+            rep = 3;
+            nb = 3;
+            b = 0;
+        } else if x == 18 {
+            rep = 11;
+            nb = 7;
+            b = 0;
+        } else {
+            r.err = __go_flate_err_internal_unexpected_length();
+            return false;
+        };
+        while r.nb < nb {
+            if !__go_flate_reader_more_bits(r) {
+                return false;
+            };
+        }
+        rep = rep + ((r.b & ((1u64 << (nb as u64)) - 1u64)) as i64);
+        r.b = r.b >> (nb as u64);
+        r.nb = r.nb - nb;
+        if k + rep > n {
+            r.err = __go_flate_err_corrupt(r.roffset);
+            return false;
+        };
+        let m = 0;
+        while m < rep {
+            r.bits[k] = b;
+            k = k + 1;
+            m = m + 1;
+        }
+    }
+    let lit_bits = __go_flate_vec_slice_i64(&r.bits, 0, nlit);
+    let h1n = __go_flate_huff_decoder_init(&lit_bits);
+    let dist_bits = __go_flate_vec_slice_i64(&r.bits, nlit, nlit + ndist);
+    let h2n = __go_flate_huff_decoder_init(&dist_bits);
+    if h1n.min < 0 || h2n.min < 0 {
+        r.err = __go_flate_err_corrupt(r.roffset);
+        return false;
+    };
+    r.h1 = h1n;
+    r.h2 = h2n;
+    if r.h1.min < r.bits[256] {
+        r.h1.min = r.bits[256];
+    };
+    r.hl_sel = 1;
+    r.hd_sel = 2;
+    return true;
+}
+
+// Decode a single Huffman block. step_state 0 = readLiteral,
+// 1 = copyHistory (resumed after a flush).
+fn __go_flate_reader_huffman_block(r: &GosFlateReader) -> void {
+    let phase = r.step_state;
+    while true {
+        if phase == 1 {
+            let cnt = __go_flate_dict_try_write_copy(&r.dict, r.copy_dist, r.copy_len);
+            if cnt == 0 {
+                cnt = __go_flate_dict_write_copy(&r.dict, r.copy_dist, r.copy_len);
+            };
+            r.copy_len = r.copy_len - cnt;
+            if __go_flate_dict_avail_write(&r.dict) == 0 || r.copy_len > 0 {
+                r.to_read = __go_flate_dict_read_flush(&r.dict);
+                r.step = 1;
+                r.step_state = 1;
+                return;
+            };
+            phase = 0;
+            continue;
+        };
+        let v = __go_flate_reader_huff_sym(r, r.hl_sel);
+        if !__go_flate_is_nil(r.err) {
+            return;
+        };
+        if v < 256 {
+            __go_flate_dict_write_byte(&r.dict, v as u8);
+            if __go_flate_dict_avail_write(&r.dict) == 0 {
+                r.to_read = __go_flate_dict_read_flush(&r.dict);
+                r.step = 1;
+                r.step_state = 0;
+                return;
+            };
+            continue;
+        };
+        if v == 256 {
+            __go_flate_reader_finish_block(r);
+            return;
+        };
+        let length = 0;
+        let n = 0;
+        if v < 265 {
+            length = v - 254;
+            n = 0;
+        } else if v < 269 {
+            length = v * 2 - 519;
+            n = 1;
+        } else if v < 273 {
+            length = v * 4 - 1057;
+            n = 2;
+        } else if v < 277 {
+            length = v * 8 - 2149;
+            n = 3;
+        } else if v < 281 {
+            length = v * 16 - 4365;
+            n = 4;
+        } else if v < 285 {
+            length = v * 32 - 8861;
+            n = 5;
+        } else if v < 286 {
+            length = 258;
+            n = 0;
+        } else {
+            r.err = __go_flate_err_corrupt(r.roffset);
+            return;
+        };
+        if n > 0 {
+            while r.nb < n {
+                if !__go_flate_reader_more_bits(r) {
+                    return;
+                };
+            }
+            length = length + ((r.b & ((1u64 << (n as u64)) - 1u64)) as i64);
+            r.b = r.b >> (n as u64);
+            r.nb = r.nb - n;
+        };
+        let dist = 0;
+        if r.hd_sel == 0 {
+            while r.nb < 5 {
+                if !__go_flate_reader_more_bits(r) {
+                    return;
+                };
+            }
+            dist = __go_flate_reverse8(r.b & 248u64) as i64;
+            r.b = r.b >> 5;
+            r.nb = r.nb - 5;
+        } else {
+            dist = __go_flate_reader_huff_sym(r, r.hd_sel);
+            if !__go_flate_is_nil(r.err) {
+                return;
+            };
+        };
+        if dist < 4 {
+            dist = dist + 1;
+        } else if dist < 30 {
+            let nb = ((dist - 2) as u64) >> 1;
+            let extra = (dist & 1) << nb;
+            while r.nb < (nb as i64) {
+                if !__go_flate_reader_more_bits(r) {
+                    return;
+                };
+            }
+            extra = extra | ((r.b & ((1u64 << nb) - 1u64)) as i64);
+            r.b = r.b >> nb;
+            r.nb = r.nb - (nb as i64);
+            dist = (1 << (nb + 1u64)) + 1 + extra;
+        } else {
+            r.err = __go_flate_err_corrupt(r.roffset);
+            return;
+        };
+        if dist > __go_flate_dict_hist_size(&r.dict) {
+            r.err = __go_flate_err_corrupt(r.roffset);
+            return;
+        };
+        r.copy_len = length;
+        r.copy_dist = dist;
+        phase = 1;
+        continue;
+    }
+}
+
+// Copy a single uncompressed data block from input to output.
+fn __go_flate_reader_data_block(r: &GosFlateReader) -> void {
+    r.nb = 0;
+    r.b = 0u64;
+    if r.pos + 4 > (len(r.src) as i64) {
+        r.err = go_io_err_unexpected_eof();
+        return;
+    };
+    let k = 0;
+    while k < 4 {
+        r.buf[k] = r.src[r.pos + k];
+        k = k + 1;
+    }
+    r.pos = r.pos + 4;
+    r.roffset = r.roffset + 4;
+    let n = (r.buf[0] as i64) | ((r.buf[1] as i64) << 8);
+    let nn = (r.buf[2] as i64) | ((r.buf[3] as i64) << 8);
+    if (nn as u64) != (65535u64 - (n as u64)) {
+        r.err = __go_flate_err_corrupt(r.roffset);
+        return;
+    };
+    if n == 0 {
+        r.to_read = __go_flate_dict_read_flush(&r.dict);
+        __go_flate_reader_finish_block(r);
+        return;
+    };
+    r.copy_len = n;
+    __go_flate_reader_copy_data(r);
+}
+
+// copyData copies r.copy_len bytes from the input into the dictionary.
+// It pauses for reads when the dictionary is full.
+fn __go_flate_reader_copy_data(r: &GosFlateReader) -> void {
+    let avail = __go_flate_dict_avail_write(&r.dict);
+    let want = __go_flate_min_i64(avail, r.copy_len);
+    let have = (len(r.src) as i64) - r.pos;
+    let cnt = __go_flate_min_i64(want, have);
+    let wr = r.dict.wr_pos;
+    let rp = r.pos;
+    __go_flate_copy_vec(&r.dict.hist, wr, &r.src, rp, cnt);
+    r.pos = r.pos + cnt;
+    r.roffset = r.roffset + cnt;
+    r.copy_len = r.copy_len - cnt;
+    __go_flate_dict_write_mark(&r.dict, cnt);
+    if cnt < want {
+        r.err = go_io_err_unexpected_eof();
+        return;
+    };
+    if __go_flate_dict_avail_write(&r.dict) == 0 || r.copy_len > 0 {
+        r.to_read = __go_flate_dict_read_flush(&r.dict);
+        r.step = 2;
+        return;
+    };
+    __go_flate_reader_finish_block(r);
+}
+
+fn __go_flate_reader_finish_block(r: &GosFlateReader) -> void {
+    if r.final {
+        if __go_flate_dict_avail_read(&r.dict) > 0 {
+            r.to_read = __go_flate_dict_read_flush(&r.dict);
+        };
+        r.err = go_io_eof();
+    };
+    r.step = 0;
+}
+
+// ---------- Reader public API (inflate.go) ----------
+
+fn __go_flate_new_reader_struct(src: &Vec<u8>, dict: &Vec<u8>) -> GosFlateReader {
+    let r = GosFlateReader {
+        src: __go_flate_vec_slice_u8(src, 0, len(src)),
+        pos: 0,
+        roffset: 0,
+        b: 0u64,
+        nb: 0,
+        h1: GosFlateHuffmanDecoder { min: 0, chunks: __go_flate_zeros_u64(512), links: Vec::new(), link_mask: 0u64 },
+        h2: GosFlateHuffmanDecoder { min: 0, chunks: __go_flate_zeros_u64(512), links: Vec::new(), link_mask: 0u64 },
+        fixed: __go_flate_fixed_decoder(),
+        bits: __go_flate_zeros_i64(316),
+        codebits: __go_flate_zeros_i64(19),
+        dict: GosFlateDictDecoder { hist: Vec::new(), wr_pos: 0, rd_pos: 0, full: false },
+        buf: __go_flate_zeros_u8(4),
+        step: 0,
+        step_state: 0,
+        final: false,
+        err: go_errors_nil(),
+        to_read: Vec::new(),
+        hl_sel: 0,
+        hd_sel: 0,
+        copy_len: 0,
+        copy_dist: 0,
+    };
+    __go_flate_dict_init(&r.dict, 32768, dict);
+    return r;
+}
+
+fn go_flate_new_reader(src: &Vec<u8>) -> GosFlateReader {
+    let empty = Vec::new();
+    return __go_flate_new_reader_struct(src, &empty);
+}
+
+fn go_flate_new_reader_dict(src: &Vec<u8>, dict: &Vec<u8>) -> GosFlateReader {
+    return __go_flate_new_reader_struct(src, dict);
+}
+
+fn go_flate_reader_read(r: &GosFlateReader, buf: &Vec<u8>, off: i64, n: i64) -> GoIoResult {
+    return __go_flate_reader_read(r, buf, off, n);
+}
+
+fn go_flate_reader_close(r: &GosFlateReader) -> ptr {
+    return __go_flate_reader_close(r);
+}
+
+fn go_flate_reader_reset(r: &GosFlateReader, src: &Vec<u8>, dict: &Vec<u8>) -> ptr {
+    r.src = __go_flate_vec_slice_u8(src, 0, len(src));
+    r.pos = 0;
+    r.roffset = 0;
+    r.b = 0u64;
+    r.nb = 0;
+    r.h1 = GosFlateHuffmanDecoder { min: 0, chunks: __go_flate_zeros_u64(512), links: Vec::new(), link_mask: 0u64 };
+    r.h2 = GosFlateHuffmanDecoder { min: 0, chunks: __go_flate_zeros_u64(512), links: Vec::new(), link_mask: 0u64 };
+    r.step = 0;
+    r.step_state = 0;
+    r.final = false;
+    r.err = go_errors_nil();
+    r.to_read = Vec::new();
+    r.hl_sel = 0;
+    r.hd_sel = 0;
+    r.copy_len = 0;
+    r.copy_dist = 0;
+    __go_flate_dict_init(&r.dict, 32768, dict);
+    return go_errors_nil();
+}
+
+// ---------- demo roundtrip ----------
+
+// "roundtrip mismatch" as bytes, for the demo failure error.
+fn __go_flate_demo_mismatch_err() -> ptr {
+    let m = Vec::new();
+    m.push(114u8); m.push(111u8); m.push(117u8); m.push(110u8); m.push(100u8);
+    m.push(116u8); m.push(114u8); m.push(105u8); m.push(112u8); m.push(32u8);
+    m.push(109u8); m.push(105u8); m.push(115u8); m.push(109u8); m.push(97u8);
+    m.push(116u8); m.push(99u8); m.push(104u8);
+    return __go_flate_err_internal(m);
+}
+
+// Compress data at level, decompress it, and check the bytes match.
+// Returns the decompressed length, or -1 with the error.
+fn __go_flate_demo_one_level(data: &Vec<u8>, level: i64) -> GoIoResult {
+    let w = go_flate_new_writer(level);
+    if !__go_flate_is_nil(w.err) {
+        return GoIoResult { n: -1, err: w.err };
+    };
+    let wr = go_flate_writer_write(&w.w, data);
+    if !__go_flate_is_nil(wr.err) {
+        return GoIoResult { n: -1, err: wr.err };
+    };
+    let cerr = go_flate_writer_close(&w.w);
+    if !__go_flate_is_nil(cerr) {
+        return GoIoResult { n: -1, err: cerr };
+    };
+    let comp = go_flate_writer_bytes(&w.w);
+    let r = go_flate_new_reader(&comp);
+    let out = Vec::new();
+    let buf = __go_flate_zeros_u8(4096);
+    while true {
+        let rr = go_flate_reader_read(&r, &buf, 0, 4096);
+        if rr.n > 0 {
+            __go_flate_append_slice_u8(&out, &buf, 0, rr.n);
+        };
+        if !__go_flate_is_nil(rr.err) {
+            if go_errors_is(rr.err, go_io_eof()) {
+                break;
+            };
+            return GoIoResult { n: -1, err: rr.err };
+        };
+        if rr.n == 0 {
+            break;
+        };
+    }
+    if len(out) != len(data) {
+        return GoIoResult { n: -1, err: __go_flate_demo_mismatch_err() };
+    };
+    let i = 0;
+    while i < len(data) {
+        if out[i] != data[i] {
+            return GoIoResult { n: -1, err: __go_flate_demo_mismatch_err() };
+        };
+        i = i + 1;
+    }
+    return GoIoResult { n: len(out), err: go_errors_nil() };
+}
+
+// Dictionary roundtrip: compress data[64..] with dict data[0..64],
+// decompress with the same dict, check the bytes match.
+fn __go_flate_demo_dict_level(data: &Vec<u8>, level: i64) -> GoIoResult {
+    let dict = __go_flate_vec_slice_u8(data, 0, 64);
+    let rest = __go_flate_vec_slice_u8(data, 64, len(data));
+    let w = go_flate_new_writer_dict(level, &dict);
+    if !__go_flate_is_nil(w.err) {
+        return GoIoResult { n: -1, err: w.err };
+    };
+    let wr = go_flate_writer_write(&w.w, &rest);
+    if !__go_flate_is_nil(wr.err) {
+        return GoIoResult { n: -1, err: wr.err };
+    };
+    let cerr = go_flate_writer_close(&w.w);
+    if !__go_flate_is_nil(cerr) {
+        return GoIoResult { n: -1, err: cerr };
+    };
+    let comp = go_flate_writer_bytes(&w.w);
+    let r = go_flate_new_reader_dict(&comp, &dict);
+    let out = Vec::new();
+    let buf = __go_flate_zeros_u8(4096);
+    while true {
+        let rr = go_flate_reader_read(&r, &buf, 0, 4096);
+        if rr.n > 0 {
+            __go_flate_append_slice_u8(&out, &buf, 0, rr.n);
+        };
+        if !__go_flate_is_nil(rr.err) {
+            if go_errors_is(rr.err, go_io_eof()) {
+                break;
+            };
+            return GoIoResult { n: -1, err: rr.err };
+        };
+        if rr.n == 0 {
+            break;
+        };
+    }
+    if len(out) != len(rest) {
+        return GoIoResult { n: -1, err: __go_flate_demo_mismatch_err() };
+    };
+    let i = 0;
+    while i < len(rest) {
+        if out[i] != rest[i] {
+            return GoIoResult { n: -1, err: __go_flate_demo_mismatch_err() };
+        };
+        i = i + 1;
+    }
+    return GoIoResult { n: len(out), err: go_errors_nil() };
+}
+
+// go_flate_demo_roundtrip builds a mixed repetitive/literal input, checks
+// compress-then-decompress roundtrips at levels 0, 6 and 9, plus a
+// dictionary roundtrip at level 6, and returns the total decompressed
+// byte count (or -1 with the error on failure).
+fn go_flate_demo_roundtrip() -> GoIoResult {
+    let data = Vec::new();
+    let i = 0;
+    while i < 400 {
+        data.push(97u8);
+        data.push(98u8);
+        i = i + 1;
+    }
+    let j = 0;
+    while j < 256 {
+        data.push(j as u8);
+        j = j + 1;
+    }
+    let k = 0;
+    while k < 100 {
+        data.push(104u8);
+        data.push(105u8);
+        data.push(33u8);
+        data.push(33u8);
+        k = k + 1;
+    }
+    let total = 0;
+    let r0 = __go_flate_demo_one_level(&data, 0);
+    if !__go_flate_is_nil(r0.err) {
+        return r0;
+    };
+    total = total + r0.n;
+    let r6 = __go_flate_demo_one_level(&data, 6);
+    if !__go_flate_is_nil(r6.err) {
+        return r6;
+    };
+    total = total + r6.n;
+    let r9 = __go_flate_demo_one_level(&data, 9);
+    if !__go_flate_is_nil(r9.err) {
+        return r9;
+    };
+    total = total + r9.n;
+    let rd = __go_flate_demo_dict_level(&data, 6);
+    if !__go_flate_is_nil(rd.err) {
+        return rd;
+    };
+    total = total + rd.n;
+    return GoIoResult { n: total, err: go_errors_nil() };
+}
