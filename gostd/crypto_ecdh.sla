@@ -1,0 +1,2050 @@
+// crypto/ecdh -- task 170 gosla wave 2, splice position 44 (after
+// crypto/dsa, per CENSUS-170.md line 269 and Muse relay 21097
+// 21359). Written locally, verified on box 25027.
+//
+// MODEL (same discipline as crypto/dsa -- no Interface type in
+// SLA): Go's crypto/ecdh delegates the NIST curves to
+// crypto/internal/fips140/ecdh and X25519 to
+// crypto/internal/fips140/edwards25519/field -- neither internal
+// package is in the corpus, and the corpus does not vendor
+// internal packages. Instead this file implements the curve
+// arithmetic itself, over the DSA bignum GosDsaBig already in
+// the corpus (crypto_dsa.sla: little-endian 32-bit limbs in a
+// Vec<u64>, canonical, non-negative only): short-Weierstrass
+// point arithmetic (affine double-and-add) over Fp for P-256 /
+// P-384 / P-521, and the RFC 7748 Montgomery ladder over
+// mod 2^255-19 for X25519. No test doubles in the ECDH path:
+// GenerateKey / NewPrivateKey / NewPublicKey / ECDH all compute
+// the real functions. The places the corpus cannot follow Go
+// exactly are stated plainly below and in the report:
+//   - Randomness: Go draws from an io.Reader (crypto/rand).
+//     The corpus takes explicit random bytes (Vec<u8>) -- the
+//     cipher GCMWithRandomNonce precedent. If the buffer runs
+//     out the fn returns error 900185 ("crypto/ecdh:
+//     insufficient random bytes") instead of Go's io error.
+//     NIST GenerateKey redraws while the scalar is 0 or >= n
+//     (Go's fips140 rejection rule, same shape as dsa's
+//     GenerateKey); X25519 GenerateKey draws 32 bytes and
+//     clamps inside the ladder, exactly as Go does.
+//   - Curve dispatch: Go's Curve is an interface with boring /
+//     fips140 backends. The corpus represents a curve as an
+//     i64 id (0 P-256, 1 P-384, 2 P-521, 3 X25519 --
+//     go_crypto_ecdh_p256/p384/p521/x25519 return the ids).
+//     The fips140only gates ("only crypto/rand.Reader is
+//     allowed in FIPS 140-only mode", "use of X25519 is not
+//     allowed in FIPS 140-only mode") are NOT ported
+//     (build-time switch, same treatment as the boring/FIPS
+//     dispatch in crypto_aes.sla).
+//   - ModInverse: Go's NIST code uses big.Int.ModInverse
+//     (extended Euclid) inside the field arithmetic. The
+//     corpus uses Fermat's method (a^(p-2) mod p -- Go's own
+//     fermatInverse in crypto/dsa Sign, via
+//     __go_dsa_fermat_inverse). Same values for prime p.
+//   - X25519 field arithmetic: Go uses the 5x51 radix
+//     field.Element; the corpus uses GosDsaBig (32-bit limbs)
+//     with the same values. The ladder itself is a line-for-line
+//     transcription of x25519ScalarMult (x25519.go).
+// (value, error) returns use the io.sla / aes.sla shape: a
+// result struct with an `err: ptr` field, nil =
+// go_errors_nil().
+// Codes: panics -- NONE live in this file (all field ops are
+// total on valid inputs; __go_dsa_big_divmod's 77539 only fires
+// on a zero divisor and the moduli here are never zero).
+// Reserved: 77544-77547. Error target ids 900180-900185 LIVE;
+// 900186-900189 reserved. Checked corpus-wide free before
+// claiming (staging + wave2 + wave1b, 2026-11-29).
+//
+// Pointer discipline (probe probe_ecdh_shapes, rc=0 on the
+// fresh plugin): u8 bitwise ops + casts work; a struct with a
+// bool field works; conditional swap via if-blocks works;
+// swap ^= b is written as (swap != b) -- `^` is not used. The
+// dsa discipline carries over: `pub` is a reserved keyword
+// (field/param/local names); same-scope `let` redeclaration is
+// an error (no shadowing); two borrows of the same place in one
+// call is a BorrowConflict (clone one side first -- see
+// __go_ecdh_fe_sqr); `go_errors_is_nil` does not exist -- use
+// `err == go_errors_nil()` / `err != go_errors_nil()`; `&`
+// binds LOOSER than `==` (write `(bb & 1) == 1`); an `if` block
+// used as a statement must end with `};`; never end an if/else
+// branch with a bare value-returning call when the other branch
+// ends with a different type (bind it to a let); a stored fn is
+// called through a let binding; no tilde anywhere, not even in
+// comments; no at-extern lines; no e-notation floats; no
+// `break` / `continue` (unverified in SLA) -- flag variables
+// and `while` loops only. A Vec passed by value to a fn is not
+// consumed; a struct field is never moved out of its struct
+// (clone or borrow the field instead); a field store consumes
+// the RHS pointer local, so a value still needed afterwards
+// is cloned before storing. A u64 shift by >= 64 is out of
+// range (the ladder shifts by 0..7 only; variable shift
+// amounts are cast to u64 first).
+
+@import "sa_std/vec.sa";
+
+// Curve ids (Go's P256() / P384() / P521() / X25519() return
+// these; the corpus has no Curve interface type).
+const GO_CRYPTO_ECDH_P256: i64 = 0;
+const GO_CRYPTO_ECDH_P384: i64 = 1;
+const GO_CRYPTO_ECDH_P521: i64 = 2;
+const GO_CRYPTO_ECDH_X25519: i64 = 3;
+
+// Panic codes: NONE live in this file.
+// Reserved: 77544-77547.
+// Error target ids LIVE in this file:
+//   900180 invalid private key (NIST, "crypto/ecdh: invalid
+//          private key")
+//   900181 invalid private key size (X25519, "crypto/ecdh:
+//          invalid private key size")
+//   900182 invalid public key ("crypto/ecdh: invalid public
+//          key")
+//   900183 private/public curve mismatch in ECDH
+//          ("crypto/ecdh: private key and public key curves do
+//          not match")
+//   900184 bad X25519 remote input ("crypto/ecdh: bad X25519
+//          remote ECDH input: low order point")
+//   900185 insufficient random bytes (corpus-only contract)
+// Reserved: 900186-900189.
+
+// ---------- Types ----------
+
+// Go's ecdh.PublicKey: the curve id plus the encoded form
+// (NIST: uncompressed SEC 1, 0x04 || X || Y; X25519: the
+// 32-byte u-coordinate). The encoding IS the key -- equality
+// is curve + bytes.
+struct GosEcdhPublicKey {
+    curve: i64,
+    bytes: Vec<u8>,
+}
+
+// Go's ecdh.PrivateKey: the curve id, the raw private-key
+// bytes (Bytes() returns a copy of these -- for X25519 the
+// UNclamped input bytes), the scalar as a bignum (NIST: the
+// scalar itself; X25519: the unclamped scalar -- the ladder
+// clamps the bytes itself), and the derived public key.
+struct GosEcdhPrivateKey {
+    curve: i64,
+    bytes: Vec<u8>,
+    scalar: GosDsaBig,
+    public_key: GosEcdhPublicKey,
+}
+
+// A short-Weierstrass point in affine coordinates (x, y over
+// Fp), plus the point at infinity flag.
+struct GosEcdhPoint {
+    x: GosDsaBig,
+    y: GosDsaBig,
+    inf: bool,
+}
+
+struct GosEcdhKeyResult {
+    key: GosEcdhPrivateKey,
+    err: ptr,
+}
+
+struct GosEcdhPubResult {
+    key: GosEcdhPublicKey,
+    err: ptr,
+}
+
+struct GosEcdhSecretResult {
+    secret: Vec<u8>,
+    err: ptr,
+}
+
+// Take n bytes starting at off (Go's io.ReadFull shape over
+// an explicit buffer). ok == false when the buffer runs out
+// (the caller turns that into error 900185).
+struct GosEcdhTake {
+    bytes: Vec<u8>,
+    next: i64,
+    ok: bool,
+}
+
+// ---------- Errors ----------
+
+// "crypto/ecdh: invalid private key" (32 bytes)
+fn __go_ecdh_msg_invalid_private_key() -> Vec<u8> {
+    let m = Vec::new();
+    m.push(99u8); m.push(114u8); m.push(121u8); m.push(112u8); m.push(116u8); m.push(111u8); m.push(47u8); m.push(101u8);
+    m.push(99u8); m.push(100u8); m.push(104u8); m.push(58u8); m.push(32u8); m.push(105u8); m.push(110u8); m.push(118u8);
+    m.push(97u8); m.push(108u8); m.push(105u8); m.push(100u8); m.push(32u8); m.push(112u8); m.push(114u8); m.push(105u8);
+    m.push(118u8); m.push(97u8); m.push(116u8); m.push(101u8); m.push(32u8); m.push(107u8); m.push(101u8); m.push(121u8);
+    return m;
+}
+
+// "crypto/ecdh: invalid private key size" (37 bytes)
+fn __go_ecdh_msg_invalid_private_key_size() -> Vec<u8> {
+    let m = Vec::new();
+    m.push(99u8); m.push(114u8); m.push(121u8); m.push(112u8); m.push(116u8); m.push(111u8); m.push(47u8); m.push(101u8);
+    m.push(99u8); m.push(100u8); m.push(104u8); m.push(58u8); m.push(32u8); m.push(105u8); m.push(110u8); m.push(118u8);
+    m.push(97u8); m.push(108u8); m.push(105u8); m.push(100u8); m.push(32u8); m.push(112u8); m.push(114u8); m.push(105u8);
+    m.push(118u8); m.push(97u8); m.push(116u8); m.push(101u8); m.push(32u8); m.push(107u8); m.push(101u8); m.push(121u8);
+    m.push(32u8); m.push(115u8); m.push(105u8); m.push(122u8); m.push(101u8);
+    return m;
+}
+
+// "crypto/ecdh: invalid public key" (31 bytes)
+fn __go_ecdh_msg_invalid_public_key() -> Vec<u8> {
+    let m = Vec::new();
+    m.push(99u8); m.push(114u8); m.push(121u8); m.push(112u8); m.push(116u8); m.push(111u8); m.push(47u8); m.push(101u8);
+    m.push(99u8); m.push(100u8); m.push(104u8); m.push(58u8); m.push(32u8); m.push(105u8); m.push(110u8); m.push(118u8);
+    m.push(97u8); m.push(108u8); m.push(105u8); m.push(100u8); m.push(32u8); m.push(112u8); m.push(117u8); m.push(98u8);
+    m.push(108u8); m.push(105u8); m.push(99u8); m.push(32u8); m.push(107u8); m.push(101u8); m.push(121u8);
+    return m;
+}
+
+// "crypto/ecdh: private key and public key curves do not match" (59 bytes)
+fn __go_ecdh_msg_curve_mismatch() -> Vec<u8> {
+    let m = Vec::new();
+    m.push(99u8); m.push(114u8); m.push(121u8); m.push(112u8); m.push(116u8); m.push(111u8); m.push(47u8); m.push(101u8);
+    m.push(99u8); m.push(100u8); m.push(104u8); m.push(58u8); m.push(32u8); m.push(112u8); m.push(114u8); m.push(105u8);
+    m.push(118u8); m.push(97u8); m.push(116u8); m.push(101u8); m.push(32u8); m.push(107u8); m.push(101u8); m.push(121u8);
+    m.push(32u8); m.push(97u8); m.push(110u8); m.push(100u8); m.push(32u8); m.push(112u8); m.push(117u8); m.push(98u8);
+    m.push(108u8); m.push(105u8); m.push(99u8); m.push(32u8); m.push(107u8); m.push(101u8); m.push(121u8); m.push(32u8);
+    m.push(99u8); m.push(117u8); m.push(114u8); m.push(118u8); m.push(101u8); m.push(115u8); m.push(32u8); m.push(100u8);
+    m.push(111u8); m.push(32u8); m.push(110u8); m.push(111u8); m.push(116u8); m.push(32u8); m.push(109u8); m.push(97u8);
+    m.push(116u8); m.push(99u8); m.push(104u8);
+    return m;
+}
+
+// "crypto/ecdh: bad X25519 remote ECDH input: low order point" (58 bytes)
+fn __go_ecdh_msg_bad_x25519_remote() -> Vec<u8> {
+    let m = Vec::new();
+    m.push(99u8); m.push(114u8); m.push(121u8); m.push(112u8); m.push(116u8); m.push(111u8); m.push(47u8); m.push(101u8);
+    m.push(99u8); m.push(100u8); m.push(104u8); m.push(58u8); m.push(32u8); m.push(98u8); m.push(97u8); m.push(100u8);
+    m.push(32u8); m.push(88u8); m.push(50u8); m.push(53u8); m.push(53u8); m.push(49u8); m.push(57u8); m.push(32u8);
+    m.push(114u8); m.push(101u8); m.push(109u8); m.push(111u8); m.push(116u8); m.push(101u8); m.push(32u8); m.push(69u8);
+    m.push(67u8); m.push(68u8); m.push(72u8); m.push(32u8); m.push(105u8); m.push(110u8); m.push(112u8); m.push(117u8);
+    m.push(116u8); m.push(58u8); m.push(32u8); m.push(108u8); m.push(111u8); m.push(119u8); m.push(32u8); m.push(111u8);
+    m.push(114u8); m.push(100u8); m.push(101u8); m.push(114u8); m.push(32u8); m.push(112u8); m.push(111u8); m.push(105u8);
+    m.push(110u8); m.push(116u8);
+    return m;
+}
+
+// "crypto/ecdh: insufficient random bytes" (38 bytes)
+fn __go_ecdh_msg_short_rand() -> Vec<u8> {
+    let m = Vec::new();
+    m.push(99u8); m.push(114u8); m.push(121u8); m.push(112u8); m.push(116u8); m.push(111u8); m.push(47u8); m.push(101u8);
+    m.push(99u8); m.push(100u8); m.push(104u8); m.push(58u8); m.push(32u8); m.push(105u8); m.push(110u8); m.push(115u8);
+    m.push(117u8); m.push(102u8); m.push(102u8); m.push(105u8); m.push(99u8); m.push(105u8); m.push(101u8); m.push(110u8);
+    m.push(116u8); m.push(32u8); m.push(114u8); m.push(97u8); m.push(110u8); m.push(100u8); m.push(111u8); m.push(109u8);
+    m.push(32u8); m.push(98u8); m.push(121u8); m.push(116u8); m.push(101u8); m.push(115u8);
+    return m;
+}
+
+fn go_crypto_ecdh_err_invalid_private_key() -> ptr {
+    return go_errors_new_with_id(__go_ecdh_msg_invalid_private_key(), 900180);
+}
+
+fn go_crypto_ecdh_err_invalid_private_key_size() -> ptr {
+    return go_errors_new_with_id(__go_ecdh_msg_invalid_private_key_size(), 900181);
+}
+
+fn go_crypto_ecdh_err_invalid_public_key() -> ptr {
+    return go_errors_new_with_id(__go_ecdh_msg_invalid_public_key(), 900182);
+}
+
+fn go_crypto_ecdh_err_curve_mismatch() -> ptr {
+    return go_errors_new_with_id(__go_ecdh_msg_curve_mismatch(), 900183);
+}
+
+fn go_crypto_ecdh_err_bad_x25519_remote() -> ptr {
+    return go_errors_new_with_id(__go_ecdh_msg_bad_x25519_remote(), 900184);
+}
+
+fn go_crypto_ecdh_err_short_rand() -> ptr {
+    return go_errors_new_with_id(__go_ecdh_msg_short_rand(), 900185);
+}
+
+// ---------- Small helpers ----------
+
+// Element-wise clone of a borrowed Vec<u8> (the dsa
+// __go_dsa_clone_u8 shape).
+fn __go_ecdh_clone_u8(v: &Vec<u8>) -> Vec<u8> {
+    let out = Vec::new();
+    let i = 0;
+    while i < len(v) {
+        out.push(v[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+// Take n bytes starting at off (the dsa __go_dsa_take shape).
+fn __go_ecdh_take(rand_bytes: &Vec<u8>, off: i64, n: i64) -> GosEcdhTake {
+    if off + n > len(rand_bytes) {
+        return GosEcdhTake { bytes: Vec::new(), next: off, ok: false };
+    };
+    let out = Vec::new();
+    let i = 0;
+    while i < n {
+        out.push(rand_bytes[off + i]);
+        i = i + 1;
+    }
+    return GosEcdhTake { bytes: out, next: off + n, ok: true };
+}
+
+// Slice n bytes starting at off (caller guarantees bounds).
+fn __go_ecdh_slice_u8(v: &Vec<u8>, off: i64, n: i64) -> Vec<u8> {
+    let out = Vec::new();
+    let i = 0;
+    while i < n {
+        out.push(v[off + i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+// isZero (x25519.go): whether x is all zeroes.
+fn __go_ecdh_is_zero_bytes(v: &Vec<u8>) -> bool {
+    let acc = 0u64;
+    let i = 0;
+    while i < len(v) {
+        acc = acc | (v[i] as u64);
+        i = i + 1;
+    }
+    return acc == 0u64;
+}
+
+// Demo-only entropy: the same deterministic 32-bit LCG as
+// the dsa demos (Numerical Recipes constants). NOT part of
+// the Go API -- demos only.
+fn __go_ecdh_demo_rand(seed: u64, n: i64) -> Vec<u8> {
+    let out = Vec::new();
+    let state = seed & 0xffffffffu64;
+    let i = 0;
+    while i < n {
+        state = (state * 1664525u64 + 1013904223u64) & 0xffffffffu64;
+        out.push(((state >> 24) & 0xffu64) as u8);
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---------- Curve ids ----------
+
+fn go_crypto_ecdh_p256() -> i64 {
+    return 0;
+}
+
+fn go_crypto_ecdh_p384() -> i64 {
+    return 1;
+}
+
+fn go_crypto_ecdh_p521() -> i64 {
+    return 2;
+}
+
+fn go_crypto_ecdh_x25519() -> i64 {
+    return 3;
+}
+
+// "P-256" (5 bytes)
+fn __go_ecdh_msg_p256_name() -> Vec<u8> {
+    let m = Vec::new();
+    m.push(80u8); m.push(45u8); m.push(50u8); m.push(53u8); m.push(54u8);
+    return m;
+}
+
+// "P-384" (5 bytes)
+fn __go_ecdh_msg_p384_name() -> Vec<u8> {
+    let m = Vec::new();
+    m.push(80u8); m.push(45u8); m.push(51u8); m.push(56u8); m.push(52u8);
+    return m;
+}
+
+// "P-521" (5 bytes)
+fn __go_ecdh_msg_p521_name() -> Vec<u8> {
+    let m = Vec::new();
+    m.push(80u8); m.push(45u8); m.push(53u8); m.push(50u8); m.push(49u8);
+    return m;
+}
+
+// "X25519" (6 bytes)
+fn __go_ecdh_msg_x25519_name() -> Vec<u8> {
+    let m = Vec::new();
+    m.push(88u8); m.push(50u8); m.push(53u8); m.push(53u8); m.push(49u8); m.push(57u8);
+    return m;
+}
+
+fn go_crypto_ecdh_curve_name(curve: i64) -> Vec<u8> {
+    if curve == 0 {
+        return __go_ecdh_msg_p256_name();
+    };
+    if curve == 1 {
+        return __go_ecdh_msg_p384_name();
+    };
+    if curve == 2 {
+        return __go_ecdh_msg_p521_name();
+    };
+    return __go_ecdh_msg_x25519_name();
+}
+
+// Key size in bytes: 32 / 48 / 66 for the NIST curves,
+// 32 for X25519.
+fn __go_ecdh_curve_size(curve: i64) -> i64 {
+    if curve == 0 {
+        return 32;
+    };
+    if curve == 1 {
+        return 48;
+    };
+    if curve == 2 {
+        return 66;
+    };
+    return 32;
+}
+
+fn __go_ecdh_curve_is_x25519(curve: i64) -> bool {
+    return curve == 3;
+}
+
+// ---------- Curve parameters (accessors) ----------
+// The p/a/b/Gx/Gy/n builders themselves are generated
+// (gen_params_ecdh.py, ecdh_gen.sla below). The accessors
+// dispatch on the curve id; the curve-3 fallbacks are
+// unreachable (the public API branches on is_x25519 first)
+// and return the P-256 values.
+
+fn __go_ecdh_curve_p(curve: i64) -> GosDsaBig {
+    if curve == 0 {
+        return __go_ecdh_p256_p();
+    };
+    if curve == 1 {
+        return __go_ecdh_p384_p();
+    };
+    if curve == 2 {
+        return __go_ecdh_p521_p();
+    };
+    return __go_ecdh_p25519();
+}
+
+fn __go_ecdh_curve_a(curve: i64) -> GosDsaBig {
+    if curve == 0 {
+        return __go_ecdh_p256_a();
+    };
+    if curve == 1 {
+        return __go_ecdh_p384_a();
+    };
+    if curve == 2 {
+        return __go_ecdh_p521_a();
+    };
+    return __go_ecdh_p256_a();
+}
+
+fn __go_ecdh_curve_b(curve: i64) -> GosDsaBig {
+    if curve == 0 {
+        return __go_ecdh_p256_b();
+    };
+    if curve == 1 {
+        return __go_ecdh_p384_b();
+    };
+    if curve == 2 {
+        return __go_ecdh_p521_b();
+    };
+    return __go_ecdh_p256_b();
+}
+
+fn __go_ecdh_curve_gx(curve: i64) -> GosDsaBig {
+    if curve == 0 {
+        return __go_ecdh_p256_gx();
+    };
+    if curve == 1 {
+        return __go_ecdh_p384_gx();
+    };
+    if curve == 2 {
+        return __go_ecdh_p521_gx();
+    };
+    return __go_ecdh_p256_gx();
+}
+
+fn __go_ecdh_curve_gy(curve: i64) -> GosDsaBig {
+    if curve == 0 {
+        return __go_ecdh_p256_gy();
+    };
+    if curve == 1 {
+        return __go_ecdh_p384_gy();
+    };
+    if curve == 2 {
+        return __go_ecdh_p521_gy();
+    };
+    return __go_ecdh_p256_gy();
+}
+
+fn __go_ecdh_curve_n(curve: i64) -> GosDsaBig {
+    if curve == 0 {
+        return __go_ecdh_p256_n();
+    };
+    if curve == 1 {
+        return __go_ecdh_p384_n();
+    };
+    if curve == 2 {
+        return __go_ecdh_p521_n();
+    };
+    return __go_ecdh_p256_n();
+}
+
+// The generator point (Gx, Gy) of a NIST curve.
+fn __go_ecdh_curve_generator(curve: i64) -> GosEcdhPoint {
+    let gx = __go_ecdh_curve_gx(curve);
+    let gy = __go_ecdh_curve_gy(curve);
+    return GosEcdhPoint { x: gx, y: gy, inf: false };
+}
+
+// p for X25519: 2^255 - 19.
+fn __go_ecdh_p25519() -> GosDsaBig {
+    let t = __go_dsa_big_pow2(255);
+    let nineteen = __go_dsa_big_from_u64(19u64);
+    return __go_dsa_big_sub(&t, &nineteen);
+}
+
+// ---- Generated by gen_params_ecdh.py (do not hand-edit) ----
+// Curve params verified in Python before emitting: G on
+// curve and n*G == infinity for P-256/P-384/P-521.
+
+// p256 p
+fn __go_ecdh_p256_p() -> GosDsaBig {
+    let limbs = Vec::new();
+    limbs.push(0xffffffffu64);
+    limbs.push(0xffffffffu64);
+    limbs.push(0xffffffffu64);
+    limbs.push(0x00000000u64);
+    limbs.push(0x00000000u64);
+    limbs.push(0x00000000u64);
+    limbs.push(0x00000001u64);
+    limbs.push(0xffffffffu64);
+    return GosDsaBig { limbs: __go_dsa_trim(&limbs) };
+}
+
+// p256 a
+fn __go_ecdh_p256_a() -> GosDsaBig {
+    let limbs = Vec::new();
+    limbs.push(0xfffffffcu64);
+    limbs.push(0xffffffffu64);
+    limbs.push(0xffffffffu64);
+    limbs.push(0x00000000u64);
+    limbs.push(0x00000000u64);
+    limbs.push(0x00000000u64);
+    limbs.push(0x00000001u64);
+    limbs.push(0xffffffffu64);
+    return GosDsaBig { limbs: __go_dsa_trim(&limbs) };
+}
+
+// p256 b
+fn __go_ecdh_p256_b() -> GosDsaBig {
+    let limbs = Vec::new();
+    limbs.push(0x27d2604bu64);
+    limbs.push(0x3bce3c3eu64);
+    limbs.push(0xcc53b0f6u64);
+    limbs.push(0x651d06b0u64);
+    limbs.push(0x769886bcu64);
+    limbs.push(0xb3ebbd55u64);
+    limbs.push(0xaa3a93e7u64);
+    limbs.push(0x5ac635d8u64);
+    return GosDsaBig { limbs: __go_dsa_trim(&limbs) };
+}
+
+// p256 Gx
+fn __go_ecdh_p256_gx() -> GosDsaBig {
+    let limbs = Vec::new();
+    limbs.push(0xd898c296u64);
+    limbs.push(0xf4a13945u64);
+    limbs.push(0x2deb33a0u64);
+    limbs.push(0x77037d81u64);
+    limbs.push(0x63a440f2u64);
+    limbs.push(0xf8bce6e5u64);
+    limbs.push(0xe12c4247u64);
+    limbs.push(0x6b17d1f2u64);
+    return GosDsaBig { limbs: __go_dsa_trim(&limbs) };
+}
+
+// p256 Gy
+fn __go_ecdh_p256_gy() -> GosDsaBig {
+    let limbs = Vec::new();
+    limbs.push(0x37bf51f5u64);
+    limbs.push(0xcbb64068u64);
+    limbs.push(0x6b315eceu64);
+    limbs.push(0x2bce3357u64);
+    limbs.push(0x7c0f9e16u64);
+    limbs.push(0x8ee7eb4au64);
+    limbs.push(0xfe1a7f9bu64);
+    limbs.push(0x4fe342e2u64);
+    return GosDsaBig { limbs: __go_dsa_trim(&limbs) };
+}
+
+// p256 n
+fn __go_ecdh_p256_n() -> GosDsaBig {
+    let limbs = Vec::new();
+    limbs.push(0xfc632551u64);
+    limbs.push(0xf3b9cac2u64);
+    limbs.push(0xa7179e84u64);
+    limbs.push(0xbce6faadu64);
+    limbs.push(0xffffffffu64);
+    limbs.push(0xffffffffu64);
+    limbs.push(0x00000000u64);
+    limbs.push(0xffffffffu64);
+    return GosDsaBig { limbs: __go_dsa_trim(&limbs) };
+}
+
+// p384 p
+fn __go_ecdh_p384_p() -> GosDsaBig {
+    let limbs = Vec::new();
+    limbs.push(0xffffffffu64);
+    limbs.push(0x00000000u64);
+    limbs.push(0x00000000u64);
+    limbs.push(0xffffffffu64);
+    limbs.push(0xfffffffeu64);
+    limbs.push(0xffffffffu64);
+    limbs.push(0xffffffffu64);
+    limbs.push(0xffffffffu64);
+    limbs.push(0xffffffffu64);
+    limbs.push(0xffffffffu64);
+    limbs.push(0xffffffffu64);
+    limbs.push(0xffffffffu64);
+    return GosDsaBig { limbs: __go_dsa_trim(&limbs) };
+}
+
+// p384 a
+fn __go_ecdh_p384_a() -> GosDsaBig {
+    let limbs = Vec::new();
+    limbs.push(0xfffffffcu64);
+    limbs.push(0x00000000u64);
+    limbs.push(0x00000000u64);
+    limbs.push(0xffffffffu64);
+    limbs.push(0xfffffffeu64);
+    limbs.push(0xffffffffu64);
+    limbs.push(0xffffffffu64);
+    limbs.push(0xffffffffu64);
+    limbs.push(0xffffffffu64);
+    limbs.push(0xffffffffu64);
+    limbs.push(0xffffffffu64);
+    limbs.push(0xffffffffu64);
+    return GosDsaBig { limbs: __go_dsa_trim(&limbs) };
+}
+
+// p384 b
+fn __go_ecdh_p384_b() -> GosDsaBig {
+    let limbs = Vec::new();
+    limbs.push(0xd3ec2aefu64);
+    limbs.push(0x2a85c8edu64);
+    limbs.push(0x8a2ed19du64);
+    limbs.push(0xc656398du64);
+    limbs.push(0x5013875au64);
+    limbs.push(0x0314088fu64);
+    limbs.push(0xfe814112u64);
+    limbs.push(0x181d9c6eu64);
+    limbs.push(0xe3f82d19u64);
+    limbs.push(0x988e056bu64);
+    limbs.push(0xe23ee7e4u64);
+    limbs.push(0xb3312fa7u64);
+    return GosDsaBig { limbs: __go_dsa_trim(&limbs) };
+}
+
+// p384 Gx
+fn __go_ecdh_p384_gx() -> GosDsaBig {
+    let limbs = Vec::new();
+    limbs.push(0x72760ab7u64);
+    limbs.push(0x3a545e38u64);
+    limbs.push(0xbf55296cu64);
+    limbs.push(0x5502f25du64);
+    limbs.push(0x82542a38u64);
+    limbs.push(0x59f741e0u64);
+    limbs.push(0x8ba79b98u64);
+    limbs.push(0x6e1d3b62u64);
+    limbs.push(0xf320ad74u64);
+    limbs.push(0x8eb1c71eu64);
+    limbs.push(0xbe8b0537u64);
+    limbs.push(0xaa87ca22u64);
+    return GosDsaBig { limbs: __go_dsa_trim(&limbs) };
+}
+
+// p384 Gy
+fn __go_ecdh_p384_gy() -> GosDsaBig {
+    let limbs = Vec::new();
+    limbs.push(0x90ea0e5fu64);
+    limbs.push(0x7a431d7cu64);
+    limbs.push(0x1d7e819du64);
+    limbs.push(0x0a60b1ceu64);
+    limbs.push(0xb5f0b8c0u64);
+    limbs.push(0xe9da3113u64);
+    limbs.push(0x289a147cu64);
+    limbs.push(0xf8f41dbdu64);
+    limbs.push(0x9292dc29u64);
+    limbs.push(0x5d9e98bfu64);
+    limbs.push(0x96262c6fu64);
+    limbs.push(0x3617de4au64);
+    return GosDsaBig { limbs: __go_dsa_trim(&limbs) };
+}
+
+// p384 n
+fn __go_ecdh_p384_n() -> GosDsaBig {
+    let limbs = Vec::new();
+    limbs.push(0xccc52973u64);
+    limbs.push(0xecec196au64);
+    limbs.push(0x48b0a77au64);
+    limbs.push(0x581a0db2u64);
+    limbs.push(0xf4372ddfu64);
+    limbs.push(0xc7634d81u64);
+    limbs.push(0xffffffffu64);
+    limbs.push(0xffffffffu64);
+    limbs.push(0xffffffffu64);
+    limbs.push(0xffffffffu64);
+    limbs.push(0xffffffffu64);
+    limbs.push(0xffffffffu64);
+    return GosDsaBig { limbs: __go_dsa_trim(&limbs) };
+}
+
+// p521 p
+fn __go_ecdh_p521_p() -> GosDsaBig {
+    let limbs = Vec::new();
+    limbs.push(0xffffffffu64);
+    limbs.push(0xffffffffu64);
+    limbs.push(0xffffffffu64);
+    limbs.push(0xffffffffu64);
+    limbs.push(0xffffffffu64);
+    limbs.push(0xffffffffu64);
+    limbs.push(0xffffffffu64);
+    limbs.push(0xffffffffu64);
+    limbs.push(0xffffffffu64);
+    limbs.push(0xffffffffu64);
+    limbs.push(0xffffffffu64);
+    limbs.push(0xffffffffu64);
+    limbs.push(0xffffffffu64);
+    limbs.push(0xffffffffu64);
+    limbs.push(0xffffffffu64);
+    limbs.push(0xffffffffu64);
+    limbs.push(0x000001ffu64);
+    return GosDsaBig { limbs: __go_dsa_trim(&limbs) };
+}
+
+// p521 a
+fn __go_ecdh_p521_a() -> GosDsaBig {
+    let limbs = Vec::new();
+    limbs.push(0xfffffffcu64);
+    limbs.push(0xffffffffu64);
+    limbs.push(0xffffffffu64);
+    limbs.push(0xffffffffu64);
+    limbs.push(0xffffffffu64);
+    limbs.push(0xffffffffu64);
+    limbs.push(0xffffffffu64);
+    limbs.push(0xffffffffu64);
+    limbs.push(0xffffffffu64);
+    limbs.push(0xffffffffu64);
+    limbs.push(0xffffffffu64);
+    limbs.push(0xffffffffu64);
+    limbs.push(0xffffffffu64);
+    limbs.push(0xffffffffu64);
+    limbs.push(0xffffffffu64);
+    limbs.push(0xffffffffu64);
+    limbs.push(0x000001ffu64);
+    return GosDsaBig { limbs: __go_dsa_trim(&limbs) };
+}
+
+// p521 b
+fn __go_ecdh_p521_b() -> GosDsaBig {
+    let limbs = Vec::new();
+    limbs.push(0x6b503f00u64);
+    limbs.push(0xef451fd4u64);
+    limbs.push(0x3d2c34f1u64);
+    limbs.push(0x3573df88u64);
+    limbs.push(0x3bb1bf07u64);
+    limbs.push(0x1652c0bdu64);
+    limbs.push(0xec7e937bu64);
+    limbs.push(0x56193951u64);
+    limbs.push(0x8ef109e1u64);
+    limbs.push(0xb8b48991u64);
+    limbs.push(0x99b315f3u64);
+    limbs.push(0xa2da725bu64);
+    limbs.push(0xb68540eeu64);
+    limbs.push(0x929a21a0u64);
+    limbs.push(0x8e1c9a1fu64);
+    limbs.push(0x953eb961u64);
+    limbs.push(0x00000051u64);
+    return GosDsaBig { limbs: __go_dsa_trim(&limbs) };
+}
+
+// p521 Gx
+fn __go_ecdh_p521_gx() -> GosDsaBig {
+    let limbs = Vec::new();
+    limbs.push(0xc2e5bd66u64);
+    limbs.push(0xf97e7e31u64);
+    limbs.push(0x856a429bu64);
+    limbs.push(0x3348b3c1u64);
+    limbs.push(0xa2ffa8deu64);
+    limbs.push(0xfe1dc127u64);
+    limbs.push(0xefe75928u64);
+    limbs.push(0xa14b5e77u64);
+    limbs.push(0x6b4d3dbau64);
+    limbs.push(0xf828af60u64);
+    limbs.push(0x053fb521u64);
+    limbs.push(0x9c648139u64);
+    limbs.push(0x2395b442u64);
+    limbs.push(0x9e3ecb66u64);
+    limbs.push(0x0404e9cdu64);
+    limbs.push(0x858e06b7u64);
+    limbs.push(0x000000c6u64);
+    return GosDsaBig { limbs: __go_dsa_trim(&limbs) };
+}
+
+// p521 Gy
+fn __go_ecdh_p521_gy() -> GosDsaBig {
+    let limbs = Vec::new();
+    limbs.push(0x9fd16650u64);
+    limbs.push(0x88be9476u64);
+    limbs.push(0xa272c240u64);
+    limbs.push(0x353c7086u64);
+    limbs.push(0x3fad0761u64);
+    limbs.push(0xc550b901u64);
+    limbs.push(0x5ef42640u64);
+    limbs.push(0x97ee7299u64);
+    limbs.push(0x273e662cu64);
+    limbs.push(0x17afbd17u64);
+    limbs.push(0x579b4468u64);
+    limbs.push(0x98f54449u64);
+    limbs.push(0x2c7d1bd9u64);
+    limbs.push(0x5c8a5fb4u64);
+    limbs.push(0x9a3bc004u64);
+    limbs.push(0x39296a78u64);
+    limbs.push(0x00000118u64);
+    return GosDsaBig { limbs: __go_dsa_trim(&limbs) };
+}
+
+// p521 n
+fn __go_ecdh_p521_n() -> GosDsaBig {
+    let limbs = Vec::new();
+    limbs.push(0x91386409u64);
+    limbs.push(0xbb6fb71eu64);
+    limbs.push(0x899c47aeu64);
+    limbs.push(0x3bb5c9b8u64);
+    limbs.push(0xf709a5d0u64);
+    limbs.push(0x7fcc0148u64);
+    limbs.push(0xbf2f966bu64);
+    limbs.push(0x51868783u64);
+    limbs.push(0xfffffffau64);
+    limbs.push(0xffffffffu64);
+    limbs.push(0xffffffffu64);
+    limbs.push(0xffffffffu64);
+    limbs.push(0xffffffffu64);
+    limbs.push(0xffffffffu64);
+    limbs.push(0xffffffffu64);
+    limbs.push(0xffffffffu64);
+    limbs.push(0x000001ffu64);
+    return GosDsaBig { limbs: __go_dsa_trim(&limbs) };
+}
+
+// ---- Demo expected values (Go oracle, goecdh-mimic.out) ----
+// P-256/P-384/P-521: big-endian bignums (x/y coords and
+// shared-secret x-coords). X25519: little-endian bignums
+// (same order __go_ecdh_big_from_le_bytes reads).
+
+// expected p256_c0ffee_pub_x
+fn __go_ecdh_expect_p256_c0ffee_pub_x() -> GosDsaBig {
+    let limbs = Vec::new();
+    limbs.push(0x38eaf6d8u64);
+    limbs.push(0x179e71adu64);
+    limbs.push(0xc0a53875u64);
+    limbs.push(0xa00c0359u64);
+    limbs.push(0x4224dd62u64);
+    limbs.push(0x1435d1b4u64);
+    limbs.push(0xb43584d7u64);
+    limbs.push(0x19962c1du64);
+    return GosDsaBig { limbs: __go_dsa_trim(&limbs) };
+}
+
+// expected p256_c0ffee_pub_y
+fn __go_ecdh_expect_p256_c0ffee_pub_y() -> GosDsaBig {
+    let limbs = Vec::new();
+    limbs.push(0x5c7d652bu64);
+    limbs.push(0xdc9f84efu64);
+    limbs.push(0x1032cb20u64);
+    limbs.push(0x7d03d367u64);
+    limbs.push(0xce7dcebfu64);
+    limbs.push(0xc4dd5fe6u64);
+    limbs.push(0xece6323du64);
+    limbs.push(0xe2dc1be2u64);
+    return GosDsaBig { limbs: __go_dsa_trim(&limbs) };
+}
+
+// expected p256_shared
+fn __go_ecdh_expect_p256_shared() -> GosDsaBig {
+    let limbs = Vec::new();
+    limbs.push(0x38eaf6d8u64);
+    limbs.push(0x179e71adu64);
+    limbs.push(0xc0a53875u64);
+    limbs.push(0xa00c0359u64);
+    limbs.push(0x4224dd62u64);
+    limbs.push(0x1435d1b4u64);
+    limbs.push(0xb43584d7u64);
+    limbs.push(0x19962c1du64);
+    return GosDsaBig { limbs: __go_dsa_trim(&limbs) };
+}
+
+// expected p384_c0ffee_pub_x
+fn __go_ecdh_expect_p384_c0ffee_pub_x() -> GosDsaBig {
+    let limbs = Vec::new();
+    limbs.push(0xc77164b3u64);
+    limbs.push(0x2963dfb3u64);
+    limbs.push(0xa9a206b9u64);
+    limbs.push(0x93a5b414u64);
+    limbs.push(0x9bb7fd9au64);
+    limbs.push(0x7e58e146u64);
+    limbs.push(0xb9df0c8au64);
+    limbs.push(0x176a92f1u64);
+    limbs.push(0xcf47e04au64);
+    limbs.push(0xa0890162u64);
+    limbs.push(0x3ce29da2u64);
+    limbs.push(0x08737f8fu64);
+    return GosDsaBig { limbs: __go_dsa_trim(&limbs) };
+}
+
+// expected p384_c0ffee_pub_y
+fn __go_ecdh_expect_p384_c0ffee_pub_y() -> GosDsaBig {
+    let limbs = Vec::new();
+    limbs.push(0xdb246eb8u64);
+    limbs.push(0x16bcbedau64);
+    limbs.push(0x148aee64u64);
+    limbs.push(0x96f4cc03u64);
+    limbs.push(0x12333dbeu64);
+    limbs.push(0xb7b306b5u64);
+    limbs.push(0x5b9cf92eu64);
+    limbs.push(0x3f7c178cu64);
+    limbs.push(0xedf3ebccu64);
+    limbs.push(0xdcf53f56u64);
+    limbs.push(0x2e7d9ce4u64);
+    limbs.push(0x33c6dae0u64);
+    return GosDsaBig { limbs: __go_dsa_trim(&limbs) };
+}
+
+// expected p384_shared
+fn __go_ecdh_expect_p384_shared() -> GosDsaBig {
+    let limbs = Vec::new();
+    limbs.push(0xc77164b3u64);
+    limbs.push(0x2963dfb3u64);
+    limbs.push(0xa9a206b9u64);
+    limbs.push(0x93a5b414u64);
+    limbs.push(0x9bb7fd9au64);
+    limbs.push(0x7e58e146u64);
+    limbs.push(0xb9df0c8au64);
+    limbs.push(0x176a92f1u64);
+    limbs.push(0xcf47e04au64);
+    limbs.push(0xa0890162u64);
+    limbs.push(0x3ce29da2u64);
+    limbs.push(0x08737f8fu64);
+    return GosDsaBig { limbs: __go_dsa_trim(&limbs) };
+}
+
+// expected p521_c0ffee_pub_x
+fn __go_ecdh_expect_p521_c0ffee_pub_x() -> GosDsaBig {
+    let limbs = Vec::new();
+    limbs.push(0x86c6bd7bu64);
+    limbs.push(0x5a5b4878u64);
+    limbs.push(0x6f9a3683u64);
+    limbs.push(0xa03c5378u64);
+    limbs.push(0x4f5401cau64);
+    limbs.push(0x6f418f15u64);
+    limbs.push(0xdc1a1028u64);
+    limbs.push(0xf5beab06u64);
+    limbs.push(0x29c4a57fu64);
+    limbs.push(0x5cb29632u64);
+    limbs.push(0x3b801dc7u64);
+    limbs.push(0x11029d65u64);
+    limbs.push(0x8a6d9aa1u64);
+    limbs.push(0x600087c4u64);
+    limbs.push(0x09040883u64);
+    limbs.push(0x7c1c4243u64);
+    limbs.push(0x000000dcu64);
+    return GosDsaBig { limbs: __go_dsa_trim(&limbs) };
+}
+
+// expected p521_c0ffee_pub_y
+fn __go_ecdh_expect_p521_c0ffee_pub_y() -> GosDsaBig {
+    let limbs = Vec::new();
+    limbs.push(0xcf43fc00u64);
+    limbs.push(0x208c83dcu64);
+    limbs.push(0x3bd3c2e8u64);
+    limbs.push(0xe2f8ae6fu64);
+    limbs.push(0x5bbaaa08u64);
+    limbs.push(0x53ba8a0bu64);
+    limbs.push(0xa6eb3859u64);
+    limbs.push(0x7ce5cd24u64);
+    limbs.push(0x773be8c5u64);
+    limbs.push(0xfade6999u64);
+    limbs.push(0x1bbc6a71u64);
+    limbs.push(0xd2870c2du64);
+    limbs.push(0x846faafdu64);
+    limbs.push(0xa58d6e9fu64);
+    limbs.push(0xd705ed74u64);
+    limbs.push(0x9ac437d9u64);
+    limbs.push(0x0000000bu64);
+    return GosDsaBig { limbs: __go_dsa_trim(&limbs) };
+}
+
+// expected p521_shared
+fn __go_ecdh_expect_p521_shared() -> GosDsaBig {
+    let limbs = Vec::new();
+    limbs.push(0x86c6bd7bu64);
+    limbs.push(0x5a5b4878u64);
+    limbs.push(0x6f9a3683u64);
+    limbs.push(0xa03c5378u64);
+    limbs.push(0x4f5401cau64);
+    limbs.push(0x6f418f15u64);
+    limbs.push(0xdc1a1028u64);
+    limbs.push(0xf5beab06u64);
+    limbs.push(0x29c4a57fu64);
+    limbs.push(0x5cb29632u64);
+    limbs.push(0x3b801dc7u64);
+    limbs.push(0x11029d65u64);
+    limbs.push(0x8a6d9aa1u64);
+    limbs.push(0x600087c4u64);
+    limbs.push(0x09040883u64);
+    limbs.push(0x7c1c4243u64);
+    limbs.push(0x000000dcu64);
+    return GosDsaBig { limbs: __go_dsa_trim(&limbs) };
+}
+
+// expected X25519 alice_pub (LE)
+fn __go_ecdh_expect_x25519_alice_pub() -> GosDsaBig {
+    let limbs = Vec::new();
+    limbs.push(0x8fd89f1cu64);
+    limbs.push(0x936d6045u64);
+    limbs.push(0x18c7802au64);
+    limbs.push(0x1d15ae24u64);
+    limbs.push(0x773ed715u64);
+    limbs.push(0xe0e838deu64);
+    limbs.push(0x612e8500u64);
+    limbs.push(0x1970ae4fu64);
+    return GosDsaBig { limbs: __go_dsa_trim(&limbs) };
+}
+
+// expected X25519 bob_pub (LE)
+fn __go_ecdh_expect_x25519_bob_pub() -> GosDsaBig {
+    let limbs = Vec::new();
+    limbs.push(0x57fe63ffu64);
+    limbs.push(0xfa43bfbfu64);
+    limbs.push(0x2836563fu64);
+    limbs.push(0x70af49b1u64);
+    limbs.push(0x25b63d4du64);
+    limbs.push(0x98499c36u64);
+    limbs.push(0x7a345036u64);
+    limbs.push(0x0ee0716au64);
+    return GosDsaBig { limbs: __go_dsa_trim(&limbs) };
+}
+
+// expected X25519 shared (LE)
+fn __go_ecdh_expect_x25519_shared() -> GosDsaBig {
+    let limbs = Vec::new();
+    limbs.push(0xd3119373u64);
+    limbs.push(0x413c8d5du64);
+    limbs.push(0xc76240dau64);
+    limbs.push(0x48c7a699u64);
+    limbs.push(0x34318a80u64);
+    limbs.push(0xa7aaac3fu64);
+    limbs.push(0x19317eaau64);
+    limbs.push(0x6e84c108u64);
+    return GosDsaBig { limbs: __go_dsa_trim(&limbs) };
+}
+
+// ---- Demo inputs: X25519 private keys (raw bytes) ----
+
+// X25519 alice_priv (32 bytes)
+fn __go_ecdh_demo_x25519_alice_priv() -> Vec<u8> {
+    let out = Vec::new();
+    out.push(0xa5u8); out.push(0x46u8); out.push(0xe3u8); out.push(0x6bu8); out.push(0xf0u8); out.push(0x52u8); out.push(0x7cu8); out.push(0x9du8);
+    out.push(0x3bu8); out.push(0x16u8); out.push(0x15u8); out.push(0x4bu8); out.push(0x82u8); out.push(0x46u8); out.push(0x5eu8); out.push(0xddu8);
+    out.push(0x62u8); out.push(0x14u8); out.push(0x4cu8); out.push(0x0au8); out.push(0xc1u8); out.push(0xfcu8); out.push(0x5au8); out.push(0x18u8);
+    out.push(0x50u8); out.push(0x6au8); out.push(0x22u8); out.push(0x44u8); out.push(0xbau8); out.push(0x44u8); out.push(0x9au8); out.push(0xc4u8);
+    return out;
+}
+
+// X25519 bob_priv (32 bytes)
+fn __go_ecdh_demo_x25519_bob_priv() -> Vec<u8> {
+    let out = Vec::new();
+    out.push(0x4bu8); out.push(0x66u8); out.push(0xe9u8); out.push(0xd4u8); out.push(0xd1u8); out.push(0xb4u8); out.push(0x67u8); out.push(0x3cu8);
+    out.push(0x5au8); out.push(0xd2u8); out.push(0x26u8); out.push(0x91u8); out.push(0x95u8); out.push(0x7du8); out.push(0x6au8); out.push(0xf5u8);
+    out.push(0xc1u8); out.push(0x1bu8); out.push(0x64u8); out.push(0x21u8); out.push(0xe0u8); out.push(0xeau8); out.push(0x01u8); out.push(0xd4u8);
+    out.push(0x2cu8); out.push(0xa4u8); out.push(0x16u8); out.push(0x9eu8); out.push(0x79u8); out.push(0x18u8); out.push(0xbau8); out.push(0x0du8);
+    return out;
+}
+
+// ---------- Field arithmetic (mod p, over GosDsaBig) ----------
+// (a + b) mod p.
+fn __go_ecdh_fe_add(a: &GosDsaBig, b: &GosDsaBig, p: &GosDsaBig) -> GosDsaBig {
+    let s = __go_dsa_big_add(a, b);
+    return __go_dsa_big_mod(&s, p);
+}
+
+// (a - b) mod p (never negative: add p first when a < b).
+fn __go_ecdh_fe_sub(a: &GosDsaBig, b: &GosDsaBig, p: &GosDsaBig) -> GosDsaBig {
+    if __go_dsa_big_cmp(a, b) >= 0 {
+        return __go_dsa_big_sub(a, b);
+    };
+    let ap = __go_dsa_big_add(a, p);
+    return __go_dsa_big_sub(&ap, b);
+}
+
+// (a * b) mod p.
+fn __go_ecdh_fe_mul(a: &GosDsaBig, b: &GosDsaBig, p: &GosDsaBig) -> GosDsaBig {
+    let m = __go_dsa_big_mul(a, b);
+    return __go_dsa_big_mod(&m, p);
+}
+
+// (a * k) mod p for a small u64 constant k.
+fn __go_ecdh_fe_mul_small(a: &GosDsaBig, k: u64, p: &GosDsaBig) -> GosDsaBig {
+    let kb = __go_dsa_big_from_u64(k);
+    return __go_ecdh_fe_mul(a, &kb, p);
+}
+
+// a^2 mod p. The clone first: the checker rejects two
+// borrows of the same place in one call (the dsa fix-3
+// shape -- __go_dsa_big_mul(&result, &result) is a
+// BorrowConflict).
+fn __go_ecdh_fe_sqr(a: &GosDsaBig, p: &GosDsaBig) -> GosDsaBig {
+    let a2 = __go_dsa_big_clone(a);
+    return __go_ecdh_fe_mul(&a2, a, p);
+}
+
+// a^-1 mod p (Fermat, p prime -- Go's own fermatInverse in
+// crypto/dsa Sign, via __go_dsa_fermat_inverse).
+fn __go_ecdh_fe_inv(a: &GosDsaBig, p: &GosDsaBig) -> GosDsaBig {
+    return __go_dsa_fermat_inverse(a, p);
+}
+
+// (-a) mod p.
+fn __go_ecdh_fe_neg(a: &GosDsaBig, p: &GosDsaBig) -> GosDsaBig {
+    if __go_dsa_big_is_zero(a) {
+        return __go_dsa_big_zero();
+    };
+    return __go_dsa_big_sub(p, a);
+}
+
+// Field element from big-endian bytes, reduced mod p.
+fn __go_ecdh_fe_from_bytes(bs: &Vec<u8>, p: &GosDsaBig) -> GosDsaBig {
+    let v = __go_dsa_big_from_bytes(bs);
+    return __go_dsa_big_mod(&v, p);
+}
+
+// Field element as fixed-size big-endian bytes (caller
+// guarantees a < p, so the minimal encoding fits in size).
+fn __go_ecdh_fe_to_be_fixed(a: &GosDsaBig, size: i64) -> Vec<u8> {
+    let raw = __go_dsa_big_to_bytes(a);
+    let out = Vec::new();
+    let pad = size - len(raw);
+    let i = 0;
+    while i < pad {
+        out.push(0u8);
+        i = i + 1;
+    }
+    let j = 0;
+    while j < len(raw) {
+        out.push(raw[j]);
+        j = j + 1;
+    }
+    return out;
+}
+
+// big.Int.SetBytes for LITTLE-endian bytes (X25519 uses
+// little-endian encodings; GosDsaBig itself is
+// little-endian limbs, so this is a direct limb build).
+fn __go_ecdh_big_from_le_bytes(bs: &Vec<u8>) -> GosDsaBig {
+    let limbs = Vec::new();
+    let li = 0;
+    while li * 4 < len(bs) {
+        let v = 0u64;
+        let b = 0;
+        while b < 4 {
+            let idx = li * 4 + b;
+            if idx < len(bs) {
+                v = v | ((bs[idx] as u64) << ((b * 8) as u64));
+            };
+            b = b + 1;
+        }
+        limbs.push(v);
+        li = li + 1;
+    }
+    return GosDsaBig { limbs: __go_dsa_trim(&limbs) };
+}
+
+// Bignum as fixed-size little-endian bytes (caller
+// guarantees the value fits in size bytes).
+fn __go_ecdh_big_to_le_fixed(a: &GosDsaBig, size: i64) -> Vec<u8> {
+    let out = Vec::new();
+    let i = 0;
+    while i < size {
+        let limb = 0u64;
+        let li = i / 4;
+        if li < len(a.limbs) {
+            limb = a.limbs[li];
+        };
+        let byte = ((limb >> (((i - li * 4) * 8) as u64)) & 0xffu64) as u8;
+        out.push(byte);
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---------- Point arithmetic (short Weierstrass, affine) ----------
+
+fn __go_ecdh_point_inf() -> GosEcdhPoint {
+    return GosEcdhPoint {
+        x: __go_dsa_big_zero(),
+        y: __go_dsa_big_zero(),
+        inf: true,
+    };
+}
+
+fn __go_ecdh_point_clone(pt: &GosEcdhPoint) -> GosEcdhPoint {
+    return GosEcdhPoint {
+        x: __go_dsa_big_clone(&pt.x),
+        y: __go_dsa_big_clone(&pt.y),
+        inf: pt.inf,
+    };
+}
+
+// Point doubling: lam = (3x^2 + a) / (2y);
+// x3 = lam^2 - 2x; y3 = lam*(x - x3) - y.
+fn __go_ecdh_point_double(pt: &GosEcdhPoint, a: &GosDsaBig, p: &GosDsaBig) -> GosEcdhPoint {
+    if pt.inf {
+        return __go_ecdh_point_inf();
+    };
+    if __go_dsa_big_is_zero(&pt.y) {
+        return __go_ecdh_point_inf();
+    };
+    let x2 = __go_ecdh_fe_sqr(&pt.x, p);
+    let three_x2 = __go_ecdh_fe_mul_small(&x2, 3u64, p);
+    let num = __go_ecdh_fe_add(&three_x2, a, p);
+    let two_y = __go_ecdh_fe_mul_small(&pt.y, 2u64, p);
+    let den_inv = __go_ecdh_fe_inv(&two_y, p);
+    let lam = __go_ecdh_fe_mul(&num, &den_inv, p);
+    let lam2 = __go_ecdh_fe_sqr(&lam, p);
+    let two_x = __go_ecdh_fe_mul_small(&pt.x, 2u64, p);
+    let x3 = __go_ecdh_fe_sub(&lam2, &two_x, p);
+    let dx = __go_ecdh_fe_sub(&pt.x, &x3, p);
+    let t = __go_ecdh_fe_mul(&lam, &dx, p);
+    let y3 = __go_ecdh_fe_sub(&t, &pt.y, p);
+    return GosEcdhPoint { x: x3, y: y3, inf: false };
+}
+
+// Point addition: lam = (y2 - y1) / (x2 - x1);
+// x3 = lam^2 - x1 - x2; y3 = lam*(x1 - x3) - y1.
+// x1 == x2 with y1 == y2 doubles; x1 == x2 with y1 != y2
+// is the point at infinity (y1 == -y2 on the curve).
+fn __go_ecdh_point_add(p1: &GosEcdhPoint, p2: &GosEcdhPoint, a: &GosDsaBig, p: &GosDsaBig) -> GosEcdhPoint {
+    if p1.inf {
+        return __go_ecdh_point_clone(p2);
+    };
+    if p2.inf {
+        return __go_ecdh_point_clone(p1);
+    };
+    if __go_dsa_big_cmp(&p1.x, &p2.x) == 0 {
+        if __go_dsa_big_cmp(&p1.y, &p2.y) == 0 {
+            return __go_ecdh_point_double(p1, a, p);
+        };
+        return __go_ecdh_point_inf();
+    };
+    let dy = __go_ecdh_fe_sub(&p2.y, &p1.y, p);
+    let dx = __go_ecdh_fe_sub(&p2.x, &p1.x, p);
+    let dx_inv = __go_ecdh_fe_inv(&dx, p);
+    let lam = __go_ecdh_fe_mul(&dy, &dx_inv, p);
+    let lam2 = __go_ecdh_fe_sqr(&lam, p);
+    let t = __go_ecdh_fe_sub(&lam2, &p1.x, p);
+    let x3 = __go_ecdh_fe_sub(&t, &p2.x, p);
+    let dx2 = __go_ecdh_fe_sub(&p1.x, &x3, p);
+    let t2 = __go_ecdh_fe_mul(&lam, &dx2, p);
+    let y3 = __go_ecdh_fe_sub(&t2, &p1.y, p);
+    return GosEcdhPoint { x: x3, y: y3, inf: false };
+}
+
+// Scalar multiplication, double-and-add from the most
+// significant bit (k >= 0; k == 0 gives infinity).
+fn __go_ecdh_point_mul(k: &GosDsaBig, pt: &GosEcdhPoint, a: &GosDsaBig, p: &GosDsaBig) -> GosEcdhPoint {
+    let result = __go_ecdh_point_inf();
+    let i = __go_dsa_big_bitlen(k) - 1;
+    while i >= 0 {
+        result = __go_ecdh_point_double(&result, a, p);
+        if __go_dsa_big_bit_at(k, i) == 1 {
+            result = __go_ecdh_point_add(&result, pt, a, p);
+        };
+        i = i - 1;
+    }
+    return result;
+}
+
+// y^2 == x^3 + a*x + b (mod p); infinity is not on the curve.
+fn __go_ecdh_point_on_curve(pt: &GosEcdhPoint, a: &GosDsaBig, b: &GosDsaBig, p: &GosDsaBig) -> bool {
+    if pt.inf {
+        return false;
+    };
+    let y2 = __go_ecdh_fe_sqr(&pt.y, p);
+    let x2 = __go_ecdh_fe_sqr(&pt.x, p);
+    let x3 = __go_ecdh_fe_mul(&x2, &pt.x, p);
+    let ax = __go_ecdh_fe_mul(a, &pt.x, p);
+    let t = __go_ecdh_fe_add(&x3, &ax, p);
+    let rhs = __go_ecdh_fe_add(&t, b, p);
+    return __go_dsa_big_cmp(&y2, &rhs) == 0;
+}
+
+// Uncompressed SEC 1 encoding: 0x04 || X || Y, fixed sizes.
+fn __go_ecdh_point_encode(pt: &GosEcdhPoint, size: i64) -> Vec<u8> {
+    let out = Vec::new();
+    out.push(4u8);
+    let xb = __go_ecdh_fe_to_be_fixed(&pt.x, size);
+    let yb = __go_ecdh_fe_to_be_fixed(&pt.y, size);
+    let i = 0;
+    while i < len(xb) {
+        out.push(xb[i]);
+        i = i + 1;
+    }
+    let j = 0;
+    while j < len(yb) {
+        out.push(yb[j]);
+        j = j + 1;
+    }
+    return out;
+}
+
+// Decode an uncompressed point (caller guarantees the
+// length and the 0x04 prefix; x/y are NOT range-checked
+// here -- NewPublicKey checks x < p, y < p and on-curve).
+fn __go_ecdh_decode_point(curve: i64, key: &Vec<u8>) -> GosEcdhPoint {
+    let size = __go_ecdh_curve_size(curve);
+    let xb = __go_ecdh_slice_u8(key, 1, size);
+    let yb = __go_ecdh_slice_u8(key, 1 + size, size);
+    let x = __go_dsa_big_from_bytes(&xb);
+    let y = __go_dsa_big_from_bytes(&yb);
+    return GosEcdhPoint { x: x, y: y, inf: false };
+}
+
+// ---------- X25519 (RFC 7748, x25519.go line-for-line) ----------
+
+// The basepoint [9, 0, ..., 0] as 32 little-endian bytes.
+fn __go_ecdh_x25519_basepoint() -> Vec<u8> {
+    let out = Vec::new();
+    out.push(9u8);
+    let i = 1;
+    while i < 32 {
+        out.push(0u8);
+        i = i + 1;
+    }
+    return out;
+}
+
+// The pos-th bit of the scalar byte string (pos 0..254).
+fn __go_ecdh_u8_bit(e: &Vec<u8>, pos: i64) -> i64 {
+    let byte = e[pos / 8] as u64;
+    return ((byte >> ((pos % 8) as u64)) & 1u64) as i64;
+}
+
+// x25519ScalarMult (x25519.go): the Montgomery ladder.
+// swap ^= b is written as (swap != b) -- `^` is not used;
+// the conditional swaps are if-blocks (probe_ecdh_shapes).
+fn __go_ecdh_x25519_scalarmult(scalar: &Vec<u8>, point: &Vec<u8>) -> Vec<u8> {
+    let e = __go_ecdh_clone_u8(scalar);
+    e[0] = ((e[0] as u64) & 248u64) as u8;
+    e[31] = ((e[31] as u64) & 127u64) as u8;
+    e[31] = ((e[31] as u64) | 64u64) as u8;
+    let p = __go_ecdh_p25519();
+    let x1raw = __go_ecdh_big_from_le_bytes(point);
+    let x1 = __go_dsa_big_mod(&x1raw, &p);
+    let x2 = __go_dsa_big_one();
+    let z2 = __go_dsa_big_zero();
+    let x3 = __go_dsa_big_clone(&x1);
+    let z3 = __go_dsa_big_one();
+    let swap = 0;
+    let pos = 254;
+    while pos >= 0 {
+        let b = __go_ecdh_u8_bit(&e, pos);
+        if swap == b {
+            swap = 0;
+        } else {
+            swap = 1;
+        };
+        if swap == 1 {
+            let tmp = __go_dsa_big_clone(&x2);
+            x2 = __go_dsa_big_clone(&x3);
+            x3 = tmp;
+            let tmpz = __go_dsa_big_clone(&z2);
+            z2 = __go_dsa_big_clone(&z3);
+            z3 = tmpz;
+        };
+        swap = b;
+        let tmp0 = __go_ecdh_fe_sub(&x3, &z3, &p);
+        let tmp1 = __go_ecdh_fe_sub(&x2, &z2, &p);
+        x2 = __go_ecdh_fe_add(&x2, &z2, &p);
+        z2 = __go_ecdh_fe_add(&x3, &z3, &p);
+        z3 = __go_ecdh_fe_mul(&tmp0, &x2, &p);
+        z2 = __go_ecdh_fe_mul(&z2, &tmp1, &p);
+        tmp0 = __go_ecdh_fe_sqr(&tmp1, &p);
+        tmp1 = __go_ecdh_fe_sqr(&x2, &p);
+        x3 = __go_ecdh_fe_add(&z3, &z2, &p);
+        z2 = __go_ecdh_fe_sub(&z3, &z2, &p);
+        x2 = __go_ecdh_fe_mul(&tmp1, &tmp0, &p);
+        tmp1 = __go_ecdh_fe_sub(&tmp1, &tmp0, &p);
+        z2 = __go_ecdh_fe_sqr(&z2, &p);
+        z3 = __go_ecdh_fe_mul_small(&tmp1, 121666u64, &p);
+        x3 = __go_ecdh_fe_sqr(&x3, &p);
+        tmp0 = __go_ecdh_fe_add(&tmp0, &z3, &p);
+        z3 = __go_ecdh_fe_mul(&x1, &z2, &p);
+        z2 = __go_ecdh_fe_mul(&tmp1, &tmp0, &p);
+        pos = pos - 1;
+    }
+    if swap == 1 {
+        let tmp = __go_dsa_big_clone(&x2);
+        x2 = __go_dsa_big_clone(&x3);
+        x3 = tmp;
+        let tmpz = __go_dsa_big_clone(&z2);
+        z2 = __go_dsa_big_clone(&z3);
+        z3 = tmpz;
+    };
+    let z2_inv = __go_ecdh_fe_inv(&z2, &p);
+    let x2f = __go_ecdh_fe_mul(&x2, &z2_inv, &p);
+    return __go_ecdh_big_to_le_fixed(&x2f, 32);
+}
+
+// ---------- Public API ----------
+
+fn __go_ecdh_empty_public_key() -> GosEcdhPublicKey {
+    return GosEcdhPublicKey { curve: -1, bytes: Vec::new() };
+}
+
+fn __go_ecdh_empty_private_key() -> GosEcdhPrivateKey {
+    let pubkey = __go_ecdh_empty_public_key();
+    return GosEcdhPrivateKey {
+        curve: -1,
+        bytes: Vec::new(),
+        scalar: __go_dsa_big_zero(),
+        public_key: pubkey,
+    };
+}
+
+// Build a NIST private key from a validated scalar: the
+// public key is scalar * G, encoded uncompressed.
+fn __go_ecdh_nist_private_key(curve: i64, scalar: GosDsaBig, key_bytes: Vec<u8>) -> GosEcdhPrivateKey {
+    let p = __go_ecdh_curve_p(curve);
+    let a = __go_ecdh_curve_a(curve);
+    let g = __go_ecdh_curve_generator(curve);
+    let pub_pt = __go_ecdh_point_mul(&scalar, &g, &a, &p);
+    let size = __go_ecdh_curve_size(curve);
+    let pub_bytes = __go_ecdh_point_encode(&pub_pt, size);
+    let pubkey = GosEcdhPublicKey { curve: curve, bytes: pub_bytes };
+    return GosEcdhPrivateKey { curve: curve, bytes: key_bytes, scalar: scalar, public_key: pubkey };
+}
+
+// GenerateKey (ecdh.go / nist.go / x25519.go): a random
+// private key. NIST: draw size bytes, redraw while the
+// scalar is 0 or >= n (Go's fips140 rejection rule, the
+// dsa GenerateKey shape). X25519: draw 32 bytes; the
+// clamping happens inside the ladder.
+fn go_crypto_ecdh_generate_key(curve: i64, rand_bytes: &Vec<u8>) -> GosEcdhKeyResult {
+    if __go_ecdh_curve_is_x25519(curve) {
+        let take = __go_ecdh_take(rand_bytes, 0, 32);
+        if !take.ok {
+            return GosEcdhKeyResult { key: __go_ecdh_empty_private_key(), err: go_crypto_ecdh_err_short_rand() };
+        };
+        return go_crypto_ecdh_new_private_key(curve, &take.bytes);
+    };
+    let size = __go_ecdh_curve_size(curve);
+    let n = __go_ecdh_curve_n(curve);
+    let off = 0;
+    while off + size <= len(rand_bytes) {
+        let take = __go_ecdh_take(rand_bytes, off, size);
+        off = take.next;
+        let scalar = __go_dsa_big_from_bytes(&take.bytes);
+        if !__go_dsa_big_is_zero(&scalar) && __go_dsa_big_cmp(&scalar, &n) < 0 {
+            let kb = __go_ecdh_clone_u8(&take.bytes);
+            let priv = __go_ecdh_nist_private_key(curve, scalar, kb);
+            return GosEcdhKeyResult { key: priv, err: go_errors_nil() };
+        };
+    }
+    return GosEcdhKeyResult { key: __go_ecdh_empty_private_key(), err: go_crypto_ecdh_err_short_rand() };
+}
+
+// NewPrivateKey (nist.go / x25519.go): SEC 1 2.3.6 for NIST
+// (fixed-length big-endian scalar, 1 <= k < n, zero
+// rejected); length-only for X25519.
+fn go_crypto_ecdh_new_private_key(curve: i64, key: &Vec<u8>) -> GosEcdhKeyResult {
+    if __go_ecdh_curve_is_x25519(curve) {
+        if len(key) != 32 {
+            return GosEcdhKeyResult { key: __go_ecdh_empty_private_key(), err: go_crypto_ecdh_err_invalid_private_key_size() };
+        };
+        let base = __go_ecdh_x25519_basepoint();
+        let pub_bytes = __go_ecdh_x25519_scalarmult(key, &base);
+        let scalar = __go_ecdh_big_from_le_bytes(key);
+        let kb = __go_ecdh_clone_u8(key);
+        let pubkey = GosEcdhPublicKey { curve: curve, bytes: pub_bytes };
+        let priv = GosEcdhPrivateKey { curve: curve, bytes: kb, scalar: scalar, public_key: pubkey };
+        return GosEcdhKeyResult { key: priv, err: go_errors_nil() };
+    };
+    let size = __go_ecdh_curve_size(curve);
+    if len(key) != size {
+        return GosEcdhKeyResult { key: __go_ecdh_empty_private_key(), err: go_crypto_ecdh_err_invalid_private_key() };
+    };
+    let n = __go_ecdh_curve_n(curve);
+    let scalar = __go_dsa_big_from_bytes(key);
+    if __go_dsa_big_is_zero(&scalar) {
+        return GosEcdhKeyResult { key: __go_ecdh_empty_private_key(), err: go_crypto_ecdh_err_invalid_private_key() };
+    };
+    if __go_dsa_big_cmp(&scalar, &n) >= 0 {
+        return GosEcdhKeyResult { key: __go_ecdh_empty_private_key(), err: go_crypto_ecdh_err_invalid_private_key() };
+    };
+    let kb = __go_ecdh_clone_u8(key);
+    let priv = __go_ecdh_nist_private_key(curve, scalar, kb);
+    return GosEcdhKeyResult { key: priv, err: go_errors_nil() };
+}
+
+// NewPublicKey (nist.go / x25519.go): SEC 1 2.3.4 for NIST
+// (uncompressed point, 0x04 prefix, on the curve; compressed
+// encodings and the point at infinity rejected); length-only
+// for X25519.
+fn go_crypto_ecdh_new_public_key(curve: i64, key: &Vec<u8>) -> GosEcdhPubResult {
+    if __go_ecdh_curve_is_x25519(curve) {
+        if len(key) != 32 {
+            return GosEcdhPubResult { key: __go_ecdh_empty_public_key(), err: go_crypto_ecdh_err_invalid_public_key() };
+        };
+        let kb = __go_ecdh_clone_u8(key);
+        return GosEcdhPubResult { key: GosEcdhPublicKey { curve: curve, bytes: kb }, err: go_errors_nil() };
+    };
+    let size = __go_ecdh_curve_size(curve);
+    if len(key) != 2 * size + 1 {
+        return GosEcdhPubResult { key: __go_ecdh_empty_public_key(), err: go_crypto_ecdh_err_invalid_public_key() };
+    };
+    if key[0] != 4u8 {
+        return GosEcdhPubResult { key: __go_ecdh_empty_public_key(), err: go_crypto_ecdh_err_invalid_public_key() };
+    };
+    let p = __go_ecdh_curve_p(curve);
+    let a = __go_ecdh_curve_a(curve);
+    let b = __go_ecdh_curve_b(curve);
+    let pt = __go_ecdh_decode_point(curve, key);
+    if __go_dsa_big_cmp(&pt.x, &p) >= 0 {
+        return GosEcdhPubResult { key: __go_ecdh_empty_public_key(), err: go_crypto_ecdh_err_invalid_public_key() };
+    };
+    if __go_dsa_big_cmp(&pt.y, &p) >= 0 {
+        return GosEcdhPubResult { key: __go_ecdh_empty_public_key(), err: go_crypto_ecdh_err_invalid_public_key() };
+    };
+    if !__go_ecdh_point_on_curve(&pt, &a, &b, &p) {
+        return GosEcdhPubResult { key: __go_ecdh_empty_public_key(), err: go_crypto_ecdh_err_invalid_public_key() };
+    };
+    let kb = __go_ecdh_clone_u8(key);
+    return GosEcdhPubResult { key: GosEcdhPublicKey { curve: curve, bytes: kb }, err: go_errors_nil() };
+}
+
+// PrivateKey.ECDH (ecdh.go): SEC 1 3.3.1 for NIST (the
+// x-coordinate of scalar * remote point); RFC 7748 6.1 for
+// X25519 (all-zero result is an error). The result is never
+// the point at infinity for valid NIST inputs -- the inf
+// branch below is unreachable for validated keys and returns
+// the invalid-public-key error defensively.
+fn go_crypto_ecdh_ecdh(priv: &GosEcdhPrivateKey, pubkey: &GosEcdhPublicKey) -> GosEcdhSecretResult {
+    if priv.curve != pubkey.curve {
+        return GosEcdhSecretResult { secret: Vec::new(), err: go_crypto_ecdh_err_curve_mismatch() };
+    };
+    if __go_ecdh_curve_is_x25519(priv.curve) {
+        let out = __go_ecdh_x25519_scalarmult(&priv.bytes, &pubkey.bytes);
+        if __go_ecdh_is_zero_bytes(&out) {
+            return GosEcdhSecretResult { secret: Vec::new(), err: go_crypto_ecdh_err_bad_x25519_remote() };
+        };
+        return GosEcdhSecretResult { secret: out, err: go_errors_nil() };
+    };
+    let size = __go_ecdh_curve_size(priv.curve);
+    let p = __go_ecdh_curve_p(priv.curve);
+    let a = __go_ecdh_curve_a(priv.curve);
+    let pt = __go_ecdh_decode_point(priv.curve, &pubkey.bytes);
+    let shared = __go_ecdh_point_mul(&priv.scalar, &pt, &a, &p);
+    if shared.inf {
+        return GosEcdhSecretResult { secret: Vec::new(), err: go_crypto_ecdh_err_invalid_public_key() };
+    };
+    let secret = __go_ecdh_fe_to_be_fixed(&shared.x, size);
+    return GosEcdhSecretResult { secret: secret, err: go_errors_nil() };
+}
+
+// PrivateKey.Bytes / PublicKey.Bytes: copies of the encodings.
+fn go_crypto_ecdh_private_key_bytes(priv: &GosEcdhPrivateKey) -> Vec<u8> {
+    return __go_ecdh_clone_u8(&priv.bytes);
+}
+
+fn go_crypto_ecdh_public_key_bytes(pubkey: &GosEcdhPublicKey) -> Vec<u8> {
+    return __go_ecdh_clone_u8(&pubkey.bytes);
+}
+
+// PrivateKey.PublicKey / Public: the stored public key.
+fn go_crypto_ecdh_private_key_public(priv: &GosEcdhPrivateKey) -> GosEcdhPublicKey {
+    return GosEcdhPublicKey { curve: priv.public_key.curve, bytes: __go_ecdh_clone_u8(&priv.public_key.bytes) };
+}
+
+fn go_crypto_ecdh_private_key_curve(priv: &GosEcdhPrivateKey) -> i64 {
+    return priv.curve;
+}
+
+fn go_crypto_ecdh_public_key_curve(pubkey: &GosEcdhPublicKey) -> i64 {
+    return pubkey.curve;
+}
+
+// PublicKey.Equal / PrivateKey.Equal (ecdh.go): same curve
+// and constant-time byte equality (go_bytes_equal).
+fn go_crypto_ecdh_public_key_equal(a: &GosEcdhPublicKey, b: &GosEcdhPublicKey) -> bool {
+    if a.curve != b.curve {
+        return false;
+    };
+    let ab = __go_ecdh_clone_u8(&a.bytes);
+    let bb = __go_ecdh_clone_u8(&b.bytes);
+    return go_bytes_equal(ab, bb);
+}
+
+fn go_crypto_ecdh_private_key_equal(a: &GosEcdhPrivateKey, b: &GosEcdhPrivateKey) -> bool {
+    if a.curve != b.curve {
+        return false;
+    };
+    let ab = __go_ecdh_clone_u8(&a.bytes);
+    let bb = __go_ecdh_clone_u8(&b.bytes);
+    return go_bytes_equal(ab, bb);
+}
+
+// ---------- Demos (check-verified only) ----------
+
+// Demo scalar builders (fixed test scalars, built with
+// loops so the file stays readable).
+
+fn __go_ecdh_demo_zeros(n: i64) -> Vec<u8> {
+    let out = Vec::new();
+    let i = 0;
+    while i < n {
+        out.push(0u8);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn __go_ecdh_demo_one32() -> Vec<u8> {
+    let out = __go_ecdh_demo_zeros(31);
+    out.push(1u8);
+    return out;
+}
+
+fn __go_ecdh_demo_one48() -> Vec<u8> {
+    let out = __go_ecdh_demo_zeros(47);
+    out.push(1u8);
+    return out;
+}
+
+fn __go_ecdh_demo_one66() -> Vec<u8> {
+    let out = __go_ecdh_demo_zeros(65);
+    out.push(1u8);
+    return out;
+}
+
+fn __go_ecdh_demo_c0ffee32() -> Vec<u8> {
+    let out = Vec::new();
+    out.push(0xc0u8);
+    out.push(0xffu8);
+    out.push(0xeeu8);
+    let i = 0;
+    while i < 28 {
+        out.push(0u8);
+        i = i + 1;
+    }
+    out.push(1u8);
+    return out;
+}
+
+fn __go_ecdh_demo_c0ffee48() -> Vec<u8> {
+    let out = Vec::new();
+    out.push(0xc0u8);
+    out.push(0xffu8);
+    let i = 0;
+    while i < 45 {
+        out.push(0u8);
+        i = i + 1;
+    }
+    out.push(1u8);
+    return out;
+}
+
+fn __go_ecdh_demo_c0ffee66() -> Vec<u8> {
+    let out = Vec::new();
+    out.push(1u8);
+    out.push(0xc0u8);
+    out.push(0xffu8);
+    let i = 0;
+    while i < 62 {
+        out.push(0u8);
+        i = i + 1;
+    }
+    out.push(1u8);
+    return out;
+}
+
+// NIST end-to-end (Go oracle values, goecdh-mimic.out):
+// scalar 1 -> the generator; C0FFEE scalar -> the
+// Go-computed public key; ECDH both ways -> the Go-computed
+// shared secret; GenerateKey round-trip on P-256.
+fn go_crypto_ecdh_demo_nist() -> bool {
+    // P-256, scalar 1 -> G
+    let p256_one = __go_ecdh_demo_one32();
+    let p256_k1 = go_crypto_ecdh_new_private_key(0, &p256_one);
+    if (p256_k1.err != go_errors_nil()) {
+        return false;
+    };
+    let p256_g = __go_ecdh_curve_generator(0);
+    let p256_k1pub = go_crypto_ecdh_private_key_public(&p256_k1.key);
+    let p256_k1bytes = go_crypto_ecdh_public_key_bytes(&p256_k1pub);
+    let p256_pt1 = __go_ecdh_decode_point(0, &p256_k1bytes);
+    if __go_dsa_big_cmp(&p256_pt1.x, &p256_g.x) != 0 {
+        return false;
+    };
+    if __go_dsa_big_cmp(&p256_pt1.y, &p256_g.y) != 0 {
+        return false;
+    };
+    // P-256, C0FFEE scalar -> Go public key
+    let p256_cf = __go_ecdh_demo_c0ffee32();
+    let p256_k2 = go_crypto_ecdh_new_private_key(0, &p256_cf);
+    if (p256_k2.err != go_errors_nil()) {
+        return false;
+    };
+    let p256_k2pub = go_crypto_ecdh_private_key_public(&p256_k2.key);
+    let p256_k2bytes = go_crypto_ecdh_public_key_bytes(&p256_k2pub);
+    let p256_pt2 = __go_ecdh_decode_point(0, &p256_k2bytes);
+    let p256_ex = __go_ecdh_expect_p256_c0ffee_pub_x();
+    let p256_ey = __go_ecdh_expect_p256_c0ffee_pub_y();
+    if __go_dsa_big_cmp(&p256_pt2.x, &p256_ex) != 0 {
+        return false;
+    };
+    if __go_dsa_big_cmp(&p256_pt2.y, &p256_ey) != 0 {
+        return false;
+    };
+    // P-256, ECDH both ways -> Go shared secret
+    let p256_es = __go_ecdh_expect_p256_shared();
+    let p256_s1 = go_crypto_ecdh_ecdh(&p256_k1.key, &p256_k2pub);
+    if (p256_s1.err != go_errors_nil()) {
+        return false;
+    };
+    let p256_s1b = __go_dsa_big_from_bytes(&p256_s1.secret);
+    if __go_dsa_big_cmp(&p256_s1b, &p256_es) != 0 {
+        return false;
+    };
+    let p256_s2 = go_crypto_ecdh_ecdh(&p256_k2.key, &p256_k1pub);
+    if (p256_s2.err != go_errors_nil()) {
+        return false;
+    };
+    let p256_s2b = __go_dsa_big_from_bytes(&p256_s2.secret);
+    if __go_dsa_big_cmp(&p256_s2b, &p256_es) != 0 {
+        return false;
+    };
+    // P-384, scalar 1 -> G
+    let p384_one = __go_ecdh_demo_one48();
+    let p384_k1 = go_crypto_ecdh_new_private_key(1, &p384_one);
+    if (p384_k1.err != go_errors_nil()) {
+        return false;
+    };
+    let p384_g = __go_ecdh_curve_generator(1);
+    let p384_k1pub = go_crypto_ecdh_private_key_public(&p384_k1.key);
+    let p384_k1bytes = go_crypto_ecdh_public_key_bytes(&p384_k1pub);
+    let p384_pt1 = __go_ecdh_decode_point(1, &p384_k1bytes);
+    if __go_dsa_big_cmp(&p384_pt1.x, &p384_g.x) != 0 {
+        return false;
+    };
+    if __go_dsa_big_cmp(&p384_pt1.y, &p384_g.y) != 0 {
+        return false;
+    };
+    // P-384, C0FFEE scalar -> Go public key
+    let p384_cf = __go_ecdh_demo_c0ffee48();
+    let p384_k2 = go_crypto_ecdh_new_private_key(1, &p384_cf);
+    if (p384_k2.err != go_errors_nil()) {
+        return false;
+    };
+    let p384_k2pub = go_crypto_ecdh_private_key_public(&p384_k2.key);
+    let p384_k2bytes = go_crypto_ecdh_public_key_bytes(&p384_k2pub);
+    let p384_pt2 = __go_ecdh_decode_point(1, &p384_k2bytes);
+    let p384_ex = __go_ecdh_expect_p384_c0ffee_pub_x();
+    let p384_ey = __go_ecdh_expect_p384_c0ffee_pub_y();
+    if __go_dsa_big_cmp(&p384_pt2.x, &p384_ex) != 0 {
+        return false;
+    };
+    if __go_dsa_big_cmp(&p384_pt2.y, &p384_ey) != 0 {
+        return false;
+    };
+    // P-384, ECDH both ways -> Go shared secret
+    let p384_es = __go_ecdh_expect_p384_shared();
+    let p384_s1 = go_crypto_ecdh_ecdh(&p384_k1.key, &p384_k2pub);
+    if (p384_s1.err != go_errors_nil()) {
+        return false;
+    };
+    let p384_s1b = __go_dsa_big_from_bytes(&p384_s1.secret);
+    if __go_dsa_big_cmp(&p384_s1b, &p384_es) != 0 {
+        return false;
+    };
+    let p384_s2 = go_crypto_ecdh_ecdh(&p384_k2.key, &p384_k1pub);
+    if (p384_s2.err != go_errors_nil()) {
+        return false;
+    };
+    let p384_s2b = __go_dsa_big_from_bytes(&p384_s2.secret);
+    if __go_dsa_big_cmp(&p384_s2b, &p384_es) != 0 {
+        return false;
+    };
+    // P-521, scalar 1 -> G
+    let p521_one = __go_ecdh_demo_one66();
+    let p521_k1 = go_crypto_ecdh_new_private_key(2, &p521_one);
+    if (p521_k1.err != go_errors_nil()) {
+        return false;
+    };
+    let p521_g = __go_ecdh_curve_generator(2);
+    let p521_k1pub = go_crypto_ecdh_private_key_public(&p521_k1.key);
+    let p521_k1bytes = go_crypto_ecdh_public_key_bytes(&p521_k1pub);
+    let p521_pt1 = __go_ecdh_decode_point(2, &p521_k1bytes);
+    if __go_dsa_big_cmp(&p521_pt1.x, &p521_g.x) != 0 {
+        return false;
+    };
+    if __go_dsa_big_cmp(&p521_pt1.y, &p521_g.y) != 0 {
+        return false;
+    };
+    // P-521, C0FFEE scalar -> Go public key
+    let p521_cf = __go_ecdh_demo_c0ffee66();
+    let p521_k2 = go_crypto_ecdh_new_private_key(2, &p521_cf);
+    if (p521_k2.err != go_errors_nil()) {
+        return false;
+    };
+    let p521_k2pub = go_crypto_ecdh_private_key_public(&p521_k2.key);
+    let p521_k2bytes = go_crypto_ecdh_public_key_bytes(&p521_k2pub);
+    let p521_pt2 = __go_ecdh_decode_point(2, &p521_k2bytes);
+    let p521_ex = __go_ecdh_expect_p521_c0ffee_pub_x();
+    let p521_ey = __go_ecdh_expect_p521_c0ffee_pub_y();
+    if __go_dsa_big_cmp(&p521_pt2.x, &p521_ex) != 0 {
+        return false;
+    };
+    if __go_dsa_big_cmp(&p521_pt2.y, &p521_ey) != 0 {
+        return false;
+    };
+    // P-521, ECDH both ways -> Go shared secret
+    let p521_es = __go_ecdh_expect_p521_shared();
+    let p521_s1 = go_crypto_ecdh_ecdh(&p521_k1.key, &p521_k2pub);
+    if (p521_s1.err != go_errors_nil()) {
+        return false;
+    };
+    let p521_s1b = __go_dsa_big_from_bytes(&p521_s1.secret);
+    if __go_dsa_big_cmp(&p521_s1b, &p521_es) != 0 {
+        return false;
+    };
+    let p521_s2 = go_crypto_ecdh_ecdh(&p521_k2.key, &p521_k1pub);
+    if (p521_s2.err != go_errors_nil()) {
+        return false;
+    };
+    let p521_s2b = __go_dsa_big_from_bytes(&p521_s2.secret);
+    if __go_dsa_big_cmp(&p521_s2b, &p521_es) != 0 {
+        return false;
+    };
+    // GenerateKey round-trip on P-256 (self-consistency only:
+    // the drawn scalar is LCG-determined, not a Go vector)
+    let gk_buf = __go_ecdh_demo_rand(4242u64, 4096);
+    let gk = go_crypto_ecdh_generate_key(0, &gk_buf);
+    if (gk.err != go_errors_nil()) {
+        return false;
+    };
+    let gk_pub = go_crypto_ecdh_private_key_public(&gk.key);
+    let gk_bytes = go_crypto_ecdh_public_key_bytes(&gk_pub);
+    let gk_pt = __go_ecdh_decode_point(0, &gk_bytes);
+    let gk_p = __go_ecdh_curve_p(0);
+    let gk_a = __go_ecdh_curve_a(0);
+    let gk_b = __go_ecdh_curve_b(0);
+    if !__go_ecdh_point_on_curve(&gk_pt, &gk_a, &gk_b, &gk_p) {
+        return false;
+    };
+    let gk_sec = go_crypto_ecdh_ecdh(&gk.key, &gk_pub);
+    if (gk_sec.err != go_errors_nil()) {
+        return false;
+    };
+    if len(gk_sec.secret) != 32 {
+        return false;
+    };
+    return true;
+}
+
+// X25519 end-to-end (Go oracle values, goecdh-mimic.out,
+// cross-checked against an independent pure-Python RFC 7748
+// ladder): Alice/Bob public keys and the shared secret,
+// both directions; GenerateKey round-trip.
+fn go_crypto_ecdh_demo_x25519() -> bool {
+    let alice_priv = __go_ecdh_demo_x25519_alice_priv();
+    let ap = go_crypto_ecdh_new_private_key(3, &alice_priv);
+    if (ap.err != go_errors_nil()) {
+        return false;
+    };
+    let ap_pub = go_crypto_ecdh_private_key_public(&ap.key);
+    let ap_le = __go_ecdh_big_from_le_bytes(&ap_pub.bytes);
+    let ea = __go_ecdh_expect_x25519_alice_pub();
+    if __go_dsa_big_cmp(&ap_le, &ea) != 0 {
+        return false;
+    };
+    let bob_priv = __go_ecdh_demo_x25519_bob_priv();
+    let bp = go_crypto_ecdh_new_private_key(3, &bob_priv);
+    if (bp.err != go_errors_nil()) {
+        return false;
+    };
+    let bp_pub = go_crypto_ecdh_private_key_public(&bp.key);
+    let bp_le = __go_ecdh_big_from_le_bytes(&bp_pub.bytes);
+    let eb = __go_ecdh_expect_x25519_bob_pub();
+    if __go_dsa_big_cmp(&bp_le, &eb) != 0 {
+        return false;
+    };
+    let es = __go_ecdh_expect_x25519_shared();
+    let s1 = go_crypto_ecdh_ecdh(&ap.key, &bp_pub);
+    if (s1.err != go_errors_nil()) {
+        return false;
+    };
+    let s1_le = __go_ecdh_big_from_le_bytes(&s1.secret);
+    if __go_dsa_big_cmp(&s1_le, &es) != 0 {
+        return false;
+    };
+    let s2 = go_crypto_ecdh_ecdh(&bp.key, &ap_pub);
+    if (s2.err != go_errors_nil()) {
+        return false;
+    };
+    let s2_le = __go_ecdh_big_from_le_bytes(&s2.secret);
+    if __go_dsa_big_cmp(&s2_le, &es) != 0 {
+        return false;
+    };
+    // GenerateKey round-trip (self-consistency only)
+    let gk_buf = __go_ecdh_demo_rand(777u64, 4096);
+    let gk = go_crypto_ecdh_generate_key(3, &gk_buf);
+    if (gk.err != go_errors_nil()) {
+        return false;
+    };
+    let gk_pub = go_crypto_ecdh_private_key_public(&gk.key);
+    if len(gk_pub.bytes) != 32 {
+        return false;
+    };
+    let gk_sec = go_crypto_ecdh_ecdh(&gk.key, &gk_pub);
+    if (gk_sec.err != go_errors_nil()) {
+        return false;
+    };
+    if len(gk_sec.secret) != 32 {
+        return false;
+    };
+    return true;
+}
+
+// Error paths (target ids asserted; the demo checks the
+// ids, not the messages).
+fn go_crypto_ecdh_demo_errors() -> bool {
+    // zero scalar -> 900180
+    let zeros32 = __go_ecdh_demo_zeros(32);
+    let bad1 = go_crypto_ecdh_new_private_key(0, &zeros32);
+    if (bad1.err == go_errors_nil()) {
+        return false;
+    };
+    if go_errors_target_id(bad1.err) != 900180 {
+        return false;
+    };
+    // short scalar (31 bytes) -> 900180
+    let short31 = __go_ecdh_demo_zeros(31);
+    let bad2 = go_crypto_ecdh_new_private_key(0, &short31);
+    if (bad2.err == go_errors_nil()) {
+        return false;
+    };
+    if go_errors_target_id(bad2.err) != 900180 {
+        return false;
+    };
+    // X25519 short scalar (31 bytes) -> 900181
+    let bad3 = go_crypto_ecdh_new_private_key(3, &short31);
+    if (bad3.err == go_errors_nil()) {
+        return false;
+    };
+    if go_errors_target_id(bad3.err) != 900181 {
+        return false;
+    };
+    // bad-prefix public key -> 900182
+    let badpub = Vec::new();
+    badpub.push(3u8);
+    badpub.push(1u8);
+    badpub.push(2u8);
+    let bad4 = go_crypto_ecdh_new_public_key(0, &badpub);
+    if (bad4.err == go_errors_nil()) {
+        return false;
+    };
+    if go_errors_target_id(bad4.err) != 900182 {
+        return false;
+    };
+    // point not on the curve (1, 1) -> 900182
+    let notcurve = Vec::new();
+    notcurve.push(4u8);
+    let nc_i = 0;
+    while nc_i < 31 {
+        notcurve.push(0u8);
+        nc_i = nc_i + 1;
+    }
+    notcurve.push(1u8);
+    nc_i = 0;
+    while nc_i < 31 {
+        notcurve.push(0u8);
+        nc_i = nc_i + 1;
+    }
+    notcurve.push(1u8);
+    let bad5 = go_crypto_ecdh_new_public_key(0, &notcurve);
+    if (bad5.err == go_errors_nil()) {
+        return false;
+    };
+    if go_errors_target_id(bad5.err) != 900182 {
+        return false;
+    };
+    // curve mismatch in ECDH -> 900183
+    let one32 = __go_ecdh_demo_one32();
+    let k256 = go_crypto_ecdh_new_private_key(0, &one32);
+    if (k256.err != go_errors_nil()) {
+        return false;
+    };
+    let one48 = __go_ecdh_demo_one48();
+    let k384 = go_crypto_ecdh_new_private_key(1, &one48);
+    if (k384.err != go_errors_nil()) {
+        return false;
+    };
+    let k384pub = go_crypto_ecdh_private_key_public(&k384.key);
+    let mm = go_crypto_ecdh_ecdh(&k256.key, &k384pub);
+    if (mm.err == go_errors_nil()) {
+        return false;
+    };
+    if go_errors_target_id(mm.err) != 900183 {
+        return false;
+    };
+    // X25519 zero remote public key -> 900184
+    let alice_priv = __go_ecdh_demo_x25519_alice_priv();
+    let ap = go_crypto_ecdh_new_private_key(3, &alice_priv);
+    if (ap.err != go_errors_nil()) {
+        return false;
+    };
+    let zeropub = __go_ecdh_demo_zeros(32);
+    let zp = go_crypto_ecdh_new_public_key(3, &zeropub);
+    if (zp.err != go_errors_nil()) {
+        return false;
+    };
+    let zecdh = go_crypto_ecdh_ecdh(&ap.key, &zp.key);
+    if (zecdh.err == go_errors_nil()) {
+        return false;
+    };
+    if go_errors_target_id(zecdh.err) != 900184 {
+        return false;
+    };
+    // GenerateKey with an empty buffer -> 900185
+    let empty = Vec::new();
+    let gk = go_crypto_ecdh_generate_key(0, &empty);
+    if (gk.err == go_errors_nil()) {
+        return false;
+    };
+    if go_errors_target_id(gk.err) != 900185 {
+        return false;
+    };
+    // Equal: same key true, different key false
+    let k256b = go_crypto_ecdh_new_private_key(0, &one32);
+    if (k256b.err != go_errors_nil()) {
+        return false;
+    };
+    let p1 = go_crypto_ecdh_private_key_public(&k256.key);
+    let p2 = go_crypto_ecdh_private_key_public(&k256b.key);
+    if !go_crypto_ecdh_public_key_equal(&p1, &p2) {
+        return false;
+    };
+    if !go_crypto_ecdh_private_key_equal(&k256.key, &k256b.key) {
+        return false;
+    };
+    let p3 = go_crypto_ecdh_private_key_public(&k384.key);
+    if go_crypto_ecdh_public_key_equal(&p1, &p3) {
+        return false;
+    };
+    return true;
+}
