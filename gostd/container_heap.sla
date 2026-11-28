@@ -1,0 +1,434 @@
+// container/heap.sla — Go 1.27.2 container/heap ported to SLA.
+//
+// Oracle: box 25027 /usr/local/go/src/container/heap (Go 1.27.2),
+// mirrored under workspace/task170-work/wave2-oracle/container_heap/
+// (1 file: heap.go, 118 lines). Splice position 36 in the task-170
+// corpus (after splice35_zlib.sla). This file is one compilation unit
+// with the corpus; it is not a standalone program.
+//
+// API map (Go -> SLA):
+//   heap.Interface (Len/Less/Swap/Push/Pop) -> the heap IS a Vec<T>
+//     plus a less fn (same model as sort.sla go_sort_vec); the
+//     interface Push/Pop reduce to Vec push / pop.
+//   heap.Init(h)         -> go_heap_init(v, less)
+//   heap.Push(h, x)      -> go_heap_push(v, x, less)
+//   heap.Pop(h)          -> go_heap_pop(v, less)
+//   heap.Remove(h, i)    -> go_heap_remove(v, i, less)
+//   heap.Fix(h, i)       -> go_heap_fix(v, i, less)
+//   heap.up / heap.down  -> __go_heap_up / __go_heap_down
+//   (no Go equivalent)   -> go_heap_is_heap (heap-invariant check,
+//                          same shape as sort.sla go_sort_vec_is_sorted)
+//   Go Examples          -> go_heap_demo_int_heap (Example_intHeap),
+//                          go_heap_demo_priority_queue
+//                          (Example_priorityQueue)
+//
+// Model (same as the other wave-2 packages):
+//   - The heap is a Vec<T> owned by the caller plus a less function
+//     passed at every call, exactly like sort.sla go_sort_vec. There
+//     is no Interface type in SLA: a frontend lowers a heap.Interface
+//     value to its underlying Vec and its Less method, the same way
+//     it lowers sort.Interface to go_sort_vec.
+//   - Swap is __go_heap_swap_vec, a local copy of sort.sla
+//     __go_sort_swap_vec (kept local so this file does not depend on
+//     sort.sla internals).
+//   - Pop returns T via v.pop().unwrap_or_default() (probe-verified
+//     on the fresh plugin: Vec pop returns Option<T>; the direct
+//     unwrap_or_default shape passes, the copied() shape does not).
+//
+// Divergences (D0-D5):
+//   D0: No heap.Interface type (see Model). Push/Pop on the interface
+//       are Vec push / pop; Len is len(v); Less/Swap are the less fn
+//       and __go_heap_swap_vec.
+//   D1: go_heap_pop / go_heap_remove on an EMPTY heap behave like Go
+//       up to the final step: Go panics in Swap on the out-of-range
+//       index; the SLA code reaches the same index operation first,
+//       so an empty pop fails the same way (index out of range), not
+//       at the unwrap. The unwrap_or_default only guards the final
+//       pop, which is unreachable on an empty heap.
+//   D2: The up loop breaks explicitly at j == 0 instead of computing
+//       the parent as (j - 1) / 2 and relying on Go's truncation
+//       (-1 / 2 == 0); the two shapes are exactly equivalent and the
+//       guard avoids any dependence on SLA division of negatives.
+//   D3: The priority-queue demo keeps the Go Item.index field, but
+//       the generic swap cannot maintain it (the swap helper knows
+//       nothing about Item); the demo re-syncs indices after heap
+//       ops with __go_heap_demo_sync_index and finds items by value
+//       with __go_heap_demo_find. Frontends that need live indices
+//       must do the same.
+//   D4: A popped Item keeps its stale index (Go Pop sets it to -1
+//       and nils the slot); SLA has no nil, and the popped value is
+//       returned by value, so no slot is left to clear.
+//   D5: The demos are check-verified only, not executed (build-exe
+//       is blocked by (lxxii)/(lxxiii)); they cover the int-heap
+//       example, the priority-queue example, Remove, and Fix.
+//
+// Panic codes claimed (corpus-wide free check 2026-11-29 02:0x CST):
+//   None live — heap.go contains no panic call and no error return;
+//   Pop/Remove/Fix on an empty or out-of-range heap fail with the
+//   ordinary index-out-of-range failure, exactly as in Go.
+//   Reserved: 77496-77499 (continuing after zlib: 77491 live,
+//   77492-77495 reserved).
+// Error target ids claimed (same free check):
+//   None live. Reserved: 900130-900134 (continuing after zlib:
+//   900120-900123 live, 900124-900129 reserved).
+//
+// Counts: see MANIFEST-container_heap.md.
+
+@import "sa_std/vec.sa";
+
+// ---------- structs ----------
+
+// Go Example_priorityQueue Item: value (Go string, here Vec<u8> —
+// SLA has no string literals in code), priority, index (see D3).
+struct GosHeapItem {
+    value: Vec<u8>,
+    priority: i64,
+    index: i64,
+}
+
+// ---------- core helpers ----------
+
+fn __go_heap_swap_vec<T>(v: &Vec<T>, i: i64, j: i64) -> void {
+    if i == j {
+        return;
+    };
+    let tmp = v[i];
+    v[i] = v[j];
+    v[j] = tmp;
+    return;
+}
+
+// Go up: sift the element at j toward the root while it is less
+// than its parent. The j == 0 break is D2 (Go computes the parent
+// as (j - 1) / 2 and relies on -1 / 2 == 0; same behaviour here).
+fn __go_heap_up<T>(v: &Vec<T>, j: i64, less: fn(&T, &T) -> bool) -> void {
+    let jj = j;
+    while true {
+        if jj == 0 {
+            break;
+        };
+        let i = (jj - 1) / 2;
+        if i == jj || !less(&v[jj], &v[i]) {
+            break;
+        };
+        __go_heap_swap_vec(v, i, jj);
+        jj = i;
+    }
+    return;
+}
+
+// Go down: sift the element at i0 down toward the leaves; returns
+// true iff the element moved. The j1 < 0 guard is Go's int-overflow
+// guard, kept verbatim.
+fn __go_heap_down<T>(v: &Vec<T>, i0: i64, n: i64, less: fn(&T, &T) -> bool) -> bool {
+    let i = i0;
+    while true {
+        let j1 = 2 * i + 1;
+        if j1 >= n || j1 < 0 {
+            break;
+        };
+        let j = j1;
+        let j2 = j1 + 1;
+        if j2 < n && less(&v[j2], &v[j1]) {
+            j = j2;
+        };
+        if !less(&v[j], &v[i]) {
+            break;
+        };
+        __go_heap_swap_vec(v, i, j);
+        i = j;
+    }
+    return i > i0;
+}
+
+// ---------- public API ----------
+
+// Go heap.Init: heapify in O(n). Idempotent with respect to the
+// heap invariants.
+fn go_heap_init<T>(v: &Vec<T>, less: fn(&T, &T) -> bool) -> void {
+    let n = len(v);
+    let i = n / 2 - 1;
+    while i >= 0 {
+        __go_heap_down(v, i, n, less);
+        i = i - 1;
+    }
+    return;
+}
+
+// Go heap.Push: append x, then sift it up. O(log n).
+fn go_heap_push<T>(v: &Vec<T>, x: T, less: fn(&T, &T) -> bool) -> void {
+    v.push(x);
+    __go_heap_up(v, len(v) - 1, less);
+    return;
+}
+
+// Go heap.Pop: swap the root to the end, sift down over the rest,
+// and return the old root. Equivalent to Remove(v, 0). O(log n).
+fn go_heap_pop<T>(v: &Vec<T>, less: fn(&T, &T) -> bool) -> T {
+    let n = len(v) - 1;
+    __go_heap_swap_vec(v, 0, n);
+    __go_heap_down(v, 0, n, less);
+    return v.pop().unwrap_or_default();
+}
+
+// Go heap.Remove: remove and return the element at index i. O(log n).
+fn go_heap_remove<T>(v: &Vec<T>, i: i64, less: fn(&T, &T) -> bool) -> T {
+    let n = len(v) - 1;
+    if n != i {
+        __go_heap_swap_vec(v, i, n);
+        if !__go_heap_down(v, i, n, less) {
+            __go_heap_up(v, i, less);
+        };
+    };
+    return v.pop().unwrap_or_default();
+}
+
+// Go heap.Fix: re-establish the heap ordering after the element at
+// index i changed its value. O(log n).
+fn go_heap_fix<T>(v: &Vec<T>, i: i64, less: fn(&T, &T) -> bool) -> void {
+    if !__go_heap_down(v, i, len(v), less) {
+        __go_heap_up(v, i, less);
+    };
+    return;
+}
+
+// Corpus helper (no Go equivalent): true iff v satisfies the heap
+// invariant from the Interface doc — no child is less than its
+// parent. Same shape as sort.sla go_sort_vec_is_sorted.
+fn go_heap_is_heap<T>(v: &Vec<T>, less: fn(&T, &T) -> bool) -> bool {
+    let n = len(v);
+    let i = 0;
+    while i < n {
+        let j1 = 2 * i + 1;
+        if j1 < n && less(&v[j1], &v[i]) {
+            return false;
+        };
+        let j2 = j1 + 1;
+        if j2 < n && less(&v[j2], &v[i]) {
+            return false;
+        };
+        i = i + 1;
+    }
+    return true;
+}
+
+// ---------- element orderings ----------
+
+fn __go_heap_less_i64(a: &i64, b: &i64) -> bool {
+    return *a < *b;
+}
+
+// Go Example_priorityQueue Less: Pop gives the HIGHEST priority
+// first, so the ordering is greater-than on priority.
+fn __go_heap_less_item(a: &GosHeapItem, b: &GosHeapItem) -> bool {
+    return a.priority > b.priority;
+}
+
+// ---------- demo helpers ----------
+
+fn __go_heap_vec_copy_u8(v: &Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = Vec::new();
+    let i = 0;
+    while i < len(v) {
+        out.push(v[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn __go_heap_vec_eq_u8(a: &Vec<u8>, b: &Vec<u8>) -> bool {
+    if len(a) != len(b) {
+        return false;
+    };
+    let i = 0;
+    while i < len(a) {
+        if a[i] != b[i] {
+            return false;
+        };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn __go_heap_demo_item(value: Vec<u8>, priority: i64) -> GosHeapItem {
+    return GosHeapItem { value: value, priority: priority, index: -1 };
+}
+
+// D3: re-sync Item.index fields after heap ops (the generic swap
+// cannot maintain them).
+fn __go_heap_demo_sync_index(v: &Vec<GosHeapItem>) -> void {
+    let i = 0;
+    while i < len(v) {
+        v[i].index = i;
+        i = i + 1;
+    }
+    return;
+}
+
+// D3: find an item's current index by value, or -1.
+fn __go_heap_demo_find(v: &Vec<GosHeapItem>, value: &Vec<u8>) -> i64 {
+    let i = 0;
+    while i < len(v) {
+        if __go_heap_vec_eq_u8(&v[i].value, value) {
+            return i;
+        };
+        i = i + 1;
+    }
+    return -1;
+}
+
+// ---------- demos (check-verified only) ----------
+
+// Go Example_intHeap: h = {2, 1, 5}; Init; Push 3; minimum 1;
+// pops arrive 1 2 3 5. Then a Remove phase on a fresh heap.
+fn go_heap_demo_int_heap() -> bool {
+    let h: Vec<i64> = Vec::new();
+    h.push(2);
+    h.push(1);
+    h.push(5);
+    go_heap_init(&h, __go_heap_less_i64);
+    if !go_heap_is_heap(&h, __go_heap_less_i64) {
+        return false;
+    };
+    go_heap_push(&h, 3, __go_heap_less_i64);
+    if h[0] != 1 {
+        return false;
+    };
+    if !go_heap_is_heap(&h, __go_heap_less_i64) {
+        return false;
+    };
+    let e0 = go_heap_pop(&h, __go_heap_less_i64);
+    if e0 != 1 {
+        return false;
+    };
+    let e1 = go_heap_pop(&h, __go_heap_less_i64);
+    if e1 != 2 {
+        return false;
+    };
+    let e2 = go_heap_pop(&h, __go_heap_less_i64);
+    if e2 != 3 {
+        return false;
+    };
+    let e3 = go_heap_pop(&h, __go_heap_less_i64);
+    if e3 != 5 {
+        return false;
+    };
+    if len(h) != 0 {
+        return false;
+    };
+    // Remove phase: fresh heap {5, 3, 8, 1, 9}; remove the element
+    // at index 2 and check the rest still pops in ascending order.
+    let g: Vec<i64> = Vec::new();
+    g.push(5);
+    g.push(3);
+    g.push(8);
+    g.push(1);
+    g.push(9);
+    go_heap_init(&g, __go_heap_less_i64);
+    let before = g[2];
+    let removed = go_heap_remove(&g, 2, __go_heap_less_i64);
+    if removed != before {
+        return false;
+    };
+    if len(g) != 4 {
+        return false;
+    };
+    if !go_heap_is_heap(&g, __go_heap_less_i64) {
+        return false;
+    };
+    let p0 = go_heap_pop(&g, __go_heap_less_i64);
+    let p1 = go_heap_pop(&g, __go_heap_less_i64);
+    let p2 = go_heap_pop(&g, __go_heap_less_i64);
+    let p3 = go_heap_pop(&g, __go_heap_less_i64);
+    if p0 > p1 || p1 > p2 || p2 > p3 {
+        return false;
+    };
+    return true;
+}
+
+// Go Example_priorityQueue: items banana/3, apple/2, pear/4; Init;
+// push orange/1, then update its priority to 5 (Fix); pops arrive
+// 05:orange 04:pear 03:banana 02:apple.
+fn go_heap_demo_priority_queue() -> bool {
+    let banana: Vec<u8> = Vec::new();
+    banana.push(98u8);
+    banana.push(97u8);
+    banana.push(110u8);
+    banana.push(97u8);
+    banana.push(110u8);
+    banana.push(97u8);
+    let apple: Vec<u8> = Vec::new();
+    apple.push(97u8);
+    apple.push(112u8);
+    apple.push(112u8);
+    apple.push(108u8);
+    apple.push(101u8);
+    let pear: Vec<u8> = Vec::new();
+    pear.push(112u8);
+    pear.push(101u8);
+    pear.push(97u8);
+    pear.push(114u8);
+    let orange: Vec<u8> = Vec::new();
+    orange.push(111u8);
+    orange.push(114u8);
+    orange.push(97u8);
+    orange.push(110u8);
+    orange.push(103u8);
+    orange.push(101u8);
+    let pq: Vec<GosHeapItem> = Vec::new();
+    go_heap_push(&pq, __go_heap_demo_item(__go_heap_vec_copy_u8(&banana), 3), __go_heap_less_item);
+    go_heap_push(&pq, __go_heap_demo_item(__go_heap_vec_copy_u8(&apple), 2), __go_heap_less_item);
+    go_heap_push(&pq, __go_heap_demo_item(__go_heap_vec_copy_u8(&pear), 4), __go_heap_less_item);
+    go_heap_init(&pq, __go_heap_less_item);
+    __go_heap_demo_sync_index(&pq);
+    if !go_heap_is_heap(&pq, __go_heap_less_item) {
+        return false;
+    };
+    // Insert orange/1, then update its priority to 5 (Go's
+    // pq.update) and Fix at its current index.
+    go_heap_push(&pq, __go_heap_demo_item(__go_heap_vec_copy_u8(&orange), 1), __go_heap_less_item);
+    __go_heap_demo_sync_index(&pq);
+    let oi = __go_heap_demo_find(&pq, &orange);
+    if oi < 0 {
+        return false;
+    };
+    pq[oi].priority = 5;
+    go_heap_fix(&pq, oi, __go_heap_less_item);
+    __go_heap_demo_sync_index(&pq);
+    if !go_heap_is_heap(&pq, __go_heap_less_item) {
+        return false;
+    };
+    // Pops arrive 05:orange 04:pear 03:banana 02:apple.
+    let it0 = go_heap_pop(&pq, __go_heap_less_item);
+    if it0.priority != 5 {
+        return false;
+    };
+    if !__go_heap_vec_eq_u8(&it0.value, &orange) {
+        return false;
+    };
+    let it1 = go_heap_pop(&pq, __go_heap_less_item);
+    if it1.priority != 4 {
+        return false;
+    };
+    if !__go_heap_vec_eq_u8(&it1.value, &pear) {
+        return false;
+    };
+    let it2 = go_heap_pop(&pq, __go_heap_less_item);
+    if it2.priority != 3 {
+        return false;
+    };
+    if !__go_heap_vec_eq_u8(&it2.value, &banana) {
+        return false;
+    };
+    let it3 = go_heap_pop(&pq, __go_heap_less_item);
+    if it3.priority != 2 {
+        return false;
+    };
+    if !__go_heap_vec_eq_u8(&it3.value, &apple) {
+        return false;
+    };
+    if len(pq) != 0 {
+        return false;
+    };
+    return true;
+}
