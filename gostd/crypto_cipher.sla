@@ -1,0 +1,1824 @@
+// crypto/cipher -- Go 1.27.2 crypto/cipher package ported to SLA.
+//
+// Oracle: Go 1.27.2 src/crypto/cipher (7 non-test files, 1,036
+// lines): cipher.go (98), cbc.go (207), cfb.go (102), ctr.go (115),
+// ofb.go (88), gcm.go (373), io.go (53). The census note is
+// "BlockMode/Stream 接口" -- this package IS the interfaces plus
+// the four modes built on them (CBC, CFB, CTR, OFB) and GCM.
+//
+// MODEL (same discipline as crypto.sla / crypto_aes.sla -- no
+// Interface type in SLA, so interfaces lower to value types +
+// named fns):
+//   - cipher.Block is GosCipherBlock { kind, rk, nr, block_size }:
+//     kind 0 is an AES block (the round keys ride inline, copied
+//     from GosAesBlock by go_cipher_block_from_aes); future kinds
+//     dispatch in go_cipher_block_encrypt / go_cipher_block_decrypt
+//     as their packages land. BlockSize / Encrypt / Decrypt are
+//     go_cipher_block_size / go_cipher_block_encrypt /
+//     go_cipher_block_decrypt. The dst-form Encrypt/Decrypt return
+//     dst (SLA has no in-place slice writes through a borrowed
+//     Vec), exactly as in crypto_aes.sla.
+//   - cipher.Stream is GosCipherStream { kind, block, next, out,
+//     out_used, decrypt, ctr, cipher }: kind 0 = CFB (decrypt flag
+//     selects enc/dec), 1 = CTR, 2 = OFB. XORKeyStream is
+//     go_cipher_stream_xor_key_stream; the state lives in the
+//     caller-held value and advances across calls, as in Go.
+//   - cipher.BlockMode (CBC) is GosCipherCBC { block, iv, tmp }:
+//     one struct for encrypter and decrypter (Go has two types
+//     over one shared struct); CryptBlocks is
+//     go_cipher_cbc_encrypt_blocks / go_cipher_cbc_decrypt_blocks,
+//     SetIV is go_cipher_cbc_set_iv.
+//   - cipher.AEAD (GCM) is GosCipherGCM { cipher, nonce_size,
+//     tag_size }: NonceSize / Overhead / Seal / Open are
+//     go_cipher_gcm_nonce_size / go_cipher_gcm_overhead /
+//     go_cipher_gcm_seal / go_cipher_gcm_open. The GCM here is the
+//     GENERIC fallback (gcmFallback in gcm.go), implemented in
+//     full with a local GHASH -- the AES fast path
+//     (crypto/internal/fips140/aes/gcm, an internal package) is
+//     not ported, but it computes the same GCM function; the
+//     fallback is a real implementation, not a test double.
+//   - gcmWithRandomNonce is GosCipherGCMRandomNonce { gcm }:
+//     NonceSize is 0, Overhead is 28, Open is complete. Seal
+//     needs crypto/rand (not yet in the corpus), so the nonce is
+//     an explicit parameter of
+//     go_cipher_gcm_random_nonce_seal_with_nonce -- the frontend
+//     supplies 12 crypto/rand bytes; the wire format
+//     (nonce || ciphertext || tag) is identical to Go's.
+//   - StreamReader / StreamWriter (io.go) are GosCipherStreamReader
+//     { s, src, pos } / GosCipherStreamWriter { s, out } over
+//     in-memory byte slices, the io.sla reader discipline:
+//     Read returns GoIoBytes { v, err } (err is go_io_eof() at
+//     end of input); Write returns GoIoResult { n, err } and
+//     accumulates the XORed bytes in w.out; Close returns nil
+//     (no io.Closer in the corpus model).
+//   - (value, error) returns use the io.sla / aes.sla shape: a
+//     struct with an `err: ptr` field, nil = go_errors_nil().
+//     On error the value is a dummy (kind -1 block / zero sizes)
+//     and err is non-nil; callers must check err first, as with
+//     GosAesCipherResult on KeySizeError.
+//   - Overlap panics (alias.InexactOverlap / AnyOverlap) are NOT
+//     expressible: dst/src are distinct Vecs in the corpus, so
+//     overlap cannot occur; they are frontend responsibilities.
+//     The "output smaller than input" and "input not full blocks"
+//     panics ARE kept (they are length checks).
+//   - The fips140only.Enforced() gates and the boring/FIPS
+//     dispatch are build/link-time switches with no SLA
+//     equivalent and are NOT ported (same as crypto_aes.sla).
+//     The cbcEncAble / ctrAble / gcmAble optimized-implementation
+//     hooks are not ported either: Go notes crypto/aes does not
+//     use them anymore, and the generic modes here compute the
+//     same functions. The `if b, ok := b.(*aes.Block)` AES fast
+//     paths in NewCBCEncrypter / NewCBCDecrypter / NewCTR /
+//     newGCM likewise compute the same function as the generic
+//     path implemented here.
+//   - newCBCGenericEncrypter / newCBCGenericDecrypter (the
+//     unexported fuzz-testing constructors) are ported as
+//     __go_cipher_new_cbc_generic_encrypter / _decrypter.
+//
+// INTERFACE METHOD SETS (Go, cipher.go):
+//   Block: BlockSize() int; Encrypt(dst, src); Decrypt(dst, src)
+//   Stream: XORKeyStream(dst, src)
+//   BlockMode: BlockSize() int; CryptBlocks(dst, src)
+//   AEAD: NonceSize() int; Overhead() int;
+//     Seal(dst, nonce, plaintext, additionalData) []byte;
+//     Open(dst, nonce, ciphertext, additionalData) ([]byte, error)
+//
+// Codes: panics 77516-77529 LIVE (see below). Error target ids
+// 900155-900159 LIVE (errOpen + the four GCM constructor
+// errors); 900160-900164 reserved. Checked corpus-wide free
+// before claiming (staging + wave2 + wave1b, 2026-11-29).
+//
+// Pointer discipline (probes probe_cipher_shapes /
+// probe_cipher_shapes2 / probe_cipher_ghash, all rc=0 on the
+// fresh plugin): struct-in-struct by value + &field through a
+// & param; Vec field index store / push / whole-Vec store
+// through a & param; i64/bool field stores through a & param;
+// Vec copy element-wise from a & borrow; index-assign through
+// a &Vec<u8>; u64 shifts are logical; `&` binds LOOSER than
+// `==` (write `(bb & 1) == 1`); an `if` block used as a
+// statement must end with `};`; never end an if/else branch
+// with a bare value-returning call when the other branch ends
+// with a different type (bind it to a let); a stored fn is
+// called through a let binding; no tilde anywhere, not even
+// in comments; no at-extern lines; no e-notation floats.
+
+@import "sa_std/vec.sa";
+
+const GO_CIPHER_GCM_BLOCK_SIZE: i64 = 16;
+const GO_CIPHER_GCM_STANDARD_NONCE_SIZE: i64 = 12;
+const GO_CIPHER_GCM_TAG_SIZE: i64 = 16;
+const GO_CIPHER_GCM_MINIMUM_TAG_SIZE: i64 = 12;
+const GO_CIPHER_STREAM_BUFFER_SIZE: i64 = 512;
+
+// Panic codes LIVE in this file:
+//   77516 NewCBCEncrypter IV length
+//   77517 NewCBCDecrypter IV length
+//   77518 input not full blocks (CBC CryptBlocks)
+//   77519 output smaller than input (CBC/CFB/CTR/OFB)
+//   77520 SetIV incorrect length
+//   77521 newCFB IV length
+//   77522 NewCTR IV length
+//   77523 NewOFB IV length
+//   77524 GCM incorrect nonce length
+//   77525 GCM incorrect nonce size (nonceSize == 0)
+//   77526 GCM message too large
+//   77527 GCM incorrect tag size (Open, tagSize < 12)
+//   77528 GCMWithRandomNonce non-empty nonce (Open)
+//   77529 GCMWithRandomNonce Seal nonce must be 12 bytes
+//     (corpus-only contract: the nonce is an explicit
+//     caller-supplied crypto/rand parameter)
+// Error target ids LIVE in this file:
+//   900155 errOpen ("cipher: message authentication failed")
+//   900156 GCM incorrect tag size (constructor)
+//   900157 GCM nonce zero length (constructor)
+//   900158 GCM requires 128-bit block cipher (constructor)
+//   900159 GCMWithRandomNonce requires aes.Block (constructor)
+// Reserved: 900160-900164.
+
+// ---------- Types ----------
+
+// cipher.Block, lowered to a value: kind 0 = AES (rk/nr are the
+// AES round keys, copied from GosAesBlock); kind -1 = the dummy
+// block carried by error results. Future kinds dispatch in
+// go_cipher_block_encrypt / go_cipher_block_decrypt.
+struct GosCipherBlock {
+    kind: i64,
+    rk: Vec<u8>,
+    nr: i64,
+    block_size: i64,
+}
+
+// CBC mode state (Go's cbc struct shared by encrypter and
+// decrypter): the block, the running IV, and tmp scratch (the
+// decrypter stages the last ciphertext block there).
+struct GosCipherCBC {
+    block: GosCipherBlock,
+    iv: Vec<u8>,
+    tmp: Vec<u8>,
+}
+
+// Stream mode state (Go's cfb / ctr / ofb structs unified):
+// kind 0 = CFB (decrypt selects enc/dec), 1 = CTR, 2 = OFB.
+// next is the CFB shift register; out/out_used is the keystream
+// buffer; ctr is the CTR counter; cipher is the OFB feedback
+// register. Unused fields stay empty for the other kinds.
+struct GosCipherStream {
+    kind: i64,
+    block: GosCipherBlock,
+    next: Vec<u8>,
+    out: Vec<u8>,
+    out_used: i64,
+    decrypt: bool,
+    ctr: Vec<u8>,
+    cipher: Vec<u8>,
+}
+
+// GCM AEAD state (Go's gcmFallback): the block plus the nonce
+// and tag sizes chosen at construction.
+struct GosCipherGCM {
+    cipher: GosCipherBlock,
+    nonce_size: i64,
+    tag_size: i64,
+}
+
+struct GosCipherGCMResult {
+    gcm: GosCipherGCM,
+    err: ptr,
+}
+
+struct GosCipherGCMOpenResult {
+    text: Vec<u8>,
+    err: ptr,
+}
+
+// gcmWithRandomNonce: the GCM plus the random-nonce wrapper.
+// NonceSize is 0, Overhead is 28.
+struct GosCipherGCMRandomNonce {
+    gcm: GosCipherGCM,
+}
+
+struct GosCipherGCMRandomNonceResult {
+    gcm: GosCipherGCMRandomNonce,
+    err: ptr,
+}
+
+// Counter-crypt result: the crypt output plus the advanced
+// counter (Go mutates the counter in place; the corpus returns
+// it, since the counter is a caller-held Vec).
+struct GosCipherGCMCryptResult {
+    out: Vec<u8>,
+    counter: Vec<u8>,
+}
+
+// StreamReader / StreamWriter over in-memory byte slices
+// (Go's io.go, the io.sla reader discipline).
+struct GosCipherStreamReader {
+    s: GosCipherStream,
+    src: Vec<u8>,
+    pos: i64,
+}
+
+struct GosCipherStreamWriter {
+    s: GosCipherStream,
+    out: Vec<u8>,
+}
+
+// ---------- Small byte helpers ----------
+
+fn __go_cipher_zeros_u8(n: i64) -> Vec<u8> {
+    let out = Vec::new();
+    let i = 0;
+    while i < n {
+        out.push(0u8);
+        i = i + 1;
+    }
+    return out;
+}
+
+// bytes.Clone: element-wise copy of a borrowed Vec.
+fn __go_cipher_clone_u8(b: &Vec<u8>) -> Vec<u8> {
+    let out = Vec::new();
+    let i = 0;
+    while i < len(b) {
+        out.push(b[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+// Slice b[lo:hi] as a fresh Vec (the __go_io_slice shape).
+fn __go_cipher_slice_u8(b: &Vec<u8>, lo: i64, hi: i64) -> Vec<u8> {
+    let out = Vec::new();
+    let i = lo;
+    while i < hi {
+        out.push(b[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+// Append src to dst, returning dst (dst is moved in).
+fn __go_cipher_append_u8(dst: Vec<u8>, src: &Vec<u8>) -> Vec<u8> {
+    let i = 0;
+    while i < len(src) {
+        dst.push(src[i]);
+        i = i + 1;
+    }
+    return dst;
+}
+
+// dst[dst_off:dst_off+n] = src[src_off:] ^ key[key_off:]
+// (the subtle.XORBytes shape, segment form). dst is moved in
+// and returned; src/key are borrowed so callers keep them.
+fn __go_cipher_xor_into(dst: Vec<u8>, dst_off: i64, src: &Vec<u8>, src_off: i64, key: &Vec<u8>, key_off: i64, n: i64) -> Vec<u8> {
+    let i = 0;
+    while i < n {
+        dst[dst_off + i] = ((src[src_off + i] as i64) ^ (key[key_off + i] as i64)) as u8;
+        i = i + 1;
+    }
+    return dst;
+}
+
+// Fresh n-byte Vec: a[a_off:] ^ b[b_off:].
+fn __go_cipher_xor_new(a: Vec<u8>, a_off: i64, b: &Vec<u8>, b_off: i64, n: i64) -> Vec<u8> {
+    let out = __go_cipher_zeros_u8(n);
+    let i = 0;
+    while i < n {
+        out[i] = ((a[a_off + i] as i64) ^ (b[b_off + i] as i64)) as u8;
+        i = i + 1;
+    }
+    return out;
+}
+
+// dst[dst_off:dst_off+n] = src[src_off:]; dst moved in, returned.
+fn __go_cipher_copy_into(dst: Vec<u8>, dst_off: i64, src: &Vec<u8>, src_off: i64, n: i64) -> Vec<u8> {
+    let i = 0;
+    while i < n {
+        dst[dst_off + i] = src[src_off + i];
+        i = i + 1;
+    }
+    return dst;
+}
+
+// 16-byte literal helper for the demos: 16 i64 values as u8.
+fn __go_cipher_v16(a0: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64, a7: i64, a8: i64, a9: i64, a10: i64, a11: i64, a12: i64, a13: i64, a14: i64, a15: i64) -> Vec<u8> {
+    let out = Vec::new();
+    out.push((a0 & 0xff) as u8);
+    out.push((a1 & 0xff) as u8);
+    out.push((a2 & 0xff) as u8);
+    out.push((a3 & 0xff) as u8);
+    out.push((a4 & 0xff) as u8);
+    out.push((a5 & 0xff) as u8);
+    out.push((a6 & 0xff) as u8);
+    out.push((a7 & 0xff) as u8);
+    out.push((a8 & 0xff) as u8);
+    out.push((a9 & 0xff) as u8);
+    out.push((a10 & 0xff) as u8);
+    out.push((a11 & 0xff) as u8);
+    out.push((a12 & 0xff) as u8);
+    out.push((a13 & 0xff) as u8);
+    out.push((a14 & 0xff) as u8);
+    out.push((a15 & 0xff) as u8);
+    return out;
+}
+
+// ---------- cipher.Block ----------
+
+fn __go_cipher_empty_block() -> GosCipherBlock {
+    let g = GosCipherBlock { kind: -1, rk: Vec::new(), nr: 0, block_size: 0 };
+    return g;
+}
+
+// Clone a block value (the round keys are copied element-wise
+// so the caller's block stays live). Constructors take the
+// block by borrow and clone it in, as Go's Block is a
+// reference, not a consumed value.
+fn __go_cipher_clone_block(b: &GosCipherBlock) -> GosCipherBlock {
+    let rk = __go_cipher_clone_u8(&b.rk);
+    let g = GosCipherBlock { kind: b.kind, rk: rk, nr: b.nr, block_size: b.block_size };
+    return g;
+}
+
+// Wrap an AES block as a cipher.Block (kind 0). The round keys
+// are copied element-wise so the caller's block stays live.
+fn go_cipher_block_from_aes(b: &GosAesBlock) -> GosCipherBlock {
+    let rk = __go_cipher_clone_u8(&b.rk);
+    let g = GosCipherBlock { kind: 0, rk: rk, nr: b.nr, block_size: 16 };
+    return g;
+}
+
+// Block.BlockSize().
+fn go_cipher_block_size(b: &GosCipherBlock) -> i64 {
+    return b.block_size;
+}
+
+// Block.Encrypt, fresh-output form: E(src), one block. Panics
+// 77512/77514 come from go_aes_block_encrypt/_decrypt on a
+// short block (crypto_aes.sla).
+fn go_cipher_block_encrypt(b: &GosCipherBlock, src: Vec<u8>) -> Vec<u8> {
+    let rk = __go_cipher_clone_u8(&b.rk);
+    let ab = GosAesBlock { rk: rk, nr: b.nr };
+    return go_aes_block_encrypt(&ab, src);
+}
+
+// Block.Decrypt, fresh-output form.
+fn go_cipher_block_decrypt(b: &GosCipherBlock, src: Vec<u8>) -> Vec<u8> {
+    let rk = __go_cipher_clone_u8(&b.rk);
+    let ab = GosAesBlock { rk: rk, nr: b.nr };
+    return go_aes_block_decrypt(&ab, src);
+}
+
+// ---------- CBC (cbc.go) ----------
+
+// newCBC: the shared CBC state (Go's newCBC). The IV is cloned
+// so the caller's IV stays live, as in Go (bytes.Clone).
+fn __go_cipher_new_cbc(b: &GosCipherBlock, iv: Vec<u8>) -> GosCipherCBC {
+    let blk = __go_cipher_clone_block(b);
+    let iv2 = __go_cipher_clone_u8(&iv);
+    let tmp = __go_cipher_zeros_u8(len(iv));
+    let g = GosCipherCBC { block: blk, iv: iv2, tmp: tmp };
+    return g;
+}
+
+// NewCBCEncrypter: panics 77516 if the IV length differs from
+// the block size. The AES fast path (aes.NewCBCEncrypter) is not
+// ported -- it computes the same function as the generic path
+// implemented here.
+fn go_cipher_new_cbc_encrypter(b: &GosCipherBlock, iv: Vec<u8>) -> GosCipherCBC {
+    if len(iv) != go_cipher_block_size(b) {
+        panic(77516);
+    };
+    return __go_cipher_new_cbc(b, iv);
+}
+
+// NewCBCDecrypter: panics 77517 on a bad IV length.
+fn go_cipher_new_cbc_decrypter(b: &GosCipherBlock, iv: Vec<u8>) -> GosCipherCBC {
+    if len(iv) != go_cipher_block_size(b) {
+        panic(77517);
+    };
+    return __go_cipher_new_cbc(b, iv);
+}
+
+// newCBCGenericEncrypter: the unexported fuzz-testing
+// constructor -- always the generic encrypter.
+fn __go_cipher_new_cbc_generic_encrypter(b: &GosCipherBlock, iv: Vec<u8>) -> GosCipherCBC {
+    if len(iv) != go_cipher_block_size(b) {
+        panic(77516);
+    };
+    return __go_cipher_new_cbc(b, iv);
+}
+
+// newCBCGenericDecrypter: always the generic decrypter.
+fn __go_cipher_new_cbc_generic_decrypter(b: &GosCipherBlock, iv: Vec<u8>) -> GosCipherCBC {
+    if len(iv) != go_cipher_block_size(b) {
+        panic(77517);
+    };
+    return __go_cipher_new_cbc(b, iv);
+}
+
+// CBC BlockSize().
+fn go_cipher_cbc_block_size(x: &GosCipherCBC) -> i64 {
+    return go_cipher_block_size(&x.block);
+}
+
+// cbcEncrypter.CryptBlocks: panics 77518 (input not full
+// blocks) / 77519 (output smaller than input). Go xors each
+// plaintext block with the previous ciphertext block (the IV
+// for the first) and encrypts; dst is returned with the
+// ciphertext, and x.iv advances to the last ciphertext block
+// (Go aliases iv to the dst block; here it is copied).
+fn go_cipher_cbc_encrypt_blocks(x: &GosCipherCBC, dst: Vec<u8>, src: Vec<u8>) -> Vec<u8> {
+    let bs = go_cipher_block_size(&x.block);
+    if len(src) % bs != 0 {
+        panic(77518);
+    };
+    if len(dst) < len(src) {
+        panic(77519);
+    };
+    let total = len(src);
+    let off = 0;
+    while off < total {
+        dst = __go_cipher_xor_into(dst, off, &src, off, &x.iv, 0, bs);
+        let blk = __go_cipher_slice_u8(&dst, off, off + bs);
+        let enc = go_cipher_block_encrypt(&x.block, blk);
+        dst = __go_cipher_copy_into(dst, off, &enc, 0, bs);
+        let i = 0;
+        while i < bs {
+            x.iv[i] = dst[off + i];
+            i = i + 1;
+        }
+        off = off + bs;
+    }
+    return dst;
+}
+
+// cbcDecrypter.CryptBlocks: panics 77518 / 77519. Go loops
+// over the blocks BACKWARDS so the ciphertext a block needs
+// as its IV is still intact; the last ciphertext block is
+// staged in x.tmp first, and x.iv becomes the staged block
+// at the end (Go swaps x.iv and x.tmp; here it is copied).
+fn go_cipher_cbc_decrypt_blocks(x: &GosCipherCBC, dst: Vec<u8>, src: Vec<u8>) -> Vec<u8> {
+    let bs = go_cipher_block_size(&x.block);
+    if len(src) % bs != 0 {
+        panic(77518);
+    };
+    if len(dst) < len(src) {
+        panic(77519);
+    };
+    if len(src) == 0 {
+        return dst;
+    };
+    let total = len(src);
+    let i = 0;
+    while i < bs {
+        x.tmp[i] = src[total - bs + i];
+        i = i + 1;
+    }
+    let end = total;
+    let start = end - bs;
+    let prev = start - bs;
+    while start > 0 {
+        let blk = __go_cipher_slice_u8(&src, start, end);
+        let dec = go_cipher_block_decrypt(&x.block, blk);
+        let xored = __go_cipher_xor_new(dec, 0, &src, prev, bs);
+        dst = __go_cipher_copy_into(dst, start, &xored, 0, bs);
+        end = start;
+        start = prev;
+        prev = prev - bs;
+    }
+    let blk0 = __go_cipher_slice_u8(&src, start, end);
+    let dec0 = go_cipher_block_decrypt(&x.block, blk0);
+    let xored0 = __go_cipher_xor_new(dec0, 0, &x.iv, 0, bs);
+    dst = __go_cipher_copy_into(dst, start, &xored0, 0, bs);
+    let j = 0;
+    while j < bs {
+        x.iv[j] = x.tmp[j];
+        j = j + 1;
+    }
+    return dst;
+}
+
+// CBC SetIV (both encrypter and decrypter): panics 77520 on
+// a wrong-length IV.
+fn go_cipher_cbc_set_iv(x: &GosCipherCBC, iv: Vec<u8>) -> void {
+    if len(iv) != len(x.iv) {
+        panic(77520);
+    };
+    let i = 0;
+    while i < len(iv) {
+        x.iv[i] = iv[i];
+        i = i + 1;
+    }
+    return;
+}
+
+// ---------- Stream modes: CFB, CTR, OFB ----------
+
+// newCFB: the CFB state (Go's newCFB). Panics 77521 if the IV
+// length differs from the block size. out starts full
+// (out_used == blockSize) so the first XORKeyStream call
+// encrypts the IV into out before xoring.
+fn __go_cipher_new_cfb(block: &GosCipherBlock, iv: Vec<u8>, decrypt: bool) -> GosCipherStream {
+    let bs = go_cipher_block_size(block);
+    if len(iv) != bs {
+        panic(77521);
+    };
+    let blk = __go_cipher_clone_block(block);
+    let next = __go_cipher_clone_u8(&iv);
+    let out = __go_cipher_zeros_u8(bs);
+    let g = GosCipherStream { kind: 0, block: blk, next: next, out: out, out_used: bs, decrypt: decrypt, ctr: Vec::new(), cipher: Vec::new() };
+    return g;
+}
+
+// NewCFBEncrypter (deprecated in Go -- unauthenticated; use an
+// AEAD mode instead). The fips140only gate is not ported.
+fn go_cipher_new_cfb_encrypter(block: &GosCipherBlock, iv: Vec<u8>) -> GosCipherStream {
+    return __go_cipher_new_cfb(block, iv, false);
+}
+
+// NewCFBDecrypter (deprecated in Go, same note).
+fn go_cipher_new_cfb_decrypter(block: &GosCipherBlock, iv: Vec<u8>) -> GosCipherStream {
+    return __go_cipher_new_cfb(block, iv, true);
+}
+
+// cfb.XORKeyStream: panics 77519 if dst is shorter than src.
+// Decryption pre-copies the ciphertext segment into next
+// before xoring (so larger batches xor at once); encryption
+// copies the ciphertext out of dst after xoring. The keystream
+// block is E(next); out_used tracks the consumed prefix.
+fn __go_cipher_cfb_xor_key_stream(x: &GosCipherStream, dst: Vec<u8>, src: Vec<u8>) -> Vec<u8> {
+    if len(dst) < len(src) {
+        panic(77519);
+    };
+    let total = len(src);
+    let soff = 0;
+    let doff = 0;
+    while soff < total {
+        if x.out_used == len(x.out) {
+            let nxt = __go_cipher_clone_u8(&x.next);
+            let enc = go_cipher_block_encrypt(&x.block, nxt);
+            let i = 0;
+            while i < len(enc) {
+                x.out[i] = enc[i];
+                i = i + 1;
+            }
+            x.out_used = 0;
+        };
+        let remain = total - soff;
+        let avail = len(x.out) - x.out_used;
+        let n = remain;
+        if n > avail {
+            n = avail;
+        };
+        if x.decrypt {
+            let i = 0;
+            while i < n {
+                x.next[x.out_used + i] = src[soff + i];
+                i = i + 1;
+            }
+        };
+        dst = __go_cipher_xor_into(dst, doff, &src, soff, &x.out, x.out_used, n);
+        if !x.decrypt {
+            let i = 0;
+            while i < n {
+                x.next[x.out_used + i] = dst[doff + i];
+                i = i + 1;
+            }
+        };
+        doff = doff + n;
+        soff = soff + n;
+        x.out_used = x.out_used + n;
+    }
+    return dst;
+}
+
+// NewCTR: panics 77522 if the IV length differs from the
+// block size. The AES fast path (aes.NewCTR) and the ctrAble
+// hook are not ported -- the generic path computes the same
+// function. out starts empty; refill grows it to the stream
+// buffer (512 bytes, or the block size if larger).
+fn go_cipher_new_ctr(block: &GosCipherBlock, iv: Vec<u8>) -> GosCipherStream {
+    let bs = go_cipher_block_size(block);
+    if len(iv) != bs {
+        panic(77522);
+    };
+    let blk = __go_cipher_clone_block(block);
+    let ctr = __go_cipher_clone_u8(&iv);
+    let g = GosCipherStream { kind: 1, block: blk, next: Vec::new(), out: Vec::new(), out_used: 0, decrypt: false, ctr: ctr, cipher: Vec::new() };
+    return g;
+}
+
+// ctr.refill: keep the unconsumed keystream tail, then fill
+// the buffer by encrypting the counter (big-endian increment
+// after each block) until the buffer is full.
+fn __go_cipher_ctr_refill(x: &GosCipherStream) -> void {
+    let bs = go_cipher_block_size(&x.block);
+    let fresh = Vec::new();
+    let i = x.out_used;
+    while i < len(x.out) {
+        fresh.push(x.out[i]);
+        i = i + 1;
+    }
+    let remain = len(fresh);
+    let target = GO_CIPHER_STREAM_BUFFER_SIZE;
+    if target < bs {
+        target = bs;
+    };
+    while remain + bs <= target {
+        let c = __go_cipher_clone_u8(&x.ctr);
+        let enc = go_cipher_block_encrypt(&x.block, c);
+        let j = 0;
+        while j < bs {
+            fresh.push(enc[j]);
+            j = j + 1;
+        }
+        __go_cipher_ctr_inc(x);
+        remain = remain + bs;
+    }
+    x.out = fresh;
+    x.out_used = 0;
+    return;
+}
+
+// Increment the counter as a big-endian integer (Go's ctr
+// refill loop): from the last byte up, stop at the first byte
+// that does not wrap to zero.
+fn __go_cipher_ctr_inc(x: &GosCipherStream) -> void {
+    let i = len(x.ctr) - 1;
+    while i >= 0 {
+        let b = (x.ctr[i] as i64) + 1;
+        x.ctr[i] = (b & 0xff) as u8;
+        if b < 256 {
+            return;
+        };
+        i = i - 1;
+    }
+    return;
+}
+
+// ctr.XORKeyStream: panics 77519 if dst is shorter than src.
+fn __go_cipher_ctr_xor_key_stream(x: &GosCipherStream, dst: Vec<u8>, src: Vec<u8>) -> Vec<u8> {
+    if len(dst) < len(src) {
+        panic(77519);
+    };
+    let bs = go_cipher_block_size(&x.block);
+    let total = len(src);
+    let soff = 0;
+    let doff = 0;
+    while soff < total {
+        if x.out_used >= len(x.out) - bs {
+            __go_cipher_ctr_refill(x);
+        };
+        let avail = len(x.out) - x.out_used;
+        let remain = total - soff;
+        let n = remain;
+        if n > avail {
+            n = avail;
+        };
+        dst = __go_cipher_xor_into(dst, doff, &src, soff, &x.out, x.out_used, n);
+        doff = doff + n;
+        soff = soff + n;
+        x.out_used = x.out_used + n;
+    }
+    return dst;
+}
+
+// NewOFB: panics 77523 if the IV length differs from the
+// block size. The fips140only gate is not ported. cipher is
+// the feedback register, seeded with the IV.
+fn go_cipher_new_ofb(b: &GosCipherBlock, iv: Vec<u8>) -> GosCipherStream {
+    let bs = go_cipher_block_size(b);
+    if len(iv) != bs {
+        panic(77523);
+    };
+    let blk = __go_cipher_clone_block(b);
+    let ciph = __go_cipher_clone_u8(&iv);
+    let g = GosCipherStream { kind: 2, block: blk, next: Vec::new(), out: Vec::new(), out_used: 0, decrypt: false, ctr: Vec::new(), cipher: ciph };
+    return g;
+}
+
+// ofb.refill: if more than half the buffer is still unused,
+// do nothing (Go's early return). Otherwise keep the tail
+// and fill by encrypting the feedback register into itself
+// (cipher = E(cipher)) and copying each block to the buffer.
+// Go's loop runs while remain < len-bs; the corpus uses the
+// same bound (not <=, unlike CTR).
+fn __go_cipher_ofb_refill(x: &GosCipherStream) -> void {
+    let bs = go_cipher_block_size(&x.block);
+    let remain = len(x.out) - x.out_used;
+    if remain > x.out_used {
+        return;
+    };
+    let fresh = Vec::new();
+    let i = x.out_used;
+    while i < len(x.out) {
+        fresh.push(x.out[i]);
+        i = i + 1;
+    }
+    let target = GO_CIPHER_STREAM_BUFFER_SIZE;
+    if target < bs {
+        target = bs;
+    };
+    let r = len(fresh);
+    while r < target - bs {
+        let c = __go_cipher_clone_u8(&x.cipher);
+        let enc = go_cipher_block_encrypt(&x.block, c);
+        let j = 0;
+        while j < bs {
+            x.cipher[j] = enc[j];
+            j = j + 1;
+        }
+        let k = 0;
+        while k < bs {
+            fresh.push(x.cipher[k]);
+            k = k + 1;
+        }
+        r = r + bs;
+    }
+    x.out = fresh;
+    x.out_used = 0;
+    return;
+}
+
+// ofb.XORKeyStream: panics 77519 if dst is shorter than src.
+fn __go_cipher_ofb_xor_key_stream(x: &GosCipherStream, dst: Vec<u8>, src: Vec<u8>) -> Vec<u8> {
+    if len(dst) < len(src) {
+        panic(77519);
+    };
+    let bs = go_cipher_block_size(&x.block);
+    let total = len(src);
+    let soff = 0;
+    let doff = 0;
+    while soff < total {
+        if x.out_used >= len(x.out) - bs {
+            __go_cipher_ofb_refill(x);
+        };
+        let avail = len(x.out) - x.out_used;
+        let remain = total - soff;
+        let n = remain;
+        if n > avail {
+            n = avail;
+        };
+        dst = __go_cipher_xor_into(dst, doff, &src, soff, &x.out, x.out_used, n);
+        doff = doff + n;
+        soff = soff + n;
+        x.out_used = x.out_used + n;
+    }
+    return dst;
+}
+
+// Stream.XORKeyStream: dispatch on the stream kind (0 = CFB,
+// 1 = CTR, 2 = OFB). dst is returned with the XORed bytes.
+fn go_cipher_stream_xor_key_stream(x: &GosCipherStream, dst: Vec<u8>, src: Vec<u8>) -> Vec<u8> {
+    if x.kind == 0 {
+        let r = __go_cipher_cfb_xor_key_stream(x, dst, src);
+        return r;
+    };
+    if x.kind == 1 {
+        let r = __go_cipher_ctr_xor_key_stream(x, dst, src);
+        return r;
+    };
+    let r = __go_cipher_ofb_xor_key_stream(x, dst, src);
+    return r;
+}
+
+// ---------- StreamReader / StreamWriter (io.go) ----------
+
+// NewStreamReader: the reader holds the stream, the source
+// slice, and the read position (the io.sla reader discipline:
+// a Reader is a caller-held value over a slice).
+fn go_cipher_new_stream_reader(s: GosCipherStream, src: Vec<u8>) -> GosCipherStreamReader {
+    let r = GosCipherStreamReader { s: s, src: src, pos: 0 };
+    return r;
+}
+
+// StreamReader.Read: XORKeyStream the next chunk (at most
+// 512 bytes, Go's streamBufferSize) and advance pos. At end
+// of input it returns EOF, as Go does (io.EOF, go_io_eof()).
+// Go returns io.EOF only when no bytes remain; a short final
+// chunk returns its bytes with a nil error.
+fn go_cipher_stream_reader_read(r: &GosCipherStreamReader) -> GoIoBytes {
+    let total = len(r.src);
+    if r.pos >= total {
+        let out = Vec::new();
+        return GoIoBytes { v: out, err: go_io_eof() };
+    };
+    let remain = total - r.pos;
+    let n = remain;
+    if n > GO_CIPHER_STREAM_BUFFER_SIZE {
+        n = GO_CIPHER_STREAM_BUFFER_SIZE;
+    };
+    let seg = __go_cipher_slice_u8(&r.src, r.pos, r.pos + n);
+    let dst = __go_cipher_zeros_u8(n);
+    let xored = go_cipher_stream_xor_key_stream(&r.s, dst, seg);
+    r.pos = r.pos + n;
+    return GoIoBytes { v: xored, err: go_errors_nil() };
+}
+
+// NewStreamWriter: the writer holds the stream and the
+// accumulated output slice (the caller reads w.out).
+fn go_cipher_new_stream_writer(s: GosCipherStream) -> GosCipherStreamWriter {
+    let w = GosCipherStreamWriter { s: s, out: Vec::new() };
+    return w;
+}
+
+// StreamWriter.Write: XORKeyStream the input and append the
+// result to w.out; returns (len(p), nil).
+fn go_cipher_stream_writer_write(w: &GosCipherStreamWriter, p: Vec<u8>) -> GoIoResult {
+    let n = len(p);
+    let dst = __go_cipher_zeros_u8(n);
+    let xored = go_cipher_stream_xor_key_stream(&w.s, dst, p);
+    let i = 0;
+    while i < len(xored) {
+        w.out.push(xored[i]);
+        i = i + 1;
+    }
+    return GoIoResult { n: n, err: go_errors_nil() };
+}
+
+// StreamWriter.Close: the corpus has no io.Closer to close,
+// so Close returns (0, nil) (Go's StreamWriter has no Close
+// method of its own; the wrapper exists so the writer is
+// usable where a Closer is expected).
+fn go_cipher_stream_writer_close(w: &GosCipherStreamWriter) -> GoIoResult {
+    return GoIoResult { n: 0, err: go_errors_nil() };
+}
+
+// ---------- GHASH + GCM (gcm.go) ----------
+
+// Big-endian u64 as 8 bytes.
+fn __go_cipher_be64(v: i64) -> Vec<u8> {
+    let out = Vec::new();
+    out.push(((v >> 56) & 0xff) as u8);
+    out.push(((v >> 48) & 0xff) as u8);
+    out.push(((v >> 40) & 0xff) as u8);
+    out.push(((v >> 32) & 0xff) as u8);
+    out.push(((v >> 24) & 0xff) as u8);
+    out.push(((v >> 16) & 0xff) as u8);
+    out.push(((v >> 8) & 0xff) as u8);
+    out.push((v & 0xff) as u8);
+    return out;
+}
+
+// Big-endian u32 as 4 bytes.
+fn __go_cipher_be32(v: i64) -> Vec<u8> {
+    let out = Vec::new();
+    out.push(((v >> 24) & 0xff) as u8);
+    out.push(((v >> 16) & 0xff) as u8);
+    out.push(((v >> 8) & 0xff) as u8);
+    out.push((v & 0xff) as u8);
+    return out;
+}
+
+// Big-endian u32 at offset off (4 bytes) as i64.
+fn __go_cipher_from_be32(b: &Vec<u8>, off: i64) -> i64 {
+    let v = (b[off] as i64) << 24;
+    v = v | ((b[off + 1] as i64) << 16);
+    v = v | ((b[off + 2] as i64) << 8);
+    v = v | (b[off + 3] as i64);
+    return v;
+}
+
+// GF(2^128) shift-right by one bit (the ghash shift-right
+// variant): the reduction polynomial x^128 + x^7 + x^2 + x + 1
+// enters as 0xe1 in the first byte when the shifted-out bit
+// is 1. v is moved in, the shifted value is returned.
+fn __go_cipher_gf128_shift_right(v: Vec<u8>) -> Vec<u8> {
+    let out = __go_cipher_zeros_u8(16);
+    let b0 = v[0] as i64;
+    out[0] = (b0 >> 1) as u8;
+    let i = 1;
+    while i < 16 {
+        let b = v[i] as i64;
+        let p = v[i - 1] as i64;
+        out[i] = (((b >> 1) | ((p & 1) << 7)) & 0xff) as u8;
+        i = i + 1;
+    }
+    let last = v[15] as i64;
+    if (last & 1) == 1 {
+        out[0] = ((out[0] as i64) ^ 0xe1) as u8;
+    };
+    return out;
+}
+
+// GF(2^128) multiply (shift-right variant, the fips140
+// gcm_generic shape): for each of the 128 bits of x, if the
+// bit is set, z ^= v; then v >>= 1. x is moved in; h is
+// borrowed (it is used across all 128 iterations).
+fn __go_cipher_gf128_mul(x: Vec<u8>, h: &Vec<u8>) -> Vec<u8> {
+    let z = __go_cipher_zeros_u8(16);
+    let v = __go_cipher_clone_u8(h);
+    let i = 0;
+    while i < 128 {
+        let byte = x[i / 8] as i64;
+        let bit = (byte >> (7 - i % 8)) & 1;
+        if bit == 1 {
+            z = __go_cipher_xor_new(z, 0, &v, 0, 16);
+        };
+        v = __go_cipher_gf128_shift_right(v);
+        i = i + 1;
+    }
+    return z;
+}
+
+// GHASH(H, x): y = 0; for each 16-byte block of x (x is
+// padded with zeros to a multiple of 16 FIRST -- Go's GHASH
+// pads the concatenation, not each slice), y = (y XOR block)
+// * H. x is moved in; h is borrowed.
+fn __go_cipher_ghash(h: &Vec<u8>, x: Vec<u8>) -> Vec<u8> {
+    let y = __go_cipher_zeros_u8(16);
+    let rem = len(x) % 16;
+    if rem != 0 {
+        let pad = 16 - rem;
+        let i = 0;
+        while i < pad {
+            x.push(0u8);
+            i = i + 1;
+        }
+    };
+    let off = 0;
+    while off < len(x) {
+        y = __go_cipher_xor_new(y, 0, &x, off, 16);
+        y = __go_cipher_gf128_mul(y, h);
+        off = off + 16;
+    }
+    return y;
+}
+
+// deriveCounter (gcm.go): a 12-byte nonce becomes nonce ||
+// 0,0,0,1; any other length becomes GHASH(H, nonce ||
+// lenBlock) where lenBlock is 0*8 || be64(len(nonce)*8).
+fn __go_cipher_derive_counter(h: &Vec<u8>, nonce: &Vec<u8>) -> Vec<u8> {
+    if len(nonce) == GO_CIPHER_GCM_STANDARD_NONCE_SIZE {
+        let out = __go_cipher_clone_u8(nonce);
+        out.push(0u8);
+        out.push(0u8);
+        out.push(0u8);
+        out.push(1u8);
+        return out;
+    };
+    let lb1 = __go_cipher_be64(0);
+    let lb2 = __go_cipher_be64(len(nonce) * 8);
+    let buf = __go_cipher_clone_u8(nonce);
+    let rem = len(buf) % 16;
+    if rem != 0 {
+        let pad = 16 - rem;
+        let i = 0;
+        while i < pad {
+            buf.push(0u8);
+            i = i + 1;
+        }
+    };
+    buf = __go_cipher_append_u8(buf, &lb1);
+    buf = __go_cipher_append_u8(buf, &lb2);
+    return __go_cipher_ghash(h, buf);
+}
+
+// gcmInc32: increment the last 4 bytes of the counter as a
+// big-endian u32. counter is moved in, returned incremented.
+fn __go_cipher_gcm_inc32(counter: Vec<u8>) -> Vec<u8> {
+    let v = __go_cipher_from_be32(&counter, 12);
+    let nb = __go_cipher_be32(v + 1);
+    let i = 0;
+    while i < 4 {
+        counter[12 + i] = nb[i];
+        i = i + 1;
+    }
+    return counter;
+}
+
+// gcmCounterCryptGeneric: XOR src with E(counter), advancing
+// the counter after each block (full blocks first, then a
+// final partial block). src and counter are moved in; the
+// result carries the crypt output plus the advanced counter.
+fn __go_cipher_gcm_counter_crypt(b: &GosCipherBlock, src: Vec<u8>, counter: Vec<u8>) -> GosCipherGCMCryptResult {
+    let out = __go_cipher_zeros_u8(len(src));
+    let total = len(src);
+    let off = 0;
+    while off < total {
+        let c = __go_cipher_clone_u8(&counter);
+        let mask = go_cipher_block_encrypt(b, c);
+        counter = __go_cipher_gcm_inc32(counter);
+        let n = total - off;
+        if n > 16 {
+            n = 16;
+        };
+        out = __go_cipher_xor_into(out, off, &src, off, &mask, 0, n);
+        off = off + n;
+    }
+    return GosCipherGCMCryptResult { out: out, counter: counter };
+}
+
+// gcmAuth: the 16-byte tag S XOR tagMask, where S = GHASH(H,
+// aad || ciphertext || lenBlock) and lenBlock is
+// be64(len(aad)*8) || be64(len(ciphertext)*8).
+fn __go_cipher_gcm_auth(h: &Vec<u8>, tag_mask: &Vec<u8>, ciphertext: &Vec<u8>, aad: &Vec<u8>) -> Vec<u8> {
+    let lb1 = __go_cipher_be64(len(aad) * 8);
+    let lb2 = __go_cipher_be64(len(ciphertext) * 8);
+    let buf = __go_cipher_clone_u8(aad);
+    buf = __go_cipher_append_u8(buf, ciphertext);
+    buf = __go_cipher_append_u8(buf, &lb1);
+    buf = __go_cipher_append_u8(buf, &lb2);
+    let s = __go_cipher_ghash(h, buf);
+    let tag = __go_cipher_xor_new(s, 0, tag_mask, 0, 16);
+    return tag;
+}
+
+// H = E(zeros16), the GHASH key.
+fn __go_cipher_gcm_h(b: &GosCipherBlock) -> Vec<u8> {
+    let zeros = __go_cipher_zeros_u8(16);
+    return go_cipher_block_encrypt(b, zeros);
+}
+
+// Constant-time comparison of the first n bytes (Go's
+// subtle.ConstantTimeCompare shape: length mismatch is
+// unequal). Used for the GCM tag check in Open.
+fn __go_cipher_const_time_equal(a: &Vec<u8>, b: &Vec<u8>, n: i64) -> bool {
+    if len(a) < n {
+        return false;
+    };
+    if len(b) < n {
+        return false;
+    };
+    let diff = 0;
+    let i = 0;
+    while i < n {
+        diff = diff | ((a[i] as i64) ^ (b[i] as i64));
+        i = i + 1;
+    }
+    return diff == 0;
+}
+
+// newGCMFallback, the constructor all NewGCM* variants go
+// through: tagSize must be 12..16 (error 900156), nonceSize
+// must be > 0 (error 900157), the block must be 128-bit
+// (error 900158). The gcmAble fast-path hook is not ported:
+// crypto/aes does not use it anymore, and the generic path
+// computes the same GCM function. The fips140only gates in
+// NewGCM / NewGCMWithNonceSize / NewGCMWithTagSize are not
+// ported (build-time switches, no SLA equivalent).
+fn __go_cipher_new_gcm_fallback(b: &GosCipherBlock, nonce_size: i64, tag_size: i64) -> GosCipherGCMResult {
+    if tag_size < GO_CIPHER_GCM_MINIMUM_TAG_SIZE || tag_size > GO_CIPHER_GCM_BLOCK_SIZE {
+        let g = GosCipherGCM { cipher: __go_cipher_empty_block(), nonce_size: 0, tag_size: 0 };
+        return GosCipherGCMResult { gcm: g, err: __go_cipher_err_tag_size() };
+    };
+    if nonce_size <= 0 {
+        let g = GosCipherGCM { cipher: __go_cipher_empty_block(), nonce_size: 0, tag_size: 0 };
+        return GosCipherGCMResult { gcm: g, err: __go_cipher_err_nonce_zero() };
+    };
+    if go_cipher_block_size(b) != GO_CIPHER_GCM_BLOCK_SIZE {
+        let g = GosCipherGCM { cipher: __go_cipher_empty_block(), nonce_size: 0, tag_size: 0 };
+        return GosCipherGCMResult { gcm: g, err: __go_cipher_err_128bit() };
+    };
+    let blk = __go_cipher_clone_block(b);
+    let g = GosCipherGCM { cipher: blk, nonce_size: nonce_size, tag_size: tag_size };
+    return GosCipherGCMResult { gcm: g, err: go_errors_nil() };
+}
+
+// NewGCM: standard 12-byte nonce, 16-byte tag.
+fn go_cipher_new_gcm(b: &GosCipherBlock) -> GosCipherGCMResult {
+    return __go_cipher_new_gcm_fallback(b, GO_CIPHER_GCM_STANDARD_NONCE_SIZE, GO_CIPHER_GCM_TAG_SIZE);
+}
+
+// NewGCMWithNonceSize.
+fn go_cipher_new_gcm_with_nonce_size(b: &GosCipherBlock, size: i64) -> GosCipherGCMResult {
+    return __go_cipher_new_gcm_fallback(b, size, GO_CIPHER_GCM_TAG_SIZE);
+}
+
+// NewGCMWithTagSize.
+fn go_cipher_new_gcm_with_tag_size(b: &GosCipherBlock, tag_size: i64) -> GosCipherGCMResult {
+    return __go_cipher_new_gcm_fallback(b, GO_CIPHER_GCM_STANDARD_NONCE_SIZE, tag_size);
+}
+
+// AEAD.NonceSize().
+fn go_cipher_gcm_nonce_size(g: &GosCipherGCM) -> i64 {
+    return g.nonce_size;
+}
+
+// AEAD.Overhead() -- the tag size.
+fn go_cipher_gcm_overhead(g: &GosCipherGCM) -> i64 {
+    return g.tag_size;
+}
+
+// AEAD.Seal: dst || ciphertext || tag. Panics 77524 (wrong
+// nonce length), 77525 (nonceSize == 0, unreachable via the
+// constructors), 77526 (message too large: len(pt) >
+// ((1<<32)-2)*16 = 68719476704). The tagMask is the
+// counter-crypt of a zero block under J0 (so the counter
+// advances to J0+1 before the plaintext crypt), exactly as
+// in Go's gcmFallback.Seal.
+fn go_cipher_gcm_seal(g: &GosCipherGCM, dst: Vec<u8>, nonce: Vec<u8>, plaintext: Vec<u8>, aad: Vec<u8>) -> Vec<u8> {
+    if len(nonce) != g.nonce_size {
+        panic(77524);
+    };
+    if g.nonce_size == 0 {
+        panic(77525);
+    };
+    if len(plaintext) > 68719476704 {
+        panic(77526);
+    };
+    let h = __go_cipher_gcm_h(&g.cipher);
+    let j0 = __go_cipher_derive_counter(&h, &nonce);
+    let zeros = __go_cipher_zeros_u8(16);
+    let tm = __go_cipher_gcm_counter_crypt(&g.cipher, zeros, j0);
+    let c1 = __go_cipher_clone_u8(&tm.counter);
+    let ct = __go_cipher_gcm_counter_crypt(&g.cipher, plaintext, c1);
+    let tag = __go_cipher_gcm_auth(&h, &tm.out, &ct.out, &aad);
+    let out = __go_cipher_append_u8(dst, &ct.out);
+    let t = __go_cipher_slice_u8(&tag, 0, g.tag_size);
+    let out2 = __go_cipher_append_u8(out, &t);
+    return out2;
+}
+
+// AEAD.Open: panics 77524 (wrong nonce length) / 77527
+// (tagSize < 12); too-short or too-long ciphertext returns
+// errOpen (target id 900155) with an empty result; a tag
+// mismatch returns errOpen with an empty result (the
+// plaintext is NOT released). The plaintext is decrypted
+// only after the tag verifies, as in Go.
+fn go_cipher_gcm_open(g: &GosCipherGCM, dst: Vec<u8>, nonce: Vec<u8>, ciphertext: Vec<u8>, aad: Vec<u8>) -> GosCipherGCMOpenResult {
+    if len(nonce) != g.nonce_size {
+        panic(77524);
+    };
+    if g.tag_size < GO_CIPHER_GCM_MINIMUM_TAG_SIZE {
+        panic(77527);
+    };
+    if len(ciphertext) < g.tag_size {
+        let out = Vec::new();
+        return GosCipherGCMOpenResult { text: out, err: __go_cipher_err_open() };
+    };
+    if len(ciphertext) > 68719476704 + g.tag_size {
+        let out = Vec::new();
+        return GosCipherGCMOpenResult { text: out, err: __go_cipher_err_open() };
+    };
+    let h = __go_cipher_gcm_h(&g.cipher);
+    let j0 = __go_cipher_derive_counter(&h, &nonce);
+    let zeros = __go_cipher_zeros_u8(16);
+    let tm = __go_cipher_gcm_counter_crypt(&g.cipher, zeros, j0);
+    let data_len = len(ciphertext) - g.tag_size;
+    let data = __go_cipher_slice_u8(&ciphertext, 0, data_len);
+    let tag = __go_cipher_slice_u8(&ciphertext, data_len, len(ciphertext));
+    let expected = __go_cipher_gcm_auth(&h, &tm.out, &data, &aad);
+    if !__go_cipher_const_time_equal(&expected, &tag, g.tag_size) {
+        let out = Vec::new();
+        return GosCipherGCMOpenResult { text: out, err: __go_cipher_err_open() };
+    };
+    let c1 = __go_cipher_clone_u8(&tm.counter);
+    let pt = __go_cipher_gcm_counter_crypt(&g.cipher, data, c1);
+    let out = __go_cipher_append_u8(dst, &pt.out);
+    return GosCipherGCMOpenResult { text: out, err: go_errors_nil() };
+}
+
+// ---------- GCM with random nonce ----------
+
+// NewGCMWithRandomNonce: requires an AES block (Go's
+// `cipher.(*aes.Block)` type assertion); error 900159
+// otherwise. The FIPS-140 internal gcm.New path is not
+// ported; the corpus GCM is the generic fallback, which
+// computes the same function.
+fn go_cipher_new_gcm_with_random_nonce(b: &GosCipherBlock) -> GosCipherGCMRandomNonceResult {
+    if b.kind != 0 {
+        let g = GosCipherGCMRandomNonce { gcm: GosCipherGCM { cipher: __go_cipher_empty_block(), nonce_size: 0, tag_size: 0 } };
+        return GosCipherGCMRandomNonceResult { gcm: g, err: __go_cipher_err_random_nonce_aes() };
+    };
+    let r = go_cipher_new_gcm(b);
+    if r.err != go_errors_nil() {
+        let g = GosCipherGCMRandomNonce { gcm: GosCipherGCM { cipher: __go_cipher_empty_block(), nonce_size: 0, tag_size: 0 } };
+        return GosCipherGCMRandomNonceResult { gcm: g, err: r.err };
+    };
+    let g = GosCipherGCMRandomNonce { gcm: r.gcm };
+    return GosCipherGCMRandomNonceResult { gcm: g, err: go_errors_nil() };
+}
+
+// gcmWithRandomNonce.NonceSize() is 0 (the nonce is
+// generated internally and prepended to the output).
+fn go_cipher_gcm_random_nonce_nonce_size(g: &GosCipherGCMRandomNonce) -> i64 {
+    return 0;
+}
+
+// gcmWithRandomNonce.Overhead() is 28 (12-byte nonce +
+// 16-byte tag).
+fn go_cipher_gcm_random_nonce_overhead(g: &GosCipherGCMRandomNonce) -> i64 {
+    return 28;
+}
+
+// gcmWithRandomNonce.Seal, with the nonce as an explicit
+// parameter: crypto/rand is not yet in the corpus, so the
+// frontend supplies 12 crypto/rand bytes. Panics 77529 if
+// the nonce is not 12 bytes (the corpus-only contract; Go
+// generates the nonce itself and never takes one). The wire
+// format is nonce || ciphertext || tag, identical to Go's
+// (the nonce is prepended, then the inner Seal appends
+// ciphertext || tag after it).
+fn go_cipher_gcm_random_nonce_seal_with_nonce(g: &GosCipherGCMRandomNonce, dst: Vec<u8>, nonce: Vec<u8>, plaintext: Vec<u8>, aad: Vec<u8>) -> Vec<u8> {
+    if len(nonce) != GO_CIPHER_GCM_STANDARD_NONCE_SIZE {
+        panic(77529);
+    };
+    let with_nonce = __go_cipher_append_u8(dst, &nonce);
+    return go_cipher_gcm_seal(&g.gcm, with_nonce, nonce, plaintext, aad);
+}
+
+// gcmWithRandomNonce.Open, mirroring Go exactly: a
+// non-empty nonce panics 77528; the nonce is split off the
+// front of the ciphertext (12 bytes) and the rest is opened
+// with the inner GCM. A ciphertext shorter than nonce +
+// tag (28 bytes) returns errOpen (900155) with an empty
+// result, as in Go.
+fn go_cipher_gcm_random_nonce_open(g: &GosCipherGCMRandomNonce, dst: Vec<u8>, nonce: Vec<u8>, ciphertext: Vec<u8>, aad: Vec<u8>) -> GosCipherGCMOpenResult {
+    if len(nonce) != 0 {
+        panic(77528);
+    };
+    if len(ciphertext) < GO_CIPHER_GCM_STANDARD_NONCE_SIZE + GO_CIPHER_GCM_TAG_SIZE {
+        let out = Vec::new();
+        return GosCipherGCMOpenResult { text: out, err: __go_cipher_err_open() };
+    };
+    let n = __go_cipher_slice_u8(&ciphertext, 0, GO_CIPHER_GCM_STANDARD_NONCE_SIZE);
+    let rest = __go_cipher_slice_u8(&ciphertext, GO_CIPHER_GCM_STANDARD_NONCE_SIZE, len(ciphertext));
+    return go_cipher_gcm_open(&g.gcm, dst, n, rest, aad);
+}
+
+// ---------- Error constructors ----------
+
+// errOpen: "cipher: message authentication failed"
+// (target id 900155).
+fn __go_cipher_err_open() -> ptr {
+    return go_errors_new_with_id(__go_cipher_msg_auth_failed(), 900155);
+}
+
+// GCM constructor: incorrect tag size (target id 900156).
+fn __go_cipher_err_tag_size() -> ptr {
+    return go_errors_new_with_id(__go_cipher_msg_tag_size(), 900156);
+}
+
+// GCM constructor: nonce zero length (target id 900157).
+fn __go_cipher_err_nonce_zero() -> ptr {
+    return go_errors_new_with_id(__go_cipher_msg_nonce_zero(), 900157);
+}
+
+// GCM constructor: requires 128-bit block cipher
+// (target id 900158).
+fn __go_cipher_err_128bit() -> ptr {
+    return go_errors_new_with_id(__go_cipher_msg_128bit(), 900158);
+}
+
+// NewGCMWithRandomNonce: requires aes.Block
+// (target id 900159).
+fn __go_cipher_err_random_nonce_aes() -> ptr {
+    return go_errors_new_with_id(__go_cipher_msg_random_nonce_aes(), 900159);
+}
+
+fn __go_cipher_msg_auth_failed() -> Vec<u8> {
+    let m = Vec::new();
+    m.push(99u8);
+    m.push(105u8);
+    m.push(112u8);
+    m.push(104u8);
+    m.push(101u8);
+    m.push(114u8);
+    m.push(58u8);
+    m.push(32u8);
+    m.push(109u8);
+    m.push(101u8);
+    m.push(115u8);
+    m.push(115u8);
+    m.push(97u8);
+    m.push(103u8);
+    m.push(101u8);
+    m.push(32u8);
+    m.push(97u8);
+    m.push(117u8);
+    m.push(116u8);
+    m.push(104u8);
+    m.push(101u8);
+    m.push(110u8);
+    m.push(116u8);
+    m.push(105u8);
+    m.push(99u8);
+    m.push(97u8);
+    m.push(116u8);
+    m.push(105u8);
+    m.push(111u8);
+    m.push(110u8);
+    m.push(32u8);
+    m.push(102u8);
+    m.push(97u8);
+    m.push(105u8);
+    m.push(108u8);
+    m.push(101u8);
+    m.push(100u8);
+    return m;
+}
+
+fn __go_cipher_msg_tag_size() -> Vec<u8> {
+    let m = Vec::new();
+    m.push(99u8);
+    m.push(105u8);
+    m.push(112u8);
+    m.push(104u8);
+    m.push(101u8);
+    m.push(114u8);
+    m.push(58u8);
+    m.push(32u8);
+    m.push(105u8);
+    m.push(110u8);
+    m.push(99u8);
+    m.push(111u8);
+    m.push(114u8);
+    m.push(114u8);
+    m.push(101u8);
+    m.push(99u8);
+    m.push(116u8);
+    m.push(32u8);
+    m.push(116u8);
+    m.push(97u8);
+    m.push(103u8);
+    m.push(32u8);
+    m.push(115u8);
+    m.push(105u8);
+    m.push(122u8);
+    m.push(101u8);
+    m.push(32u8);
+    m.push(103u8);
+    m.push(105u8);
+    m.push(118u8);
+    m.push(101u8);
+    m.push(110u8);
+    m.push(32u8);
+    m.push(116u8);
+    m.push(111u8);
+    m.push(32u8);
+    m.push(71u8);
+    m.push(67u8);
+    m.push(77u8);
+    return m;
+}
+
+fn __go_cipher_msg_nonce_zero() -> Vec<u8> {
+    let m = Vec::new();
+    m.push(99u8);
+    m.push(105u8);
+    m.push(112u8);
+    m.push(104u8);
+    m.push(101u8);
+    m.push(114u8);
+    m.push(58u8);
+    m.push(32u8);
+    m.push(116u8);
+    m.push(104u8);
+    m.push(101u8);
+    m.push(32u8);
+    m.push(110u8);
+    m.push(111u8);
+    m.push(110u8);
+    m.push(99u8);
+    m.push(101u8);
+    m.push(32u8);
+    m.push(99u8);
+    m.push(97u8);
+    m.push(110u8);
+    m.push(39u8);
+    m.push(116u8);
+    m.push(32u8);
+    m.push(104u8);
+    m.push(97u8);
+    m.push(118u8);
+    m.push(101u8);
+    m.push(32u8);
+    m.push(122u8);
+    m.push(101u8);
+    m.push(114u8);
+    m.push(111u8);
+    m.push(32u8);
+    m.push(108u8);
+    m.push(101u8);
+    m.push(110u8);
+    m.push(103u8);
+    m.push(116u8);
+    m.push(104u8);
+    return m;
+}
+
+fn __go_cipher_msg_128bit() -> Vec<u8> {
+    let m = Vec::new();
+    m.push(99u8);
+    m.push(105u8);
+    m.push(112u8);
+    m.push(104u8);
+    m.push(101u8);
+    m.push(114u8);
+    m.push(58u8);
+    m.push(32u8);
+    m.push(78u8);
+    m.push(101u8);
+    m.push(119u8);
+    m.push(71u8);
+    m.push(67u8);
+    m.push(77u8);
+    m.push(32u8);
+    m.push(114u8);
+    m.push(101u8);
+    m.push(113u8);
+    m.push(117u8);
+    m.push(105u8);
+    m.push(114u8);
+    m.push(101u8);
+    m.push(115u8);
+    m.push(32u8);
+    m.push(49u8);
+    m.push(50u8);
+    m.push(56u8);
+    m.push(45u8);
+    m.push(98u8);
+    m.push(105u8);
+    m.push(116u8);
+    m.push(32u8);
+    m.push(98u8);
+    m.push(108u8);
+    m.push(111u8);
+    m.push(99u8);
+    m.push(107u8);
+    m.push(32u8);
+    m.push(99u8);
+    m.push(105u8);
+    m.push(112u8);
+    m.push(104u8);
+    m.push(101u8);
+    m.push(114u8);
+    return m;
+}
+
+fn __go_cipher_msg_random_nonce_aes() -> Vec<u8> {
+    let m = Vec::new();
+    m.push(99u8);
+    m.push(105u8);
+    m.push(112u8);
+    m.push(104u8);
+    m.push(101u8);
+    m.push(114u8);
+    m.push(58u8);
+    m.push(32u8);
+    m.push(78u8);
+    m.push(101u8);
+    m.push(119u8);
+    m.push(71u8);
+    m.push(67u8);
+    m.push(77u8);
+    m.push(87u8);
+    m.push(105u8);
+    m.push(116u8);
+    m.push(104u8);
+    m.push(82u8);
+    m.push(97u8);
+    m.push(110u8);
+    m.push(100u8);
+    m.push(111u8);
+    m.push(109u8);
+    m.push(78u8);
+    m.push(111u8);
+    m.push(110u8);
+    m.push(99u8);
+    m.push(101u8);
+    m.push(32u8);
+    m.push(114u8);
+    m.push(101u8);
+    m.push(113u8);
+    m.push(117u8);
+    m.push(105u8);
+    m.push(114u8);
+    m.push(101u8);
+    m.push(115u8);
+    m.push(32u8);
+    m.push(97u8);
+    m.push(101u8);
+    m.push(115u8);
+    m.push(46u8);
+    m.push(66u8);
+    m.push(108u8);
+    m.push(111u8);
+    m.push(99u8);
+    m.push(107u8);
+    return m;
+}
+
+
+// ---------- Demos ----------
+
+// Byte equality for demo assertions (the go_bytes_equal
+// shape in bytes.sla, sibling in the splice).
+fn __go_cipher_demo_eq(a: &Vec<u8>, b: &Vec<u8>) -> bool {
+    if len(a) != len(b) {
+        return false;
+    };
+    let i = 0;
+    while i < len(a) {
+        if a[i] != b[i] {
+            return false;
+        };
+        i = i + 1;
+    }
+    return true;
+}
+
+// Modes demo: CBC-ENC (NIST block 1), CBC-DEC round-trip,
+// CTR, CFB-ENC, CFB-DEC round-trip, OFB, plus a
+// StreamWriter (CTR) / StreamReader (CTR) round-trip with
+// the EOF check. All vectors are Go-computed (box Go 1.27.2,
+// /tmp/govecs.go, key 2b7e151628aed2a6abf7158809cf4f3c, IV
+// 000102030405060708090a0b0c0d0e0f, pt the two FIPS-197
+// blocks). Returns false on the first mismatch.
+fn __go_cipher_demo_modes() -> bool {
+    let key = __go_cipher_v16(0x2b, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6, 0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf, 0x4f, 0x3c);
+    let kr = go_aes_new_cipher(key);
+    if kr.err != go_errors_nil() {
+        return false;
+    };
+    let blk = go_cipher_block_from_aes(&kr.block);
+    let iv = __go_cipher_v16(0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f);
+    let pt1 = __go_cipher_v16(0x6b, 0xc1, 0xbe, 0xe2, 0x2e, 0x40, 0x9f, 0x96, 0xe9, 0x3d, 0x7e, 0x11, 0x73, 0x93, 0x17, 0x2a);
+    let pt2 = __go_cipher_v16(0xae, 0x2d, 0x8a, 0x57, 0x1e, 0x03, 0xfb, 0x9c, 0x23, 0x50, 0xb7, 0x23, 0x12, 0xf2, 0xd5, 0xd7);
+    let pt = __go_cipher_append_u8(pt1, &pt2);
+    // CBC-ENC: 7649abac8119b246cee98e9b12e9197d +
+    //           4cfd88cddf2f2e7fa52d22b47113d174
+    let ivc = __go_cipher_clone_u8(&iv);
+    let cbc_e = go_cipher_new_cbc_encrypter(&blk, ivc);
+    let dst = __go_cipher_zeros_u8(32);
+    let p = __go_cipher_clone_u8(&pt);
+    let ct = go_cipher_cbc_encrypt_blocks(&cbc_e, dst, p);
+    let e1 = __go_cipher_v16(0x76, 0x49, 0xab, 0xac, 0x81, 0x19, 0xb2, 0x46, 0xce, 0xe9, 0x8e, 0x9b, 0x12, 0xe9, 0x19, 0x7d);
+    let e2 = __go_cipher_v16(0x4c, 0xfd, 0x88, 0xcd, 0xdf, 0x2f, 0x2e, 0x7f, 0xa5, 0x2d, 0x22, 0xb4, 0x71, 0x13, 0xd1, 0x74);
+    let exp = __go_cipher_append_u8(e1, &e2);
+    if !__go_cipher_demo_eq(&ct, &exp) {
+        return false;
+    };
+    // CBC-DEC round-trip.
+    let ivd = __go_cipher_clone_u8(&iv);
+    let cbc_d = go_cipher_new_cbc_decrypter(&blk, ivd);
+    let dst2 = __go_cipher_zeros_u8(32);
+    let c = __go_cipher_clone_u8(&ct);
+    let back = go_cipher_cbc_decrypt_blocks(&cbc_d, dst2, c);
+    if !__go_cipher_demo_eq(&back, &pt) {
+        return false;
+    };
+    // CTR: 3b3fd92eb72dad20333449f8e83cfb4a +
+    //      010c041999e06836f961fcc769057688
+    let ivt = __go_cipher_clone_u8(&iv);
+    let ctr = go_cipher_new_ctr(&blk, ivt);
+    let dst3 = __go_cipher_zeros_u8(32);
+    let p3 = __go_cipher_clone_u8(&pt);
+    let ct3 = go_cipher_stream_xor_key_stream(&ctr, dst3, p3);
+    let f1 = __go_cipher_v16(0x3b, 0x3f, 0xd9, 0x2e, 0xb7, 0x2d, 0xad, 0x20, 0x33, 0x34, 0x49, 0xf8, 0xe8, 0x3c, 0xfb, 0x4a);
+    let f2 = __go_cipher_v16(0x01, 0x0c, 0x04, 0x19, 0x99, 0xe0, 0x68, 0x36, 0xf9, 0x61, 0xfc, 0xc7, 0x69, 0x05, 0x76, 0x88);
+    let exp3 = __go_cipher_append_u8(f1, &f2);
+    if !__go_cipher_demo_eq(&ct3, &exp3) {
+        return false;
+    };
+    // CFB-ENC: 3b3fd92eb72dad20333449f8e83cfb4a +
+    //          c8a64537a0b3fe3f70041522c841be0d
+    let ivf = __go_cipher_clone_u8(&iv);
+    let cfb_e = go_cipher_new_cfb_encrypter(&blk, ivf);
+    let dst4 = __go_cipher_zeros_u8(32);
+    let p4 = __go_cipher_clone_u8(&pt);
+    let ct4 = go_cipher_stream_xor_key_stream(&cfb_e, dst4, p4);
+    let g1 = __go_cipher_v16(0x3b, 0x3f, 0xd9, 0x2e, 0xb7, 0x2d, 0xad, 0x20, 0x33, 0x34, 0x49, 0xf8, 0xe8, 0x3c, 0xfb, 0x4a);
+    let g2 = __go_cipher_v16(0xc8, 0xa6, 0x45, 0x37, 0xa0, 0xb3, 0xfe, 0x3f, 0x70, 0x04, 0x15, 0x22, 0xc8, 0x41, 0xbe, 0x0d);
+    let exp4 = __go_cipher_append_u8(g1, &g2);
+    if !__go_cipher_demo_eq(&ct4, &exp4) {
+        return false;
+    };
+    // CFB-DEC round-trip.
+    let ivfd = __go_cipher_clone_u8(&iv);
+    let cfb_d = go_cipher_new_cfb_decrypter(&blk, ivfd);
+    let dst5 = __go_cipher_zeros_u8(32);
+    let c4 = __go_cipher_clone_u8(&ct4);
+    let back4 = go_cipher_stream_xor_key_stream(&cfb_d, dst5, c4);
+    if !__go_cipher_demo_eq(&back4, &pt) {
+        return false;
+    };
+    // OFB: 3b3fd92eb72dad20333449f8e83cfb4a +
+    //      7789508d1691d80348db8a55921383a3
+    let ivo = __go_cipher_clone_u8(&iv);
+    let ofb = go_cipher_new_ofb(&blk, ivo);
+    let dst6 = __go_cipher_zeros_u8(32);
+    let p6 = __go_cipher_clone_u8(&pt);
+    let ct6 = go_cipher_stream_xor_key_stream(&ofb, dst6, p6);
+    let h1 = __go_cipher_v16(0x3b, 0x3f, 0xd9, 0x2e, 0xb7, 0x2d, 0xad, 0x20, 0x33, 0x34, 0x49, 0xf8, 0xe8, 0x3c, 0xfb, 0x4a);
+    let h2 = __go_cipher_v16(0x77, 0x89, 0x50, 0x8d, 0x16, 0x91, 0xd8, 0x03, 0x48, 0xdb, 0x8a, 0x55, 0x92, 0x13, 0x83, 0xa3);
+    let exp6 = __go_cipher_append_u8(h1, &h2);
+    if !__go_cipher_demo_eq(&ct6, &exp6) {
+        return false;
+    };
+    // StreamWriter (CTR) then StreamReader (CTR) round-trip.
+    let ivw = __go_cipher_clone_u8(&iv);
+    let ctr_w = go_cipher_new_ctr(&blk, ivw);
+    let w = go_cipher_new_stream_writer(ctr_w);
+    let pw = __go_cipher_clone_u8(&pt);
+    let wr = go_cipher_stream_writer_write(&w, pw);
+    if wr.n != 32 {
+        return false;
+    };
+    if wr.err != go_errors_nil() {
+        return false;
+    };
+    let ivr = __go_cipher_clone_u8(&iv);
+    let ctr_r = go_cipher_new_ctr(&blk, ivr);
+    let src = __go_cipher_clone_u8(&w.out);
+    let r = go_cipher_new_stream_reader(ctr_r, src);
+    let got = go_cipher_stream_reader_read(&r);
+    if got.err != go_errors_nil() {
+        return false;
+    };
+    if !__go_cipher_demo_eq(&got.v, &pt) {
+        return false;
+    };
+    let got2 = go_cipher_stream_reader_read(&r);
+    if go_errors_target_id(got2.err) != 900010 {
+        return false;
+    };
+    return true;
+}
+
+// GCM demo: GCM-EMPTY-TAG (NIST all-zero vector), GCM-SEAL,
+// GCM-OPEN round-trip, tampered-tag rejection (errOpen,
+// 900155), GCM12-SEAL (tagSize 12), GCM8-SEAL (nonceSize 8),
+// GCMWithRandomNonce round-trip with an explicit nonce
+// (wire format nonce || ct || tag), and the four constructor
+// error paths (900156/900157/900158/900159). All vectors are
+// Go-computed (box Go 1.27.2, /tmp/govecs.go + /tmp/govecs2.go,
+// zero key for every GCM vector -- the original program
+// builds the GCM block from the all-zero key). Returns false
+// on the first mismatch.
+fn __go_cipher_demo_gcm() -> bool {
+    let key = __go_cipher_zeros_u8(16);
+    let kr = go_aes_new_cipher(key);
+    if kr.err != go_errors_nil() {
+        return false;
+    };
+    let blk = go_cipher_block_from_aes(&kr.block);
+    let gr = go_cipher_new_gcm(&blk);
+    if gr.err != go_errors_nil() {
+        return false;
+    };
+    let pt = __go_cipher_v16(0x6b, 0xc1, 0xbe, 0xe2, 0x2e, 0x40, 0x9f, 0x96, 0xe9, 0x3d, 0x7e, 0x11, 0x73, 0x93, 0x17, 0x2a);
+    let a1 = __go_cipher_v16(0xfe, 0xed, 0xfa, 0xce, 0xde, 0xad, 0xbe, 0xef, 0xfe, 0xed, 0xfa, 0xce, 0xde, 0xad, 0xbe, 0xef);
+    let a2 = __go_cipher_v16(0xab, 0xad, 0xda, 0xd2, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00);
+    let a2s = __go_cipher_slice_u8(&a2, 0, 4);
+    let aad = __go_cipher_append_u8(a1, &a2s);
+    let nonce = __go_cipher_v16(0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x00, 0x00, 0x00, 0x00);
+    let nonce12 = __go_cipher_slice_u8(&nonce, 0, 12);
+    // GCM-EMPTY-TAG: 58e2fccefa7e3061367f1d57a4e7455a
+    let n0 = __go_cipher_zeros_u8(12);
+    let dst0 = Vec::new();
+    let e0 = Vec::new();
+    let a0 = Vec::new();
+    let sealed0 = go_cipher_gcm_seal(&gr.gcm, dst0, n0, e0, a0);
+    let tag0 = __go_cipher_v16(0x58, 0xe2, 0xfc, 0xce, 0xfa, 0x7e, 0x30, 0x61, 0x36, 0x7f, 0x1d, 0x57, 0xa4, 0xe7, 0x45, 0x5a);
+    if !__go_cipher_demo_eq(&sealed0, &tag0) {
+        return false;
+    };
+    // GCM-SEAL: 581ccd0e39c6b2b008cc244cc6765846 +
+    //           19aa65ced57631424261019557ade9ee
+    let dst1 = Vec::new();
+    let n1 = __go_cipher_clone_u8(&nonce12);
+    let p1 = __go_cipher_clone_u8(&pt);
+    let ad1 = __go_cipher_clone_u8(&aad);
+    let sealed = go_cipher_gcm_seal(&gr.gcm, dst1, n1, p1, ad1);
+    let s1 = __go_cipher_v16(0x58, 0x1c, 0xcd, 0x0e, 0x39, 0xc6, 0xb2, 0xb0, 0x08, 0xcc, 0x24, 0x4c, 0xc6, 0x76, 0x58, 0x46);
+    let s2 = __go_cipher_v16(0x19, 0xaa, 0x65, 0xce, 0xd5, 0x76, 0x31, 0x42, 0x42, 0x61, 0x01, 0x95, 0x57, 0xad, 0xe9, 0xee);
+    let exp = __go_cipher_append_u8(s1, &s2);
+    if !__go_cipher_demo_eq(&sealed, &exp) {
+        return false;
+    };
+    // GCM-OPEN round-trip.
+    let dst2 = Vec::new();
+    let n2 = __go_cipher_clone_u8(&nonce12);
+    let c2 = __go_cipher_clone_u8(&sealed);
+    let ad2 = __go_cipher_clone_u8(&aad);
+    let opened = go_cipher_gcm_open(&gr.gcm, dst2, n2, c2, ad2);
+    if opened.err != go_errors_nil() {
+        return false;
+    };
+    if !__go_cipher_demo_eq(&opened.text, &pt) {
+        return false;
+    };
+    // Tampered tag must fail with errOpen (900155).
+    let bad = __go_cipher_clone_u8(&sealed);
+    let last = len(bad) - 1;
+    bad[last] = ((bad[last] as i64) ^ 1) as u8;
+    let dst3 = Vec::new();
+    let n3 = __go_cipher_clone_u8(&nonce12);
+    let ad3 = __go_cipher_clone_u8(&aad);
+    let opened_bad = go_cipher_gcm_open(&gr.gcm, dst3, n3, bad, ad3);
+    if opened_bad.err == go_errors_nil() {
+        return false;
+    };
+    if go_errors_target_id(opened_bad.err) != 900155 {
+        return false;
+    };
+    // GCM12-SEAL (tagSize 12): 581ccd0e39c6b2b008cc244cc6765846 +
+    //                         19aa65ced576314242610195 (28 bytes)
+    let gr12 = go_cipher_new_gcm_with_tag_size(&blk, 12);
+    if gr12.err != go_errors_nil() {
+        return false;
+    };
+    let dst4 = Vec::new();
+    let n4 = __go_cipher_clone_u8(&nonce12);
+    let p4 = __go_cipher_clone_u8(&pt);
+    let ad4 = __go_cipher_clone_u8(&aad);
+    let sealed12 = go_cipher_gcm_seal(&gr12.gcm, dst4, n4, p4, ad4);
+    let t1 = __go_cipher_v16(0x58, 0x1c, 0xcd, 0x0e, 0x39, 0xc6, 0xb2, 0xb0, 0x08, 0xcc, 0x24, 0x4c, 0xc6, 0x76, 0x58, 0x46);
+    let t2 = __go_cipher_v16(0x19, 0xaa, 0x65, 0xce, 0xd5, 0x76, 0x31, 0x42, 0x42, 0x61, 0x01, 0x95, 0x00, 0x00, 0x00, 0x00);
+    let t2s = __go_cipher_slice_u8(&t2, 0, 12);
+    let exp12 = __go_cipher_append_u8(t1, &t2s);
+    if !__go_cipher_demo_eq(&sealed12, &exp12) {
+        return false;
+    };
+    // GCM8-SEAL (nonceSize 8, zero 8-byte nonce):
+    // 16b105a7ec58575f621b4be49d638bc3 +
+    // 9de3a60819bf283e09da7150fb0eecb3 (32 bytes)
+    let gr8 = go_cipher_new_gcm_with_nonce_size(&blk, 8);
+    if gr8.err != go_errors_nil() {
+        return false;
+    };
+    let n8 = __go_cipher_zeros_u8(8);
+    let dst5 = Vec::new();
+    let p5 = __go_cipher_clone_u8(&pt);
+    let ad5 = __go_cipher_clone_u8(&aad);
+    let sealed8 = go_cipher_gcm_seal(&gr8.gcm, dst5, n8, p5, ad5);
+    let u1 = __go_cipher_v16(0x16, 0xb1, 0x05, 0xa7, 0xec, 0x58, 0x57, 0x5f, 0x62, 0x1b, 0x4b, 0xe4, 0x9d, 0x63, 0x8b, 0xc3);
+    let u2 = __go_cipher_v16(0x9d, 0xe3, 0xa6, 0x08, 0x19, 0xbf, 0x28, 0x3e, 0x09, 0xda, 0x71, 0x50, 0xfb, 0x0e, 0xec, 0xb3);
+    let exp8 = __go_cipher_append_u8(u1, &u2);
+    if !__go_cipher_demo_eq(&sealed8, &exp8) {
+        return false;
+    };
+    // GCMWithRandomNonce: NonceSize 0, Overhead 28, and a
+    // round-trip with an explicit 12-byte nonce (wire format
+    // nonce || ct || tag, 44 bytes total).
+    let rr = go_cipher_new_gcm_with_random_nonce(&blk);
+    if rr.err != go_errors_nil() {
+        return false;
+    };
+    if go_cipher_gcm_random_nonce_nonce_size(&rr.gcm) != 0 {
+        return false;
+    };
+    if go_cipher_gcm_random_nonce_overhead(&rr.gcm) != 28 {
+        return false;
+    };
+    let dst6 = Vec::new();
+    let n6 = __go_cipher_clone_u8(&nonce12);
+    let p6 = __go_cipher_clone_u8(&pt);
+    let ad6 = __go_cipher_clone_u8(&aad);
+    let rsealed = go_cipher_gcm_random_nonce_seal_with_nonce(&rr.gcm, dst6, n6, p6, ad6);
+    if len(rsealed) != 44 {
+        return false;
+    };
+    let first = __go_cipher_slice_u8(&rsealed, 0, 12);
+    if !__go_cipher_demo_eq(&first, &nonce12) {
+        return false;
+    };
+    let rest = __go_cipher_slice_u8(&rsealed, 12, 44);
+    if !__go_cipher_demo_eq(&rest, &sealed) {
+        return false;
+    };
+    let dst7 = Vec::new();
+    let en7 = Vec::new();
+    let c7 = __go_cipher_clone_u8(&rsealed);
+    let ad7 = __go_cipher_clone_u8(&aad);
+    let ropened = go_cipher_gcm_random_nonce_open(&rr.gcm, dst7, en7, c7, ad7);
+    if ropened.err != go_errors_nil() {
+        return false;
+    };
+    if !__go_cipher_demo_eq(&ropened.text, &pt) {
+        return false;
+    };
+    // Constructor error paths (target ids).
+    let bad_tag = go_cipher_new_gcm_with_tag_size(&blk, 8);
+    if bad_tag.err == go_errors_nil() {
+        return false;
+    };
+    if go_errors_target_id(bad_tag.err) != 900156 {
+        return false;
+    };
+    let bad_nonce = go_cipher_new_gcm_with_nonce_size(&blk, 0);
+    if bad_nonce.err == go_errors_nil() {
+        return false;
+    };
+    if go_errors_target_id(bad_nonce.err) != 900157 {
+        return false;
+    };
+    let dummy = __go_cipher_empty_block();
+    let bad_block = go_cipher_new_gcm(&dummy);
+    if bad_block.err == go_errors_nil() {
+        return false;
+    };
+    if go_errors_target_id(bad_block.err) != 900158 {
+        return false;
+    };
+    let bad_rn = go_cipher_new_gcm_with_random_nonce(&dummy);
+    if bad_rn.err == go_errors_nil() {
+        return false;
+    };
+    if go_errors_target_id(bad_rn.err) != 900159 {
+        return false;
+    };
+    return true;
+}
