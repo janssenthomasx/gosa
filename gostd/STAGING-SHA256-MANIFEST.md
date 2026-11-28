@@ -51,6 +51,8 @@ ca86bb699f1e248717362db52386466e76efbbffc8e1da9f458efe155d301d00  gostd/crc32.sl
 eb4454dfe7dde06fc62c96b05ac12c511849f5ad5038585e9daa7c165817915f  gostd/crypto.sla
 d730d8fe69decc4cce863eca3a07f555f502b2d104a635ef2748ef830501bb8d  gostd/crypto_aes.sla
 27595f8239b840ec4269bb1facd1b4ed9e832864ae9d534e9575a7fb620b34d8  gostd/crypto_cipher.sla
+e303815053495b2a05c0b776de303f111013ed92087a4488fe96e321d216a785  gostd/crypto_des.sla
+e23295b58632208eda7f745740688fe7ffb013e1e80268a1d979fd1edcc03b9c  gostd/MANIFEST-crypto_des.md
 f0d516100ef81abfe43e39f1682f64fea1fef6e4d5be4a64ce86a1411f500f39  gostd/MANIFEST-crypto_cipher.md
 50fd76cfc65a6142c5c6559d5b0d2919e149c374e0e93ac483d9933d95355621  gostd/MANIFEST-crypto_aes.md
 724d0c7f30b4441c7631bc8563d834c0f43f637a5e3d9a8169e999b37f5995ed  gostd/MANIFEST-crypto.md
@@ -103,3 +105,4 @@ Updated 2026-11-29 ~03:1x CST per Muse relay 21647 (ring batch release; 21651: p
 Updated 2026-11-29 ~03:3x CST per Muse relay 21692 (crypto batch: DONE report + unified manifest on disk, release on Muse's three-condition check — old head 2c218ed2): added the 2 crypto files landing with this batch; the other 57 lines unchanged. Total 59 files. Pushed to gosa main in the same commit as the crypto files.
 Updated 2026-11-29 ~03:5x CST per Muse relay 21710/21712 (crypto batch release, same terms as ring): added the 2 crypto/aes files landing with this batch; the other 59 lines unchanged. Total 61 files. Pushed to gosa main in the same commit as the crypto/aes files.
 Updated 2026-11-29 ~04:5x CST per Muse relay 21748 (aes batch release, same terms as crypto): added the 2 crypto/cipher files landing with this batch; the other 61 lines unchanged. Total 63 files. Pushed to gosa main in the same commit as the crypto/cipher files.
+Updated 2026-11-29 ~05:3x CST per Muse relay 21891 (cipher batch release, same terms as crypto/aes): added the 2 crypto/des files landing with this batch; the other 63 lines unchanged. Total 65 files. Pushed to gosa main in the same commit as the crypto/des files.

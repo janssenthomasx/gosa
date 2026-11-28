@@ -1,0 +1,942 @@
+// crypto/des -- Go 1.27.2 crypto/des package ported to SLA.
+//
+// Oracle: Go 1.27.2 src/crypto/des (3 non-test files, 556
+// lines): cipher.go (165), block.go (249), const.go (142). The
+// census note is "纯分组密码" (pure block cipher) -- this package
+// IS the cipher: DES plus TripleDES (TDEA), in full.
+//
+// MODEL (same discipline as crypto.sla / crypto_aes.sla -- no
+// Interface type in SLA, so interfaces lower to value types +
+// named fns):
+//   - desCipher is GosDesBlock { subkeys, feistel_box }:
+//     subkeys is the 16 unpacked u64 subkeys (generateSubkeys);
+//     feistel_box is the 512-entry initFeistelBox table
+//     (Vec<i64>, u32 values), built once per NewCipher call.
+//     Go keeps it behind a sync.Once global; the corpus has no
+//     globals, so each block carries its own copy (built once,
+//     cloned for the three TripleDES sub-ciphers).
+//   - tripleDESCipher is GosDesTripleBlock { cipher1, cipher2,
+//     cipher3 } (three GosDesBlock values, Go's three desCipher
+//     fields).
+//   - cipher.Block is lowered the same way as in crypto_aes.sla:
+//     BlockSize / Encrypt / Decrypt are go_des_block_size /
+//     go_des_block_encrypt / go_des_block_decrypt (fresh-output
+//     form) plus the Go dst forms go_des_encrypt / go_des_decrypt
+//     (dst is returned, since SLA has no in-place slice writes
+//     through a borrowed Vec). The triple forms are
+//     go_des_triple_block_encrypt / go_des_triple_encrypt and
+//     the decrypt pair.
+//   - (value, error) returns use the io.sla / aes.sla shape: a
+//     struct with an `err: ptr` field, nil = go_errors_nil().
+//     On error the value is a dummy (empty subkeys/box) and err
+//     is non-nil; callers must check err first, as with
+//     GosAesCipherResult.
+//   - The fips140only.Enforced() gate in NewCipher /
+//     NewTripleDESCipher is NOT ported: it is a build/link-time
+//     switch with no SLA equivalent, and the corpus always takes
+//     the pure-Go algorithm path (same treatment as the
+//     boring/FIPS dispatch in crypto_aes.sla).
+//   - Overlap panics (alias.InexactOverlap) are NOT
+//     expressible: dst/src are distinct Vecs in the corpus, so
+//     the overlap check is omitted (same as crypto_cipher.sla).
+//   - expansionFunction (const.go) is defined but never used by
+//     block.go / cipher.go (the expansion is folded into the
+//     feistelBox); it is not ported. initialPermutation /
+//     finalPermutation are likewise not ported as tables: the
+//     bit-exchange permuteInitialBlock / permuteFinalBlock
+//     implementations (block.go) compute the same functions.
+//   - GosCipherBlock integration (cipher.Block kind 1) is NOT
+//     wired in this batch: go_cipher_block_encrypt /
+//     go_cipher_block_decrypt live in crypto_cipher.sla, which is
+//     already landed; wiring DES in means editing that file
+//     (plus its manifest entry) and is a separate follow-up.
+//     Until then the DES modes (CBC/CFB/CTR/OFB over DES) await
+//     that wiring; this package exposes the block itself.
+//
+// Codes: panics 77530-77537 LIVE (see below). Error target id
+// 900165 LIVE (KeySizeError); 900166-900169 reserved. Checked
+// corpus-wide free before claiming (staging + wave2 + wave1b,
+// 2026-11-29).
+//
+// Pointer discipline (probe probe_des_u64, rc=0 on the fresh
+// plugin): u64 hex literals above i64::MAX parse with the u64
+// suffix; u64 shifts are logical; Vec<u64> push/index/store;
+// struct with a Vec<u64> field; element-wise clone; variable
+// shift amounts; `&` binds LOOSER than `==` (write
+// `(bb & 1) == 1`); an `if` block used as a statement must end
+// with `};`; never end an if/else branch with a bare
+// value-returning call when the other branch ends with a
+// different type (bind it to a let); a stored fn is called
+// through a let binding; no tilde anywhere, not even in
+// comments; no at-extern lines; no e-notation floats.
+
+@import "sa_std/vec.sa";
+
+const GO_DES_BLOCK_SIZE: i64 = 8;
+
+// Panic codes LIVE in this file:
+//   77530 DES Encrypt input not full block
+//   77531 DES Encrypt output not full block
+//   77532 DES Decrypt input not full block
+//   77533 DES Decrypt output not full block
+//   77534 TripleDES Encrypt input not full block
+//   77535 TripleDES Encrypt output not full block
+//   77536 TripleDES Decrypt input not full block
+//   77537 TripleDES Decrypt output not full block
+// Error target ids LIVE in this file:
+//   900165 KeySizeError ("crypto/des: invalid key size N")
+// Reserved: 900166-900169.
+
+// ---------- Types ----------
+
+// desCipher (cipher.go): the 16 subkeys plus the feistel box
+// built by initFeistelBox. u32 halves / box entries are i64,
+// masked to 32 bits after every op that can exceed it (the
+// AES i64 discipline); the 64-bit block and subkeys are u64.
+struct GosDesBlock {
+    subkeys: Vec<u64>,
+    feistel_box: Vec<i64>,
+}
+
+// NewCipher / NewTripleDESCipher result (the aes.sla shape).
+struct GosDesCipherResult {
+    block: GosDesBlock,
+    err: ptr,
+}
+
+// tripleDESCipher (cipher.go): three DES ciphers (EDE).
+struct GosDesTripleBlock {
+    cipher1: GosDesBlock,
+    cipher2: GosDesBlock,
+    cipher3: GosDesBlock,
+}
+
+struct GosDesTripleCipherResult {
+    block: GosDesTripleBlock,
+    err: ptr,
+}
+
+// feistel returns two u32 halves.
+struct GosDesFeistelOut {
+    l: i64,
+    r: i64,
+}
+// ---------- Tables (const.go, generated verbatim from the oracle) ----------
+
+// permutationFunction (Go const.go): P-box applied in initFeistelBox.
+fn __go_des_permutation_function() -> Vec<u8> {
+    let t = Vec::new();
+    t.push(16u8); t.push(25u8); t.push(12u8); t.push(11u8); t.push(3u8); t.push(20u8); t.push(4u8); t.push(15u8);
+    t.push(31u8); t.push(17u8); t.push(9u8); t.push(6u8); t.push(27u8); t.push(14u8); t.push(1u8); t.push(22u8);
+    t.push(30u8); t.push(24u8); t.push(8u8); t.push(18u8); t.push(0u8); t.push(5u8); t.push(29u8); t.push(23u8);
+    t.push(13u8); t.push(19u8); t.push(2u8); t.push(26u8); t.push(10u8); t.push(21u8); t.push(28u8); t.push(7u8);
+    return t;
+}
+
+// permutedChoice1 (Go const.go): PC-1, selects 56 key bits.
+fn __go_des_permuted_choice1() -> Vec<u8> {
+    let t = Vec::new();
+    t.push(7u8); t.push(15u8); t.push(23u8); t.push(31u8); t.push(39u8); t.push(47u8); t.push(55u8); t.push(63u8);
+    t.push(6u8); t.push(14u8); t.push(22u8); t.push(30u8); t.push(38u8); t.push(46u8); t.push(54u8); t.push(62u8);
+    t.push(5u8); t.push(13u8); t.push(21u8); t.push(29u8); t.push(37u8); t.push(45u8); t.push(53u8); t.push(61u8);
+    t.push(4u8); t.push(12u8); t.push(20u8); t.push(28u8); t.push(1u8); t.push(9u8); t.push(17u8); t.push(25u8);
+    t.push(33u8); t.push(41u8); t.push(49u8); t.push(57u8); t.push(2u8); t.push(10u8); t.push(18u8); t.push(26u8);
+    t.push(34u8); t.push(42u8); t.push(50u8); t.push(58u8); t.push(3u8); t.push(11u8); t.push(19u8); t.push(27u8);
+    t.push(35u8); t.push(43u8); t.push(51u8); t.push(59u8); t.push(36u8); t.push(44u8); t.push(52u8); t.push(60u8);
+    return t;
+}
+
+// permutedChoice2 (Go const.go): PC-2, selects 48 subkey bits.
+fn __go_des_permuted_choice2() -> Vec<u8> {
+    let t = Vec::new();
+    t.push(42u8); t.push(39u8); t.push(45u8); t.push(32u8); t.push(55u8); t.push(51u8); t.push(53u8); t.push(28u8);
+    t.push(41u8); t.push(50u8); t.push(35u8); t.push(46u8); t.push(33u8); t.push(37u8); t.push(44u8); t.push(52u8);
+    t.push(30u8); t.push(48u8); t.push(40u8); t.push(49u8); t.push(29u8); t.push(36u8); t.push(43u8); t.push(54u8);
+    t.push(15u8); t.push(4u8); t.push(25u8); t.push(19u8); t.push(9u8); t.push(1u8); t.push(26u8); t.push(16u8);
+    t.push(5u8); t.push(11u8); t.push(23u8); t.push(8u8); t.push(12u8); t.push(7u8); t.push(17u8); t.push(0u8);
+    t.push(22u8); t.push(3u8); t.push(10u8); t.push(14u8); t.push(6u8); t.push(20u8); t.push(27u8); t.push(24u8);
+    return t;
+}
+
+// ksRotations (Go const.go): left-rotation schedule, 16 rounds.
+fn __go_des_ks_rotations() -> Vec<u8> {
+    let t = Vec::new();
+    t.push(1u8); t.push(1u8); t.push(2u8); t.push(2u8); t.push(2u8); t.push(2u8); t.push(2u8); t.push(2u8);
+    t.push(1u8); t.push(2u8); t.push(2u8); t.push(2u8); t.push(2u8); t.push(2u8); t.push(2u8); t.push(1u8);
+    return t;
+}
+
+// sBoxes (Go const.go): 8 S-boxes x 4 rows x 16 cols, flat order
+// s*64 + i*16 + j (the Go [8][4][16] nesting, row-major).
+fn __go_des_s_boxes() -> Vec<u8> {
+    let t = Vec::new();
+    t.push(14u8); t.push(4u8); t.push(13u8); t.push(1u8); t.push(2u8); t.push(15u8); t.push(11u8); t.push(8u8);
+    t.push(3u8); t.push(10u8); t.push(6u8); t.push(12u8); t.push(5u8); t.push(9u8); t.push(0u8); t.push(7u8);
+    t.push(0u8); t.push(15u8); t.push(7u8); t.push(4u8); t.push(14u8); t.push(2u8); t.push(13u8); t.push(1u8);
+    t.push(10u8); t.push(6u8); t.push(12u8); t.push(11u8); t.push(9u8); t.push(5u8); t.push(3u8); t.push(8u8);
+    t.push(4u8); t.push(1u8); t.push(14u8); t.push(8u8); t.push(13u8); t.push(6u8); t.push(2u8); t.push(11u8);
+    t.push(15u8); t.push(12u8); t.push(9u8); t.push(7u8); t.push(3u8); t.push(10u8); t.push(5u8); t.push(0u8);
+    t.push(15u8); t.push(12u8); t.push(8u8); t.push(2u8); t.push(4u8); t.push(9u8); t.push(1u8); t.push(7u8);
+    t.push(5u8); t.push(11u8); t.push(3u8); t.push(14u8); t.push(10u8); t.push(0u8); t.push(6u8); t.push(13u8);
+    t.push(15u8); t.push(1u8); t.push(8u8); t.push(14u8); t.push(6u8); t.push(11u8); t.push(3u8); t.push(4u8);
+    t.push(9u8); t.push(7u8); t.push(2u8); t.push(13u8); t.push(12u8); t.push(0u8); t.push(5u8); t.push(10u8);
+    t.push(3u8); t.push(13u8); t.push(4u8); t.push(7u8); t.push(15u8); t.push(2u8); t.push(8u8); t.push(14u8);
+    t.push(12u8); t.push(0u8); t.push(1u8); t.push(10u8); t.push(6u8); t.push(9u8); t.push(11u8); t.push(5u8);
+    t.push(0u8); t.push(14u8); t.push(7u8); t.push(11u8); t.push(10u8); t.push(4u8); t.push(13u8); t.push(1u8);
+    t.push(5u8); t.push(8u8); t.push(12u8); t.push(6u8); t.push(9u8); t.push(3u8); t.push(2u8); t.push(15u8);
+    t.push(13u8); t.push(8u8); t.push(10u8); t.push(1u8); t.push(3u8); t.push(15u8); t.push(4u8); t.push(2u8);
+    t.push(11u8); t.push(6u8); t.push(7u8); t.push(12u8); t.push(0u8); t.push(5u8); t.push(14u8); t.push(9u8);
+    t.push(10u8); t.push(0u8); t.push(9u8); t.push(14u8); t.push(6u8); t.push(3u8); t.push(15u8); t.push(5u8);
+    t.push(1u8); t.push(13u8); t.push(12u8); t.push(7u8); t.push(11u8); t.push(4u8); t.push(2u8); t.push(8u8);
+    t.push(13u8); t.push(7u8); t.push(0u8); t.push(9u8); t.push(3u8); t.push(4u8); t.push(6u8); t.push(10u8);
+    t.push(2u8); t.push(8u8); t.push(5u8); t.push(14u8); t.push(12u8); t.push(11u8); t.push(15u8); t.push(1u8);
+    t.push(13u8); t.push(6u8); t.push(4u8); t.push(9u8); t.push(8u8); t.push(15u8); t.push(3u8); t.push(0u8);
+    t.push(11u8); t.push(1u8); t.push(2u8); t.push(12u8); t.push(5u8); t.push(10u8); t.push(14u8); t.push(7u8);
+    t.push(1u8); t.push(10u8); t.push(13u8); t.push(0u8); t.push(6u8); t.push(9u8); t.push(8u8); t.push(7u8);
+    t.push(4u8); t.push(15u8); t.push(14u8); t.push(3u8); t.push(11u8); t.push(5u8); t.push(2u8); t.push(12u8);
+    t.push(7u8); t.push(13u8); t.push(14u8); t.push(3u8); t.push(0u8); t.push(6u8); t.push(9u8); t.push(10u8);
+    t.push(1u8); t.push(2u8); t.push(8u8); t.push(5u8); t.push(11u8); t.push(12u8); t.push(4u8); t.push(15u8);
+    t.push(13u8); t.push(8u8); t.push(11u8); t.push(5u8); t.push(6u8); t.push(15u8); t.push(0u8); t.push(3u8);
+    t.push(4u8); t.push(7u8); t.push(2u8); t.push(12u8); t.push(1u8); t.push(10u8); t.push(14u8); t.push(9u8);
+    t.push(10u8); t.push(6u8); t.push(9u8); t.push(0u8); t.push(12u8); t.push(11u8); t.push(7u8); t.push(13u8);
+    t.push(15u8); t.push(1u8); t.push(3u8); t.push(14u8); t.push(5u8); t.push(2u8); t.push(8u8); t.push(4u8);
+    t.push(3u8); t.push(15u8); t.push(0u8); t.push(6u8); t.push(10u8); t.push(1u8); t.push(13u8); t.push(8u8);
+    t.push(9u8); t.push(4u8); t.push(5u8); t.push(11u8); t.push(12u8); t.push(7u8); t.push(2u8); t.push(14u8);
+    t.push(2u8); t.push(12u8); t.push(4u8); t.push(1u8); t.push(7u8); t.push(10u8); t.push(11u8); t.push(6u8);
+    t.push(8u8); t.push(5u8); t.push(3u8); t.push(15u8); t.push(13u8); t.push(0u8); t.push(14u8); t.push(9u8);
+    t.push(14u8); t.push(11u8); t.push(2u8); t.push(12u8); t.push(4u8); t.push(7u8); t.push(13u8); t.push(1u8);
+    t.push(5u8); t.push(0u8); t.push(15u8); t.push(10u8); t.push(3u8); t.push(9u8); t.push(8u8); t.push(6u8);
+    t.push(4u8); t.push(2u8); t.push(1u8); t.push(11u8); t.push(10u8); t.push(13u8); t.push(7u8); t.push(8u8);
+    t.push(15u8); t.push(9u8); t.push(12u8); t.push(5u8); t.push(6u8); t.push(3u8); t.push(0u8); t.push(14u8);
+    t.push(11u8); t.push(8u8); t.push(12u8); t.push(7u8); t.push(1u8); t.push(14u8); t.push(2u8); t.push(13u8);
+    t.push(6u8); t.push(15u8); t.push(0u8); t.push(9u8); t.push(10u8); t.push(4u8); t.push(5u8); t.push(3u8);
+    t.push(12u8); t.push(1u8); t.push(10u8); t.push(15u8); t.push(9u8); t.push(2u8); t.push(6u8); t.push(8u8);
+    t.push(0u8); t.push(13u8); t.push(3u8); t.push(4u8); t.push(14u8); t.push(7u8); t.push(5u8); t.push(11u8);
+    t.push(10u8); t.push(15u8); t.push(4u8); t.push(2u8); t.push(7u8); t.push(12u8); t.push(9u8); t.push(5u8);
+    t.push(6u8); t.push(1u8); t.push(13u8); t.push(14u8); t.push(0u8); t.push(11u8); t.push(3u8); t.push(8u8);
+    t.push(9u8); t.push(14u8); t.push(15u8); t.push(5u8); t.push(2u8); t.push(8u8); t.push(12u8); t.push(3u8);
+    t.push(7u8); t.push(0u8); t.push(4u8); t.push(10u8); t.push(1u8); t.push(13u8); t.push(11u8); t.push(6u8);
+    t.push(4u8); t.push(3u8); t.push(2u8); t.push(12u8); t.push(9u8); t.push(5u8); t.push(15u8); t.push(10u8);
+    t.push(11u8); t.push(14u8); t.push(1u8); t.push(7u8); t.push(6u8); t.push(0u8); t.push(8u8); t.push(13u8);
+    t.push(4u8); t.push(11u8); t.push(2u8); t.push(14u8); t.push(15u8); t.push(0u8); t.push(8u8); t.push(13u8);
+    t.push(3u8); t.push(12u8); t.push(9u8); t.push(7u8); t.push(5u8); t.push(10u8); t.push(6u8); t.push(1u8);
+    t.push(13u8); t.push(0u8); t.push(11u8); t.push(7u8); t.push(4u8); t.push(9u8); t.push(1u8); t.push(10u8);
+    t.push(14u8); t.push(3u8); t.push(5u8); t.push(12u8); t.push(2u8); t.push(15u8); t.push(8u8); t.push(6u8);
+    t.push(1u8); t.push(4u8); t.push(11u8); t.push(13u8); t.push(12u8); t.push(3u8); t.push(7u8); t.push(14u8);
+    t.push(10u8); t.push(15u8); t.push(6u8); t.push(8u8); t.push(0u8); t.push(5u8); t.push(9u8); t.push(2u8);
+    t.push(6u8); t.push(11u8); t.push(13u8); t.push(8u8); t.push(1u8); t.push(4u8); t.push(10u8); t.push(7u8);
+    t.push(9u8); t.push(5u8); t.push(0u8); t.push(15u8); t.push(14u8); t.push(2u8); t.push(3u8); t.push(12u8);
+    t.push(13u8); t.push(2u8); t.push(8u8); t.push(4u8); t.push(6u8); t.push(15u8); t.push(11u8); t.push(1u8);
+    t.push(10u8); t.push(9u8); t.push(3u8); t.push(14u8); t.push(5u8); t.push(0u8); t.push(12u8); t.push(7u8);
+    t.push(1u8); t.push(15u8); t.push(13u8); t.push(8u8); t.push(10u8); t.push(3u8); t.push(7u8); t.push(4u8);
+    t.push(12u8); t.push(5u8); t.push(6u8); t.push(11u8); t.push(0u8); t.push(14u8); t.push(9u8); t.push(2u8);
+    t.push(7u8); t.push(11u8); t.push(4u8); t.push(1u8); t.push(9u8); t.push(12u8); t.push(14u8); t.push(2u8);
+    t.push(0u8); t.push(6u8); t.push(10u8); t.push(13u8); t.push(15u8); t.push(3u8); t.push(5u8); t.push(8u8);
+    t.push(2u8); t.push(1u8); t.push(14u8); t.push(7u8); t.push(4u8); t.push(10u8); t.push(8u8); t.push(13u8);
+    t.push(15u8); t.push(12u8); t.push(9u8); t.push(0u8); t.push(3u8); t.push(5u8); t.push(6u8); t.push(11u8);
+    return t;
+}
+
+// ---------- Core helpers ----------
+
+// n zero u8 bytes.
+fn __go_des_zeros_u8(n: i64) -> Vec<u8> {
+    let out = Vec::new();
+    let i = 0;
+    while i < n {
+        out.push(0u8);
+        i = i + 1;
+    }
+    return out;
+}
+
+// Element-wise clone of a Vec<u64> (Vec::push moves its
+// argument, so a fresh Vec is built and filled).
+fn __go_des_clone_u64(v: &Vec<u64>) -> Vec<u64> {
+    let out = Vec::new();
+    let i = 0;
+    while i < len(v) {
+        out.push(v[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+// Element-wise clone of a Vec<i64>.
+fn __go_des_clone_i64(v: &Vec<i64>) -> Vec<i64> {
+    let out = Vec::new();
+    let i = 0;
+    while i < len(v) {
+        out.push(v[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+// Big-endian u64 from 8 bytes at off (internal/byteorder
+// BEUint64; the probe shape).
+fn __go_des_be64(b: &Vec<u8>, off: i64) -> u64 {
+    let v = 0u64;
+    let i = 0;
+    while i < 8 {
+        v = (v << 8) | (b[off + i] as u64);
+        i = i + 1;
+    }
+    return v;
+}
+
+// Big-endian u64 into 8 bytes at off (internal/byteorder
+// BEPutUint64; index stores through a & borrow).
+fn __go_des_put_be64(b: &Vec<u8>, off: i64, v: u64) -> void {
+    let i = 0;
+    while i < 8 {
+        b[off + i] = ((v >> (56 - 8 * i)) & 0xffu64) as u8;
+        i = i + 1;
+    }
+    return;
+}
+
+// General-purpose bit permutation (block.go permuteBlock):
+// bit n of src moves to position len(perm)-1-position.
+// perm holds u8 bit positions; the loop counter is i64.
+fn __go_des_permute_block(src: u64, perm: &Vec<u8>) -> u64 {
+    let block = 0u64;
+    let n = len(perm);
+    let position = 0;
+    while position < n {
+        let sh = perm[position] as i64;
+        let bit = (src >> sh) & 1u64;
+        block = block | (bit << (n - 1 - position));
+        position = position + 1;
+    }
+    return block;
+}
+
+// permuteInitialBlock (block.go): the bit-exchange form of
+// initialPermutation. All constants are u64 literals.
+fn __go_des_permute_initial_block(block: u64) -> u64 {
+    let b1 = block >> 48;
+    let b2 = block << 48;
+    block = block ^ b1 ^ b2 ^ (b1 << 48) ^ (b2 >> 48);
+    let c1 = (block >> 32) & 0xff00ffu64;
+    let c2 = block & 0xff00ff00u64;
+    block = block ^ (c1 << 32) ^ c2 ^ (c1 << 8) ^ (c2 << 24);
+    let d1 = block & 0x0f0f00000f0f0000u64;
+    let d2 = block & 0x0000f0f00000f0f0u64;
+    block = block ^ d1 ^ d2 ^ (d1 >> 12) ^ (d2 << 12);
+    let e1 = block & 0x3300330033003300u64;
+    let e2 = block & 0x00cc00cc00cc00ccu64;
+    block = block ^ e1 ^ e2 ^ (e1 >> 6) ^ (e2 << 6);
+    let f1 = block & 0xaaaaaaaa55555555u64;
+    block = block ^ f1 ^ (f1 >> 33) ^ (f1 << 33);
+    return block;
+}
+
+// permuteFinalBlock (block.go): the same bit exchanges in
+// reverse order (the inverse of permuteInitialBlock).
+fn __go_des_permute_final_block(block: u64) -> u64 {
+    let f1 = block & 0xaaaaaaaa55555555u64;
+    block = block ^ f1 ^ (f1 >> 33) ^ (f1 << 33);
+    let e1 = block & 0x3300330033003300u64;
+    let e2 = block & 0x00cc00cc00cc00ccu64;
+    block = block ^ e1 ^ e2 ^ (e1 >> 6) ^ (e2 << 6);
+    let d1 = block & 0x0f0f00000f0f0000u64;
+    let d2 = block & 0x0000f0f00000f0f0u64;
+    block = block ^ d1 ^ d2 ^ (d1 >> 12) ^ (d2 << 12);
+    let c1 = (block >> 32) & 0xff00ffu64;
+    let c2 = block & 0xff00ff00u64;
+    block = block ^ (c1 << 32) ^ c2 ^ (c1 << 8) ^ (c2 << 24);
+    let b1 = block >> 48;
+    let b2 = block << 48;
+    block = block ^ b1 ^ b2 ^ (b1 << 48) ^ (b2 >> 48);
+    return block;
+}
+
+// initFeistelBox (block.go): feistelBox[s][16*i+j] holds the
+// P-box output of sBoxes[s][i][j] << 4*(7-s), rotated left by
+// 1 (the rotation is factored out of the feistel rounds).
+// Returned flat, index s*64 + t, u32 values as i64.
+fn __go_des_init_feistel_box() -> Vec<i64> {
+    let fb = Vec::new();
+    let i = 0;
+    while i < 512 {
+        fb.push(0);
+        i = i + 1;
+    }
+    let perm = __go_des_permutation_function();
+    let sboxes = __go_des_s_boxes();
+    let s = 0;
+    while s < 8 {
+        let ii = 0;
+        while ii < 4 {
+            let j = 0;
+            while j < 16 {
+                let f = (sboxes[s * 64 + ii * 16 + j] as u64) << (4 * (7 - s));
+                f = __go_des_permute_block(f, &perm);
+                let row = ((ii & 2) << 4) | (ii & 1);
+                let col = j << 1;
+                let t = row | col;
+                f = (f << 1) | (f >> 31);
+                fb[s * 64 + t] = (f & 0xffffffffu64) as i64;
+                j = j + 1;
+            }
+            ii = ii + 1;
+        }
+        s = s + 1;
+    }
+    return fb;
+}
+
+// ksRotate (block.go): 16 28-bit circular left shifts of in,
+// one per round. All arithmetic is i64, masked to 32 bits
+// after each shift (Go's uint32 truncation) and to 28 bits
+// at the store.
+fn __go_des_ks_rotate(input: i64) -> Vec<i64> {
+    let out = Vec::new();
+    let i = 0;
+    while i < 16 {
+        out.push(0);
+        i = i + 1;
+    }
+    let rot = __go_des_ks_rotations();
+    let last = input & 0xfffffff;
+    let i2 = 0;
+    while i2 < 16 {
+        let r = rot[i2] as i64;
+        let left = ((last << (4 + r)) & 0xffffffff) >> 4;
+        let right = ((last << 4) & 0xffffffff) >> (32 - r);
+        let v = (left | right) & 0xfffffff;
+        out[i2] = v;
+        last = v;
+        i2 = i2 + 1;
+    }
+    return out;
+}
+
+// unpack (block.go): expand a 48-bit input to 64 bits, each
+// 6-bit block padded with two zero bits at the top so the
+// 4-bit input blocks and 6-bit key blocks line up.
+fn __go_des_unpack(x: u64) -> u64 {
+    let o = 0u64;
+    o = o | (((x >> 6) & 0xffu64) << 0);
+    o = o | (((x >> 18) & 0xffu64) << 8);
+    o = o | (((x >> 30) & 0xffu64) << 16);
+    o = o | (((x >> 42) & 0xffu64) << 24);
+    o = o | ((x & 0xffu64) << 32);
+    o = o | (((x >> 12) & 0xffu64) << 40);
+    o = o | (((x >> 24) & 0xffu64) << 48);
+    o = o | (((x >> 36) & 0xffu64) << 56);
+    return o;
+}
+
+// generateSubkeys (block.go): PC-1, the 28-bit rotations,
+// PC-2, unpack. Returns the 16 subkeys.
+fn __go_des_generate_subkeys(key: Vec<u8>) -> Vec<u64> {
+    let k = __go_des_be64(&key, 0);
+    let pc1 = __go_des_permuted_choice1();
+    let pk = __go_des_permute_block(k, &pc1);
+    let left_rots = __go_des_ks_rotate((pk >> 28) as i64);
+    let right_rots = __go_des_ks_rotate((((pk << 4) & 0xffffffffu64) >> 4) as i64);
+    let pc2 = __go_des_permuted_choice2();
+    let subkeys = Vec::new();
+    let i = 0;
+    while i < 16 {
+        subkeys.push(0u64);
+        i = i + 1;
+    }
+    let i2 = 0;
+    while i2 < 16 {
+        let pc2in = ((left_rots[i2] as u64) << 28) | (right_rots[i2] as u64);
+        subkeys[i2] = __go_des_unpack(__go_des_permute_block(pc2in, &pc2));
+        i2 = i2 + 1;
+    }
+    return subkeys;
+}
+
+// feistel (block.go): two DES rounds on the (l, r) pair
+// under subkeys k0, k1. l/r are u32 as i64; the box is the
+// flat 512-entry feistelBox. Every intermediate that can
+// exceed 32 bits is masked (Go's uint32 truncation).
+fn __go_des_feistel(l: i64, r: i64, k0: u64, k1: u64, box: &Vec<i64>) -> GosDesFeistelOut {
+    let t = (r ^ ((k0 >> 32) as i64)) & 0xffffffff;
+    l = (l ^ box[7 * 64 + (t & 0x3f)] ^ box[5 * 64 + ((t >> 8) & 0x3f)] ^ box[3 * 64 + ((t >> 16) & 0x3f)] ^ box[1 * 64 + ((t >> 24) & 0x3f)]) & 0xffffffff;
+    let t2 = (((r << 28) | (r >> 4)) & 0xffffffff) ^ ((k0 & 0xffffffffu64) as i64);
+    l = (l ^ box[6 * 64 + (t2 & 0x3f)] ^ box[4 * 64 + ((t2 >> 8) & 0x3f)] ^ box[2 * 64 + ((t2 >> 16) & 0x3f)] ^ box[0 * 64 + ((t2 >> 24) & 0x3f)]) & 0xffffffff;
+    let t3 = (l ^ ((k1 >> 32) as i64)) & 0xffffffff;
+    r = (r ^ box[7 * 64 + (t3 & 0x3f)] ^ box[5 * 64 + ((t3 >> 8) & 0x3f)] ^ box[3 * 64 + ((t3 >> 16) & 0x3f)] ^ box[1 * 64 + ((t3 >> 24) & 0x3f)]) & 0xffffffff;
+    let t4 = (((l << 28) | (l >> 4)) & 0xffffffff) ^ ((k1 & 0xffffffffu64) as i64);
+    r = (r ^ box[6 * 64 + (t4 & 0x3f)] ^ box[4 * 64 + ((t4 >> 8) & 0x3f)] ^ box[2 * 64 + ((t4 >> 16) & 0x3f)] ^ box[0 * 64 + ((t4 >> 24) & 0x3f)]) & 0xffffffff;
+    return GosDesFeistelOut { l: l, r: r };
+}
+
+// cryptBlock (block.go): one DES block, encrypt (decrypt =
+// false) or decrypt (true, subkeys in reverse). The
+// rotate-by-1 at both ends is the rotation factored out of
+// the feistel rounds (see initFeistelBox).
+fn __go_des_crypt_block(subkeys: &Vec<u64>, box: &Vec<i64>, src: Vec<u8>, decrypt: bool) -> Vec<u8> {
+    let b = __go_des_permute_initial_block(__go_des_be64(&src, 0));
+    let left = ((b >> 32) & 0xffffffffu64) as i64;
+    let right = (b & 0xffffffffu64) as i64;
+    left = ((left << 1) | (left >> 31)) & 0xffffffff;
+    right = ((right << 1) | (right >> 31)) & 0xffffffff;
+    let i = 0;
+    if decrypt {
+        while i < 8 {
+            let out = __go_des_feistel(left, right, subkeys[15 - 2 * i], subkeys[15 - (2 * i + 1)], box);
+            left = out.l;
+            right = out.r;
+            i = i + 1;
+        }
+    } else {
+        while i < 8 {
+            let out = __go_des_feistel(left, right, subkeys[2 * i], subkeys[2 * i + 1], box);
+            left = out.l;
+            right = out.r;
+            i = i + 1;
+        }
+    };
+    left = ((left << 31) | (left >> 1)) & 0xffffffff;
+    right = ((right << 31) | (right >> 1)) & 0xffffffff;
+    let pre = ((right as u64) << 32) | (left as u64);
+    let out = __go_des_zeros_u8(8);
+    __go_des_put_be64(&out, 0, __go_des_permute_final_block(pre));
+    return out;
+}
+
+// One TripleDES stage: 8 feistel calls under one sub-cipher.
+// Forward runs (left, right) with subkeys in order; backward
+// runs (right, left) with subkeys reversed (Go's
+// tripleDESCipher Encrypt/Decrypt middle loops swap the
+// halves the same way).
+fn __go_des_triple_stage(left: i64, right: i64, c: &GosDesBlock, backward: bool) -> GosDesFeistelOut {
+    let i = 0;
+    if backward {
+        while i < 8 {
+            let out = __go_des_feistel(right, left, c.subkeys[15 - 2 * i], c.subkeys[15 - (2 * i + 1)], &c.feistel_box);
+            right = out.l;
+            left = out.r;
+            i = i + 1;
+        }
+    } else {
+        while i < 8 {
+            let out = __go_des_feistel(left, right, c.subkeys[2 * i], c.subkeys[2 * i + 1], &c.feistel_box);
+            left = out.l;
+            right = out.r;
+            i = i + 1;
+        }
+    };
+    return GosDesFeistelOut { l: left, r: right };
+}
+
+// TripleDES block (cipher.go tripleDESCipher Encrypt/Decrypt,
+// inlined there): EDE -- encrypt is cipher1 forward,
+// cipher2 backward, cipher3 forward; decrypt is cipher3
+// backward, cipher2 forward, cipher1 backward.
+fn __go_des_triple_crypt(b: &GosDesTripleBlock, src: Vec<u8>, decrypt: bool) -> Vec<u8> {
+    let blk = __go_des_permute_initial_block(__go_des_be64(&src, 0));
+    let left = ((blk >> 32) & 0xffffffffu64) as i64;
+    let right = (blk & 0xffffffffu64) as i64;
+    left = ((left << 1) | (left >> 31)) & 0xffffffff;
+    right = ((right << 1) | (right >> 31)) & 0xffffffff;
+    if decrypt {
+        let s1 = __go_des_triple_stage(left, right, &b.cipher3, true);
+        left = s1.l;
+        right = s1.r;
+        let s2 = __go_des_triple_stage(left, right, &b.cipher2, false);
+        left = s2.l;
+        right = s2.r;
+        let s3 = __go_des_triple_stage(left, right, &b.cipher1, true);
+        left = s3.l;
+        right = s3.r;
+    } else {
+        let s1 = __go_des_triple_stage(left, right, &b.cipher1, false);
+        left = s1.l;
+        right = s1.r;
+        let s2 = __go_des_triple_stage(left, right, &b.cipher2, true);
+        left = s2.l;
+        right = s2.r;
+        let s3 = __go_des_triple_stage(left, right, &b.cipher3, false);
+        left = s3.l;
+        right = s3.r;
+    };
+    left = ((left << 31) | (left >> 1)) & 0xffffffff;
+    right = ((right << 31) | (right >> 1)) & 0xffffffff;
+    let pre = ((right as u64) << 32) | (left as u64);
+    let out = __go_des_zeros_u8(8);
+    __go_des_put_be64(&out, 0, __go_des_permute_final_block(pre));
+    return out;
+}
+
+// ---------- Public API ----------
+
+fn go_des_block_size() -> i64 {
+    return GO_DES_BLOCK_SIZE;
+}
+
+// KeySizeError.Error (cipher.go): "crypto/des: invalid key
+// size " + Itoa(k).
+fn go_des_key_size_error_string(k: i64) -> Vec<u8> {
+    let m = Vec::new();
+    m.push(99u8);
+    m.push(114u8);
+    m.push(121u8);
+    m.push(112u8);
+    m.push(116u8);
+    m.push(111u8);
+    m.push(47u8);
+    m.push(100u8);
+    m.push(101u8);
+    m.push(115u8);
+    m.push(58u8);
+    m.push(32u8);
+    m.push(105u8);
+    m.push(110u8);
+    m.push(118u8);
+    m.push(97u8);
+    m.push(108u8);
+    m.push(105u8);
+    m.push(100u8);
+    m.push(32u8);
+    m.push(107u8);
+    m.push(101u8);
+    m.push(121u8);
+    m.push(32u8);
+    m.push(115u8);
+    m.push(105u8);
+    m.push(122u8);
+    m.push(101u8);
+    m.push(32u8);
+    let digits = go_strconv_itoa(k);
+    let i = 0;
+    while i < len(digits) {
+        m.push(digits[i]);
+        i = i + 1;
+    }
+    return m;
+}
+
+fn go_des_new_key_size_error(k: i64) -> ptr {
+    return go_errors_new_with_id(go_des_key_size_error_string(k), 900165);
+}
+
+// NewCipher (cipher.go): 8-byte key only, otherwise
+// KeySizeError (target id 900165). The fips140only gate is
+// not ported (see header).
+fn go_des_new_cipher(key: Vec<u8>) -> GosDesCipherResult {
+    if len(key) != 8 {
+        let empty = GosDesBlock { subkeys: Vec::new(), feistel_box: Vec::new() };
+        return GosDesCipherResult { block: empty, err: go_des_new_key_size_error(len(key)) };
+    };
+    let fb = __go_des_init_feistel_box();
+    let sk = __go_des_generate_subkeys(key);
+    let blk = GosDesBlock { subkeys: sk, feistel_box: fb };
+    return GosDesCipherResult { block: blk, err: go_errors_nil() };
+}
+
+// Block.Encrypt, fresh-output form: panics 77530 if
+// len(src) < 8.
+fn go_des_block_encrypt(b: &GosDesBlock, src: Vec<u8>) -> Vec<u8> {
+    if len(src) < 8 {
+        panic(77530);
+    };
+    return __go_des_crypt_block(&b.subkeys, &b.feistel_box, src, false);
+}
+
+// Block.Encrypt, Go dst form (dst is returned): panics 77530
+// input / 77531 output.
+fn go_des_encrypt(dst: Vec<u8>, src: Vec<u8>, b: &GosDesBlock) -> Vec<u8> {
+    if len(src) < 8 {
+        panic(77530);
+    };
+    if len(dst) < 8 {
+        panic(77531);
+    };
+    let ct = go_des_block_encrypt(b, src);
+    let i = 0;
+    while i < 8 {
+        dst[i] = ct[i];
+        i = i + 1;
+    }
+    return dst;
+}
+
+// Block.Decrypt, fresh-output form: panics 77532 if
+// len(src) < 8.
+fn go_des_block_decrypt(b: &GosDesBlock, src: Vec<u8>) -> Vec<u8> {
+    if len(src) < 8 {
+        panic(77532);
+    };
+    return __go_des_crypt_block(&b.subkeys, &b.feistel_box, src, true);
+}
+
+// Block.Decrypt, Go dst form (dst is returned): panics 77532
+// input / 77533 output.
+fn go_des_decrypt(dst: Vec<u8>, src: Vec<u8>, b: &GosDesBlock) -> Vec<u8> {
+    if len(src) < 8 {
+        panic(77532);
+    };
+    if len(dst) < 8 {
+        panic(77533);
+    };
+    let pt = go_des_block_decrypt(b, src);
+    let i = 0;
+    while i < 8 {
+        dst[i] = pt[i];
+        i = i + 1;
+    }
+    return dst;
+}
+
+// NewTripleDESCipher (cipher.go): 24-byte key only,
+// otherwise KeySizeError (target id 900165). The three
+// 8-byte sub-keys are split out of the 24-byte key; each
+// sub-cipher gets its own feistel-box clone.
+fn go_des_new_triple_cipher(key: Vec<u8>) -> GosDesTripleCipherResult {
+    if len(key) != 24 {
+        let e1 = GosDesBlock { subkeys: Vec::new(), feistel_box: Vec::new() };
+        let e2 = GosDesBlock { subkeys: Vec::new(), feistel_box: Vec::new() };
+        let e3 = GosDesBlock { subkeys: Vec::new(), feistel_box: Vec::new() };
+        let empty = GosDesTripleBlock { cipher1: e1, cipher2: e2, cipher3: e3 };
+        return GosDesTripleCipherResult { block: empty, err: go_des_new_key_size_error(len(key)) };
+    };
+    let k1 = Vec::new();
+    let k2 = Vec::new();
+    let k3 = Vec::new();
+    let i = 0;
+    while i < 8 {
+        k1.push(key[i]);
+        k2.push(key[8 + i]);
+        k3.push(key[16 + i]);
+        i = i + 1;
+    }
+    let fb = __go_des_init_feistel_box();
+    let c1 = GosDesBlock { subkeys: __go_des_generate_subkeys(k1), feistel_box: __go_des_clone_i64(&fb) };
+    let c2 = GosDesBlock { subkeys: __go_des_generate_subkeys(k2), feistel_box: __go_des_clone_i64(&fb) };
+    let c3 = GosDesBlock { subkeys: __go_des_generate_subkeys(k3), feistel_box: fb };
+    let blk = GosDesTripleBlock { cipher1: c1, cipher2: c2, cipher3: c3 };
+    return GosDesTripleCipherResult { block: blk, err: go_errors_nil() };
+}
+
+// TripleDES Encrypt, fresh-output form: panics 77534 if
+// len(src) < 8.
+fn go_des_triple_block_encrypt(b: &GosDesTripleBlock, src: Vec<u8>) -> Vec<u8> {
+    if len(src) < 8 {
+        panic(77534);
+    };
+    return __go_des_triple_crypt(b, src, false);
+}
+
+// TripleDES Encrypt, Go dst form (dst is returned): panics
+// 77534 input / 77535 output.
+fn go_des_triple_encrypt(dst: Vec<u8>, src: Vec<u8>, b: &GosDesTripleBlock) -> Vec<u8> {
+    if len(src) < 8 {
+        panic(77534);
+    };
+    if len(dst) < 8 {
+        panic(77535);
+    };
+    let ct = go_des_triple_block_encrypt(b, src);
+    let i = 0;
+    while i < 8 {
+        dst[i] = ct[i];
+        i = i + 1;
+    }
+    return dst;
+}
+
+// TripleDES Decrypt, fresh-output form: panics 77536 if
+// len(src) < 8.
+fn go_des_triple_block_decrypt(b: &GosDesTripleBlock, src: Vec<u8>) -> Vec<u8> {
+    if len(src) < 8 {
+        panic(77536);
+    };
+    return __go_des_triple_crypt(b, src, true);
+}
+
+// TripleDES Decrypt, Go dst form (dst is returned): panics
+// 77536 input / 77537 output.
+fn go_des_triple_decrypt(dst: Vec<u8>, src: Vec<u8>, b: &GosDesTripleBlock) -> Vec<u8> {
+    if len(src) < 8 {
+        panic(77536);
+    };
+    if len(dst) < 8 {
+        panic(77537);
+    };
+    let pt = go_des_triple_block_decrypt(b, src);
+    let i = 0;
+    while i < 8 {
+        dst[i] = pt[i];
+        i = i + 1;
+    }
+    return dst;
+}
+
+// ---------- Demos (check-verified only) ----------
+
+// DES: FIPS 46-3 example vector (key 133457799BBCDFF1,
+// plaintext 0123456789ABCDEF, ciphertext 85E813540F0AB405,
+// computed with Go 1.27.2 crypto/des on box 25027), the
+// all-zero vector (8CA64DE9C1B123A7), the Go dst form, and
+// the KeySizeError path.
+fn go_des_demo_des() -> bool {
+    if go_des_block_size() != 8 {
+        return false;
+    };
+    let key = Vec::new();
+    key.push(0x13u8);
+    key.push(0x34u8);
+    key.push(0x57u8);
+    key.push(0x79u8);
+    key.push(0x9bu8);
+    key.push(0xbcu8);
+    key.push(0xdfu8);
+    key.push(0xf1u8);
+    let pt = Vec::new();
+    pt.push(0x01u8);
+    pt.push(0x23u8);
+    pt.push(0x45u8);
+    pt.push(0x67u8);
+    pt.push(0x89u8);
+    pt.push(0xabu8);
+    pt.push(0xcdu8);
+    pt.push(0xefu8);
+    let r = go_des_new_cipher(key);
+    if r.err != go_errors_nil() {
+        return false;
+    };
+    let ct = go_des_block_encrypt(&r.block, pt);
+    let exp = Vec::new();
+    exp.push(0x85u8);
+    exp.push(0xe8u8);
+    exp.push(0x13u8);
+    exp.push(0x54u8);
+    exp.push(0x0fu8);
+    exp.push(0x0au8);
+    exp.push(0xb4u8);
+    exp.push(0x05u8);
+    if !go_bytes_equal(ct, exp) {
+        return false;
+    };
+    let back = go_des_block_decrypt(&r.block, ct);
+    if !go_bytes_equal(back, pt) {
+        return false;
+    };
+    // Go dst form: Encrypt(dst, src) returns dst.
+    let dst = __go_des_zeros_u8(8);
+    let dst2 = go_des_encrypt(dst, pt, &r.block);
+    if !go_bytes_equal(dst2, exp) {
+        return false;
+    };
+    // All-zero key / plaintext vector.
+    let zr = go_des_new_cipher(__go_des_zeros_u8(8));
+    if zr.err != go_errors_nil() {
+        return false;
+    };
+    let zct = go_des_block_encrypt(&zr.block, __go_des_zeros_u8(8));
+    let zexp = Vec::new();
+    zexp.push(0x8cu8);
+    zexp.push(0xa6u8);
+    zexp.push(0x4du8);
+    zexp.push(0xe9u8);
+    zexp.push(0xc1u8);
+    zexp.push(0xb1u8);
+    zexp.push(0x23u8);
+    zexp.push(0xa7u8);
+    if !go_bytes_equal(zct, zexp) {
+        return false;
+    };
+    // KeySizeError: 7-byte key.
+    let bad = go_des_new_cipher(__go_des_zeros_u8(7));
+    if bad.err == go_errors_nil() {
+        return false;
+    };
+    if go_errors_target_id(bad.err) != 900165 {
+        return false;
+    };
+    if len(go_des_key_size_error_string(7)) != 30 {
+        return false;
+    };
+    return true;
+}
+
+// TripleDES: EDE vector (key 0123456789ABCDEF +
+// 23456789ABCDEF01 + 456789ABCDEF0123, plaintext
+// 0123456789ABCDEF, ciphertext F2AFD84EE809E2B5,
+// computed with Go 1.27.2 crypto/des on box 25027),
+// decrypt round-trip, the Go dst form, and the
+// KeySizeError path (23-byte key).
+fn go_des_demo_triple_des() -> bool {
+    let key = Vec::new();
+    key.push(0x01u8);
+    key.push(0x23u8);
+    key.push(0x45u8);
+    key.push(0x67u8);
+    key.push(0x89u8);
+    key.push(0xabu8);
+    key.push(0xcdu8);
+    key.push(0xefu8);
+    key.push(0x23u8);
+    key.push(0x45u8);
+    key.push(0x67u8);
+    key.push(0x89u8);
+    key.push(0xabu8);
+    key.push(0xcdu8);
+    key.push(0xefu8);
+    key.push(0x01u8);
+    key.push(0x45u8);
+    key.push(0x67u8);
+    key.push(0x89u8);
+    key.push(0xabu8);
+    key.push(0xcdu8);
+    key.push(0xefu8);
+    key.push(0x01u8);
+    key.push(0x23u8);
+    let pt = Vec::new();
+    pt.push(0x01u8);
+    pt.push(0x23u8);
+    pt.push(0x45u8);
+    pt.push(0x67u8);
+    pt.push(0x89u8);
+    pt.push(0xabu8);
+    pt.push(0xcdu8);
+    pt.push(0xefu8);
+    let r = go_des_new_triple_cipher(key);
+    if r.err != go_errors_nil() {
+        return false;
+    };
+    let ct = go_des_triple_block_encrypt(&r.block, pt);
+    let exp = Vec::new();
+    exp.push(0xf2u8);
+    exp.push(0xafu8);
+    exp.push(0xd8u8);
+    exp.push(0x4eu8);
+    exp.push(0xe8u8);
+    exp.push(0x09u8);
+    exp.push(0xe2u8);
+    exp.push(0xb5u8);
+    if !go_bytes_equal(ct, exp) {
+        return false;
+    };
+    let back = go_des_triple_block_decrypt(&r.block, ct);
+    if !go_bytes_equal(back, pt) {
+        return false;
+    };
+    // Go dst form: Encrypt(dst, src) returns dst.
+    let dst = __go_des_zeros_u8(8);
+    let dst2 = go_des_triple_encrypt(dst, pt, &r.block);
+    if !go_bytes_equal(dst2, exp) {
+        return false;
+    };
+    // KeySizeError: 23-byte key.
+    let bad = go_des_new_triple_cipher(__go_des_zeros_u8(23));
+    if bad.err == go_errors_nil() {
+        return false;
+    };
+    if go_errors_target_id(bad.err) != 900165 {
+        return false;
+    };
+    if len(go_des_key_size_error_string(23)) != 31 {
+        return false;
+    };
+    return true;
+}
