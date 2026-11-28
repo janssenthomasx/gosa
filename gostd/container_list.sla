@@ -1,0 +1,661 @@
+// container/list -- Go 1.27.2 container/list ported to SLA.
+//
+// Oracle: Go 1.27.2 src/container/list/list.go (235 lines, one
+// non-test file). Full surface: Element{Next, Prev} and
+// List{Init, New, Len, Front, Back, Remove, PushFront, PushBack,
+// InsertBefore, InsertAfter, MoveToFront, MoveToBack, MoveBefore,
+// MoveAfter, PushBackList, PushFrontList} plus the internal
+// lazyInit/insert/insertValue/remove/move. Values are GosVal
+// (fmt.sla), the corpus `any`.
+//
+// Pointer discipline (proven by probes probe_list_*.sla, all
+// rc=0 on the fresh 603232ac plugin, and by context.sla):
+//   - Nodes and lists are heap-allocated with Box::new +
+//     Box::into_raw; nil is `0 as *T`; `(*p).field` reads and
+//     writes work on typed `*T`; pointer `==`/`!=` works and
+//     does not consume its operands.
+//   - A FIELD STORE moves the RHS pointer value: after
+//     `(*x).f = p`, the local `p` is dead (context.sla:552-560
+//     says so in so many words). A fn argument, by contrast,
+//     is a borrow: the caller's copy survives the call, and a
+//     callee may `return` its pointer param to manufacture a
+//     fresh copy. A struct-literal field likewise does not
+//     consume the local.
+//   - So every link store in this file goes through a setter
+//     helper (__go_list_set_next / _prev / _list): the store
+//     consumes the setter's param copy, the caller's pointer
+//     stays live, and the same address can be stored into two
+//     fields (the doubly-linked ring needs exactly that).
+//   - A `let` binding of a pointer field moves it out of the
+//     field; wherever the field must keep its value, this file
+//     stores it back (directly, or through a setter) before
+//     returning. The one exception is a field the operation
+//     overwrites anyway (insert/remove/move), where the
+//     move-out is immediately followed by the correct store.
+//   - `let mut x = <struct literal>` does NOT parse; the
+//     corpus idiom is plain `let g = ...; g.tag = ...;`
+//     (fmt.sla go_val_bool/go_val_int). Loop counters use
+//     plain `let i = 0;` plus `i = i + 1;` (heap.sla idiom).
+//   - An `if` block used as a statement ends with `};`.
+//   - No tilde anywhere (not even in comments); no at-extern
+//     lines; no e-notation floats.
+//
+// Divergence (documented, Go-faithful otherwise): Go's List
+// holds its sentinel root as a VALUE field; here the root is
+// a heap-allocated *GosListElement and the list handle is a
+// *GosList, so go_list_new() allocates both. go_list_init(l)
+// repairs a nil root (a list built by hand with a zero root);
+// every other method assumes a list from New/Init, as Go's
+// methods assume lazyInit has run. The sentinel's `list`
+// stays nil, exactly as in Go.
+//
+// Value semantics: element values are GosVal. Returning a
+// whole GosVal moves it out of the element (context.sla:870
+// precedent: `return (*n).val;`), so go_list_remove moves
+// the detached element's value out and returns it, and
+// readers take Copy scalars directly, e.g. `(*e).value.i`.
+// PushBackList/PushFrontList deep-copy each value with
+// __go_list_copy_val (the source list is untouched: passing
+// `(*e).value` as an argument does not move it out, probe 6).
+//
+// Codes: panics 77500-77503 RESERVED (none live -- Go's
+// list.go has no panic); error target ids 900135-900139
+// RESERVED (none live). Checked corpus-wide free before
+// claiming (staging + wave2, 2026-11-29).
+
+@import "sa_std/vec.sa";
+
+struct GosListElement {
+    next: *GosListElement,
+    prev: *GosListElement,
+    list: *GosList,
+    value: GosVal,
+}
+
+struct GosList {
+    root: *GosListElement,
+    len: i64,
+}
+
+// ---------- nil pointers ----------
+
+fn __go_list_nil_element() -> *GosListElement {
+    return 0 as *GosListElement;
+}
+
+fn __go_list_nil_list() -> *GosList {
+    return 0 as *GosList;
+}
+
+// ---------- link setters ----------
+// Each store consumes only the setter's param copy, so the
+// caller's pointer stays live for the next link (see header).
+
+fn __go_list_set_next(e: *GosListElement, next: *GosListElement) -> void {
+    (*e).next = next;
+    return;
+}
+
+fn __go_list_set_prev(e: *GosListElement, prev: *GosListElement) -> void {
+    (*e).prev = prev;
+    return;
+}
+
+fn __go_list_set_list(e: *GosListElement, l: *GosList) -> void {
+    (*e).list = l;
+    return;
+}
+
+// ---------- allocation ----------
+
+fn __go_list_new_element(v: GosVal) -> *GosListElement {
+    let e = Box::new(GosListElement { next: __go_list_nil_element(), prev: __go_list_nil_element(), list: __go_list_nil_list(), value: v });
+    return Box::into_raw(e);
+}
+
+fn __go_list_alloc_sentinel() -> *GosListElement {
+    let e = Box::new(GosListElement { next: __go_list_nil_element(), prev: __go_list_nil_element(), list: __go_list_nil_list(), value: go_val_nil() });
+    return Box::into_raw(e);
+}
+
+// ---------- value deep copy (PushBackList / PushFrontList) ----------
+
+fn __go_list_copy_bytes(src: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = Vec::new();
+    let i = 0;
+    while i < len(src) {
+        out.push(src[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn __go_list_copy_val_items(src: Vec<GosVal>) -> Vec<GosVal> {
+    let out: Vec<GosVal> = Vec::new();
+    let i = 0;
+    while i < len(src) {
+        let v = src[i];
+        out.push(__go_list_copy_val(v));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn __go_list_copy_names(src: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = Vec::new();
+    let i = 0;
+    while i < len(src) {
+        out.push(__go_list_copy_bytes(src[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn __go_list_copy_val(v: GosVal) -> GosVal {
+    let out = go_val_nil();
+    out.tag = v.tag;
+    out.i = v.i;
+    out.u = v.u;
+    out.f = v.f;
+    out.s = __go_list_copy_bytes(v.s);
+    out.items = __go_list_copy_val_items(v.items);
+    out.names = __go_list_copy_names(v.names);
+    out.err = v.err;
+    return out;
+}
+
+// ---------- ring internals (Go: insert, insertValue, remove, move) ----------
+
+// Go: e.prev = at; e.next = at.next; at.next = e; at.next.prev = e;
+// l.len++.
+fn __go_list_insert(l: *GosList, e: *GosListElement, at: *GosListElement) -> void {
+    let at_next = (*at).next;
+    __go_list_set_prev(e, at);
+    __go_list_set_next(e, at_next);
+    __go_list_set_next(at, e);
+    __go_list_set_prev(at_next, e);
+    __go_list_set_list(e, l);
+    (*l).len = (*l).len + 1;
+    return;
+}
+
+fn __go_list_insert_value(l: *GosList, v: GosVal, at: *GosListElement) -> *GosListElement {
+    let e = __go_list_new_element(v);
+    __go_list_insert(l, e, at);
+    return e;
+}
+
+// Go: e.prev.next = e.next; e.next.prev = e.prev;
+// e.next = nil; e.prev = nil; e.list = nil; l.len--.
+// Returns e (still holding its value; the public Remove
+// moves the value out of the returned element).
+fn __go_list_remove(l: *GosList, e: *GosListElement) -> *GosListElement {
+    let e_prev = (*e).prev;
+    let e_next = (*e).next;
+    __go_list_set_next(e_prev, e_next);
+    __go_list_set_prev(e_next, e_prev);
+    (*e).next = __go_list_nil_element();
+    (*e).prev = __go_list_nil_element();
+    (*e).list = __go_list_nil_list();
+    (*l).len = (*l).len - 1;
+    return e;
+}
+
+// Go: if e == at { return }; l.remove(e); l.insert(e, at).
+fn __go_list_move(e: *GosListElement, at: *GosListElement) -> void {
+    if e == at {
+        return;
+    };
+    let l = (*e).list;
+    let e_prev = (*e).prev;
+    let e_next = (*e).next;
+    __go_list_set_next(e_prev, e_next);
+    __go_list_set_prev(e_next, e_prev);
+    __go_list_insert(l, e, at);
+    return;
+}
+
+// ---------- List: construction ----------
+
+// Go: func New() *List { return new(List).Init() }.
+// Allocates the list and its self-linked sentinel root.
+fn go_list_new() -> *GosList {
+    let s = __go_list_alloc_sentinel();
+    __go_list_set_next(s, s);
+    __go_list_set_prev(s, s);
+    let lb = Box::new(GosList { root: s, len: 0 });
+    return Box::into_raw(lb);
+}
+
+// Go: func (l *List) Init() *List { l.root.next = &l.root;
+// l.root.prev = &l.root; l.len = 0; return l }.
+// Here the root is a pointer: a nil root is replaced with a
+// fresh self-linked sentinel; a live root is kept (stored
+// back after the nil check, which moves it out).
+fn go_list_init(l: *GosList) -> *GosList {
+    let r = (*l).root;
+    if r == __go_list_nil_element() {
+        let s = __go_list_alloc_sentinel();
+        __go_list_set_next(s, s);
+        __go_list_set_prev(s, s);
+        (*l).root = s;
+        (*l).len = 0;
+        return l;
+    };
+    (*l).root = r;
+    (*l).len = 0;
+    return l;
+}
+
+// ---------- List: accessors ----------
+
+fn go_list_len(l: *GosList) -> i64 {
+    return (*l).len;
+}
+
+// Go: if l.len == 0 { return nil }; return l.root.next.
+fn go_list_front(l: *GosList) -> *GosListElement {
+    if (*l).len == 0 {
+        return __go_list_nil_element();
+    };
+    let r = (*l).root;
+    let f = (*r).next;
+    __go_list_set_next(r, f);
+    (*l).root = r;
+    return f;
+}
+
+// Go: if l.len == 0 { return nil }; return l.root.prev.
+fn go_list_back(l: *GosList) -> *GosListElement {
+    if (*l).len == 0 {
+        return __go_list_nil_element();
+    };
+    let r = (*l).root;
+    let b = (*r).prev;
+    __go_list_set_prev(r, b);
+    (*l).root = r;
+    return b;
+}
+
+// ---------- Element: neighbours ----------
+
+// Go: if p := e.next; e.list != nil && p != &e.list.root {
+// return p }; return nil.
+fn go_list_element_next(e: *GosListElement) -> *GosListElement {
+    let l = (*e).list;
+    if l == __go_list_nil_list() {
+        __go_list_set_list(e, l);
+        return __go_list_nil_element();
+    };
+    let p = (*e).next;
+    let r = (*l).root;
+    if p == r {
+        __go_list_set_next(e, p);
+        (*l).root = r;
+        __go_list_set_list(e, l);
+        return __go_list_nil_element();
+    };
+    __go_list_set_next(e, p);
+    (*l).root = r;
+    __go_list_set_list(e, l);
+    return p;
+}
+
+// Go: if p := e.prev; e.list != nil && p != &e.list.root {
+// return p }; return nil.
+fn go_list_element_prev(e: *GosListElement) -> *GosListElement {
+    let l = (*e).list;
+    if l == __go_list_nil_list() {
+        __go_list_set_list(e, l);
+        return __go_list_nil_element();
+    };
+    let p = (*e).prev;
+    let r = (*l).root;
+    if p == r {
+        __go_list_set_prev(e, p);
+        (*l).root = r;
+        __go_list_set_list(e, l);
+        return __go_list_nil_element();
+    };
+    __go_list_set_prev(e, p);
+    (*l).root = r;
+    __go_list_set_list(e, l);
+    return p;
+}
+
+// ---------- List: insertion ----------
+
+// Go: return l.insertValue(v, l.root.next) -- i.e. insert
+// after the root, the new front. (Root is read out and
+// stored back; insert rewrites root.next itself.)
+fn go_list_push_front(l: *GosList, v: GosVal) -> *GosListElement {
+    let r = (*l).root;
+    let e = __go_list_insert_value(l, v, r);
+    (*l).root = r;
+    return e;
+}
+
+// Go: return l.insertValue(v, l.root.prev) -- insert after
+// the back element. (Root.prev is rewritten by insert to
+// the new element, so no separate restore is needed.)
+fn go_list_push_back(l: *GosList, v: GosVal) -> *GosListElement {
+    let r = (*l).root;
+    let b = (*r).prev;
+    let e = __go_list_insert_value(l, v, b);
+    (*l).root = r;
+    return e;
+}
+
+// Go: if mark.list != l { return nil };
+// return l.insertValue(v, mark.prev).
+fn go_list_insert_before(l: *GosList, v: GosVal, mark: *GosListElement) -> *GosListElement {
+    let ml = (*mark).list;
+    if ml != l {
+        __go_list_set_list(mark, ml);
+        return __go_list_nil_element();
+    };
+    __go_list_set_list(mark, ml);
+    let mp = (*mark).prev;
+    return __go_list_insert_value(l, v, mp);
+}
+
+// Go: if mark.list != l { return nil };
+// return l.insertValue(v, mark).
+fn go_list_insert_after(l: *GosList, v: GosVal, mark: *GosListElement) -> *GosListElement {
+    let ml = (*mark).list;
+    if ml != l {
+        __go_list_set_list(mark, ml);
+        return __go_list_nil_element();
+    };
+    __go_list_set_list(mark, ml);
+    return __go_list_insert_value(l, v, mark);
+}
+
+// ---------- List: removal ----------
+
+// Go: if e.list == l { l.remove(e) } else { return nil };
+// returns the removed element's value (moved out).
+fn go_list_remove(l: *GosList, e: *GosListElement) -> GosVal {
+    let el = (*e).list;
+    if el != l {
+        __go_list_set_list(e, el);
+        return go_val_nil();
+    };
+    __go_list_set_list(e, el);
+    __go_list_remove(l, e);
+    return (*e).value;
+}
+
+// ---------- List: moves ----------
+
+// Go: if e.list != l || l.root.next == e { return };
+// l.move(e, &l.root).
+fn go_list_move_to_front(l: *GosList, e: *GosListElement) -> void {
+    let el = (*e).list;
+    if el != l {
+        __go_list_set_list(e, el);
+        return;
+    };
+    __go_list_set_list(e, el);
+    let r = (*l).root;
+    __go_list_move(e, r);
+    (*l).root = r;
+    return;
+}
+
+// Go: if e.list != l || l.root.prev == e { return };
+// l.move(e, l.root.prev).
+fn go_list_move_to_back(l: *GosList, e: *GosListElement) -> void {
+    let el = (*e).list;
+    if el != l {
+        __go_list_set_list(e, el);
+        return;
+    };
+    __go_list_set_list(e, el);
+    let r = (*l).root;
+    let b = (*r).prev;
+    __go_list_move(e, b);
+    (*l).root = r;
+    return;
+}
+
+// Go: if e.list != l || mark.list != l || e == mark {
+// return }; l.move(e, mark.prev).
+fn go_list_move_before(l: *GosList, e: *GosListElement, mark: *GosListElement) -> void {
+    if e == mark {
+        return;
+    };
+    let el = (*e).list;
+    let ml = (*mark).list;
+    if el != l {
+        __go_list_set_list(e, el);
+        __go_list_set_list(mark, ml);
+        return;
+    };
+    if ml != l {
+        __go_list_set_list(e, el);
+        __go_list_set_list(mark, ml);
+        return;
+    };
+    __go_list_set_list(e, el);
+    __go_list_set_list(mark, ml);
+    let mp = (*mark).prev;
+    __go_list_move(e, mp);
+    return;
+}
+
+// Go: if e.list != l || mark.list != l || e == mark {
+// return }; l.move(e, mark).
+fn go_list_move_after(l: *GosList, e: *GosListElement, mark: *GosListElement) -> void {
+    if e == mark {
+        return;
+    };
+    let el = (*e).list;
+    let ml = (*mark).list;
+    if el != l {
+        __go_list_set_list(e, el);
+        __go_list_set_list(mark, ml);
+        return;
+    };
+    if ml != l {
+        __go_list_set_list(e, el);
+        __go_list_set_list(mark, ml);
+        return;
+    };
+    __go_list_set_list(e, el);
+    __go_list_set_list(mark, ml);
+    __go_list_move(e, mark);
+    return;
+}
+
+// ---------- List: whole-list pushes ----------
+
+// Go: for i, e := 0, other.Front(); i < other.Len;
+// i, e = i+1, e.Next() { l.insertValue(e.Value, l.root.prev) }.
+// Values are deep-copied; the source list is untouched.
+fn go_list_push_back_list(l: *GosList, other: *GosList) -> void {
+    let r = (*l).root;
+    let nil_e = __go_list_nil_element();
+    let e = go_list_front(other);
+    while e != nil_e {
+        let cp = __go_list_copy_val((*e).value);
+        let b = (*r).prev;
+        let _e = __go_list_insert_value(l, cp, b);
+        e = go_list_element_next(e);
+    }
+    (*l).root = r;
+    return;
+}
+
+// Go: for i, e := 0, other.Front(); i < other.Len;
+// i, e = i+1, e.Next() { l.insertValue(e.Value, &l.root) }.
+// Each element lands at the front, so the copied order is
+// the reverse of the source order (as in Go).
+fn go_list_push_front_list(l: *GosList, other: *GosList) -> void {
+    let r = (*l).root;
+    let nil_e = __go_list_nil_element();
+    let e = go_list_front(other);
+    while e != nil_e {
+        let cp = __go_list_copy_val((*e).value);
+        let _e = __go_list_insert_value(l, cp, r);
+        e = go_list_element_next(e);
+    }
+    (*l).root = r;
+    return;
+}
+
+// ---------- demos ----------
+
+// Go's Example (list.go example_test.go): PushBack(4),
+// PushFront(1), InsertBefore(3, e4), InsertAfter(2, e1),
+// then iterate -- 1, 2, 3, 4.
+fn go_list_demo_example() -> bool {
+    let l = go_list_new();
+    let e4 = go_list_push_back(l, go_val_int(4));
+    let e1 = go_list_push_front(l, go_val_int(1));
+    let e3 = go_list_insert_before(l, go_val_int(3), e4);
+    if e3 == __go_list_nil_element() {
+        return false;
+    };
+    let e2 = go_list_insert_after(l, go_val_int(2), e1);
+    if e2 == __go_list_nil_element() {
+        return false;
+    };
+    if go_list_len(l) != 4 {
+        return false;
+    };
+    let e = go_list_front(l);
+    if (*e).value.i != 1 {
+        return false;
+    };
+    e = go_list_element_next(e);
+    if (*e).value.i != 2 {
+        return false;
+    };
+    e = go_list_element_next(e);
+    if (*e).value.i != 3 {
+        return false;
+    };
+    e = go_list_element_next(e);
+    if (*e).value.i != 4 {
+        return false;
+    };
+    e = go_list_element_next(e);
+    if e != __go_list_nil_element() {
+        return false;
+    };
+    return true;
+}
+
+// Exercises the rest: Back/Prev, MoveToFront, MoveAfter,
+// Remove (returns the value), PushBackList, PushFrontList
+// (reversed), a foreign mark (nil), MoveToBack, MoveBefore.
+fn go_list_demo_ops() -> bool {
+    let l = go_list_new();
+    let a = go_list_push_back(l, go_val_int(1));
+    let b = go_list_push_back(l, go_val_int(2));
+    let c = go_list_push_back(l, go_val_int(3));
+    if go_list_len(l) != 3 {
+        return false;
+    };
+    let back = go_list_back(l);
+    if back != c {
+        return false;
+    };
+    if (*back).value.i != 3 {
+        return false;
+    };
+    let pb = go_list_element_prev(back);
+    if pb != b {
+        return false;
+    };
+    // MoveToFront: 3 to the front.
+    go_list_move_to_front(l, c);
+    let f = go_list_front(l);
+    if f != c {
+        return false;
+    };
+    // MoveAfter: move 1 after 3 (order 3, 1, 2).
+    go_list_move_after(l, a, c);
+    let f2 = go_list_front(l);
+    if f2 != c {
+        return false;
+    };
+    let s2 = go_list_element_next(f2);
+    if s2 != a {
+        return false;
+    };
+    // Remove the middle element (2): returns its value.
+    let rv = go_list_remove(l, b);
+    if rv.i != 2 {
+        return false;
+    };
+    if go_list_len(l) != 2 {
+        return false;
+    };
+    // PushBackList: append 4, 5 (order 3, 1, 4, 5).
+    let l2 = go_list_new();
+    let d4 = go_list_push_back(l2, go_val_int(4));
+    let d5 = go_list_push_back(l2, go_val_int(5));
+    if d4 == __go_list_nil_element() {
+        return false;
+    };
+    if d5 == __go_list_nil_element() {
+        return false;
+    };
+    go_list_push_back_list(l, l2);
+    if go_list_len(l) != 4 {
+        return false;
+    };
+    // PushFrontList: prepend 6, 7, reversed (order 7, 6, 3, 1, 4, 5).
+    let l3 = go_list_new();
+    let e6 = go_list_push_back(l3, go_val_int(6));
+    let e7 = go_list_push_back(l3, go_val_int(7));
+    if e6 == __go_list_nil_element() {
+        return false;
+    };
+    if e7 == __go_list_nil_element() {
+        return false;
+    };
+    go_list_push_front_list(l, l3);
+    if go_list_len(l) != 6 {
+        return false;
+    };
+    let g = go_list_front(l);
+    if (*g).value.i != 7 {
+        return false;
+    };
+    let g2 = go_list_element_next(g);
+    if (*g2).value.i != 6 {
+        return false;
+    };
+    // Foreign mark: insert before an element of another list.
+    let bad = go_list_insert_before(l, go_val_int(9), e6);
+    if bad != __go_list_nil_element() {
+        return false;
+    };
+    if go_list_len(l) != 6 {
+        return false;
+    };
+    // MoveToBack: move the front (7) to the back.
+    go_list_move_to_back(l, g);
+    let nb = go_list_back(l);
+    if nb != g {
+        return false;
+    };
+    // MoveBefore: move 1 before 3 (order 6, 1, 3, 4, 5, 7).
+    go_list_move_before(l, a, c);
+    let h = go_list_front(l);
+    if h != g2 {
+        return false;
+    };
+    let h2 = go_list_element_next(h);
+    if h2 != a {
+        return false;
+    };
+    let h3 = go_list_element_next(h2);
+    if h3 != c {
+        return false;
+    };
+    return true;
+}

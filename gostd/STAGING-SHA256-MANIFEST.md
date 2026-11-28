@@ -6,7 +6,8 @@ landed in commit 7c20ea63 (parent 10b1d29), the wave-2 packages landed in
 commit ab47e7d6 (archive/tar, archive/zip, compress/bzip2 + manifests),
 compress/flate landed in commit eb789b79, compress/gzip landed in
 commit 090d08c8, compress/lzw landed in commit 5f338e07, compress/zlib landed in
-commit 01da638c, and container/heap landing with this batch. Per-package MANIFEST-*.md files remain as sub-manifests;
+commit 01da638c, container/heap landed in commit f09db1d6, and
+container/list landing with this batch. Per-package MANIFEST-*.md files remain as sub-manifests;
 this file governs. Entries are the sha256 of the files as they stood in
 xiaohuoche pre-push staging
 (`~/workspace/task170-work/corpus-landing-170/staging/gostd/` for the
@@ -27,6 +28,7 @@ ed271317af6029c3fc9e941c78e5d63241698eada388b9121e36b9f0d82a7af5  gostd/MANIFEST
 b575434da5e93fdb4cfafc641900b5d2589462cb2308c222a68651a448427b92  gostd/MANIFEST-compress_lzw.md
 0f767e6370ea7577f3e234d2001a6a521c2b8c050ec648e19a8685ea14664443  gostd/MANIFEST-compress_zlib.md
 631db12357fe532c3ed9481cf3e05cd54f49c396016a3298d606690e06150c21  gostd/MANIFEST-container_heap.md
+65a985866c2c31ca7f4b06e7ca685ab35c22c9665d6d471365abac5cbd4af7e9  gostd/MANIFEST-container_list.md
 05cf109e5fbe05b143a351b8b24270a073220dd6836f0871552c34834cdac058  gostd/archive_tar.sla
 57a16e6c7f4f611c53216e68f1543bd4f2b366421af0ce01025d965b1cae762b  gostd/archive_zip.sla
 f1848b7eaf46e273304b24a2828390b799872c43950a8edcdb3c4c210dc47222  gostd/base64.sla
@@ -39,6 +41,7 @@ e4700241942305d18ac18770125fa7bf90f752d96291ef85889d402b5bbed529  gostd/compress
 2873ebb60fdbd6fa9a69281817d52d57e00ab8e97497d66f1210089745e5f8ff  gostd/compress_lzw.sla
 1569d72e03c52ba1ff4d9338dfb364e23df560472e6213ef64800441a76c2683  gostd/compress_zlib.sla
 9e356e9f98f5bc1018301c477ef85f2c075ad181b82ae464144d93e44bb8fca8  gostd/container_heap.sla
+bb3f7588f45d77c02370b8c222e93cab95f230420e8ca291922db869ce076a9f  gostd/container_list.sla
 788a68eefe137af77032716cb304a213cd6ce77b9bf0547cfbd57c2a3856c437  gostd/context.sla
 ca86bb699f1e248717362db52386466e76efbbffc8e1da9f458efe155d301d00  gostd/crc32.sla
 a7081ecdfd684cb6798462ba35639cd2cd312a9468a909e5b92f6bb31d382937  gostd/encoding_json.sla
@@ -83,3 +86,5 @@ Updated 2026-11-29 ~01:4x CST per Muse relay 21435 (lzw batch release): added th
 Updated 2026-11-29 ~02:0x CST per Muse relay 21480 (zlib batch release): added the 2 compress/zlib files landing with this batch; the other 49 lines unchanged. Total 51 files. Pushed to gosa main in the same commit as the zlib files.
 
 Updated 2026-11-29 ~02:2x CST per Muse relay 21528 (heap batch release): added the 2 container/heap files landing with this batch; the other 51 lines unchanged. Total 53 files. Pushed to gosa main in the same commit as the heap files.
+
+Updated 2026-11-29 ~03:0x CST per Muse relay 21609 (list batch release): added the 2 container/list files landing with this batch; the other 53 lines unchanged. Total 55 files. Pushed to gosa main in the same commit as the list files.
