@@ -1,0 +1,1268 @@
+// crypto/dsa -- task 170 gosla wave 2, splice position 43 (after
+// crypto/des, per CENSUS-170.md line 268 and Muse relay 21097
+// 21359). Written locally, verified on box 25027.
+//
+// MODEL (same discipline as crypto.sla / crypto_aes.sla -- no
+// Interface type in SLA): Go's math/big is NOT in the corpus yet
+// (census: "纯签名（须 math/big）"), so this file implements the
+// big-integer arithmetic itself as a real value type GosDsaBig
+// (little-endian 32-bit limbs in a Vec<u64>, canonical,
+// non-negative only; empty limbs = 0) plus named fns, and ports
+// the FIPS 186-3 DSA steps over it in full. No test doubles in
+// the signature path: GenerateParameters / GenerateKey / Sign /
+// Verify all compute the real functions. The two places the
+// corpus cannot follow Go exactly are stated plainly below and
+// in the report:
+//   - Randomness: Go draws from an io.Reader (crypto/rand).
+//     The corpus takes explicit random bytes (Vec<u8>) as an
+//     input parameter -- the cipher GCMWithRandomNonce
+//     precedent (nonce supplied by the frontend). If the
+//     buffer runs out mid-operation the fn returns error
+//     900173 ("crypto/dsa: insufficient random bytes") instead
+//     of Go's io error. Miller-Rabin bases are derived from
+//     the same buffer (base = SetBytes(slice) mod (n-4) + 2),
+//     in the same consumption order as the Go mimic program
+//     (/tmp/godsa.go) -- see Design points.
+//   - ModInverse: Go's Verify uses big.Int.ModInverse
+//     (extended Euclid). The corpus uses Fermat's method
+//     (k^(Q-2) mod Q -- Go's own fermatInverse in Sign),
+//     plus an explicit (s*w) % Q == 1 guard, which reproduces
+//     Go's nil-inverse -> false behaviour exactly.
+//   - Validation ported exactly: Sign and Verify both
+//     require Q.BitLen() % 8 == 0 (Sign -> ErrInvalidPublicKey
+//     900170, Verify -> false); k and x are drawn as
+//     SetBytes(buf) and redrawn while k == 0 or k >= Q (Go's
+//     rule, no mod); Sign is capped at 10 outer attempts
+//     (then 900170); GenerateParameters redraws q after 4*L
+//     failed p attempts and discards a p candidate whose
+//     BitLen() < L.
+//   - fips140only gates are NOT ported (build-time switch,
+//     same treatment as the boring/FIPS dispatch in
+//     crypto_aes.sla).
+//   - GosCipherBlock kind-1 (DES) dispatch is NOT wired in
+//     this batch (that file is already landed; wiring DES
+//     into cipher.Block is a separate follow-up -- see the
+//     des report). This package exposes the DSA block itself.
+// (value, error) returns use the io.sla / aes.sla shape: a
+// result struct with an `err: ptr` field, nil =
+// go_errors_nil().
+// Codes: panics 77538-77539 LIVE (see below). Error target ids
+// 900170-900173 LIVE; 900174-900179 reserved. Checked
+// corpus-wide free before claiming (staging + wave2 + wave1b,
+// 2026-11-29).
+//
+// Pointer discipline (probes probe_dsa_big / probe_dsa_big2,
+// both rc=0 on the fresh plugin): u64 hex literals above
+// i64::MAX parse with the u64 suffix; u64 shifts are logical;
+// u64 / and % work, i64 / and % work; nested while loops work;
+// `&&` works in while/if conditions (short-circuit); struct
+// with two Vec<u64> fields passed by value works; nested
+// struct literals work; struct field reads through a borrow
+// chain work; Vec<u64> push/index/store work; element-wise
+// clone works; variable shift amounts work; `&` binds LOOSER
+// than `==` (write `(bb & 1) == 1`); an `if` block used as a
+// statement must end with `};`; never end an if/else branch
+// with a bare value-returning call when the other branch ends
+// with a different type (bind it to a let); a stored fn is
+// called through a let binding; no tilde anywhere, not even in
+// comments; no at-extern lines; no e-notation floats; no
+// `break` / `continue` (unverified in SLA) -- flag variables
+// and `while` loops only. A Vec passed by value to a fn is not
+// consumed; a struct field is never moved out of its struct
+// (clone or borrow the field instead); a field store consumes
+// the RHS pointer local, so a value still needed afterwards
+// is cloned before storing. u32 does not exist in SLA --
+// 32-bit limbs are u64 values masked to 0xffffffff after
+// every op that can exceed it (the des i64 discipline,
+// here in u64 so shifts stay logical).
+
+@import "sa_std/vec.sa";
+
+// ParameterSizes (dsa.go): the acceptable (L, N) pairs,
+// FIPS 186-3 section 4.2.
+const GO_DSA_L1024_N160: i64 = 0;
+const GO_DSA_L2048_N224: i64 = 1;
+const GO_DSA_L2048_N256: i64 = 2;
+const GO_DSA_L3072_N256: i64 = 3;
+
+// numMRTests (dsa.go): Miller-Rabin rounds, the largest
+// recommended number from FIPS 186-3 table C.1.
+const GO_DSA_NUM_MR_TESTS: i64 = 64;
+
+// Panic codes LIVE in this file:
+//   77538 __go_dsa_big_sub underflow (a < b; corpus-internal
+//         precondition -- Go's big.Int would go negative,
+//         which this non-negative-only bignum cannot express)
+//   77539 __go_dsa_big_divmod divisor zero (Go panics on a
+//         zero modulus too)
+// Reserved: 77540-77543.
+// Error target ids LIVE in this file:
+//   900170 ErrInvalidPublicKey ("crypto/dsa: invalid public key")
+//   900171 invalid ParameterSizes
+//   900172 parameters not set up before generating key
+//   900173 insufficient random bytes (corpus-only contract)
+// Reserved: 900174-900179.
+
+// ---------- Types ----------
+
+// big.Int (math/big) lowered to a value type: little-endian
+// 32-bit limbs (each 0..0xffffffff) in a Vec<u64>, canonical
+// (no trailing zero limbs), non-negative only; empty = 0.
+// All DSA values (P, Q, G, X, Y, r, s, k, z) are non-negative
+// in the oracle, so the sign is never needed.
+struct GosDsaBig {
+    limbs: Vec<u64>,
+}
+
+// divmod two-value return.
+struct GosDsaDivmod {
+    q: GosDsaBig,
+    r: GosDsaBig,
+}
+
+// Parameters (dsa.go): the shared domain parameters.
+struct GosDsaParameters {
+    p: GosDsaBig,
+    q: GosDsaBig,
+    g: GosDsaBig,
+}
+
+// PublicKey (dsa.go): Parameters + Y.
+struct GosDsaPublicKey {
+    params: GosDsaParameters,
+    y: GosDsaBig,
+}
+
+// PrivateKey (dsa.go): PublicKey + X.
+struct GosDsaPrivateKey {
+    public: GosDsaPublicKey,
+    x: GosDsaBig,
+}
+
+// GenerateParameters result (Go: (error) via the params ptr).
+struct GosDsaParamsResult {
+    params: GosDsaParameters,
+    err: ptr,
+}
+
+// GenerateKey result (Go: error via the priv ptr).
+struct GosDsaKeyResult {
+    priv: GosDsaPrivateKey,
+    err: ptr,
+}
+
+// Sign result (Go: (r, s *big.Int, err error)).
+struct GosDsaSignResult {
+    r: GosDsaBig,
+    s: GosDsaBig,
+    err: ptr,
+}
+
+// __go_dsa_take two-value return: the slice plus the next
+// offset; ok == false means the buffer ran out (error 900173).
+struct GosDsaTake {
+    bytes: Vec<u8>,
+    next: i64,
+    ok: bool,
+}
+
+// __go_dsa_probably_prime return: the verdict plus the next
+// offset; ok == false means the buffer ran out (error 900173).
+struct GosDsaPrimeResult {
+    prime: bool,
+    next: i64,
+    ok: bool,
+}
+
+// ---------- Error messages (Go strings, byte-built) ----------
+
+fn __go_dsa_err_invalid_public_key_msg() -> Vec<u8> {
+    let m = Vec::new();
+    // "crypto/dsa: invalid public key" (30 bytes)
+    m.push(99u8); m.push(114u8); m.push(121u8); m.push(112u8); m.push(116u8); m.push(111u8); m.push(47u8); m.push(100u8);
+    m.push(115u8); m.push(97u8); m.push(58u8); m.push(32u8); m.push(105u8); m.push(110u8); m.push(118u8); m.push(97u8);
+    m.push(108u8); m.push(105u8); m.push(100u8); m.push(32u8); m.push(112u8); m.push(117u8); m.push(98u8); m.push(108u8);
+    m.push(105u8); m.push(99u8); m.push(32u8); m.push(107u8); m.push(101u8); m.push(121u8);
+    return m;
+}
+
+fn __go_dsa_err_invalid_sizes_msg() -> Vec<u8> {
+    let m = Vec::new();
+    // "crypto/dsa: invalid ParameterSizes" (34 bytes)
+    m.push(99u8); m.push(114u8); m.push(121u8); m.push(112u8); m.push(116u8); m.push(111u8); m.push(47u8); m.push(100u8);
+    m.push(115u8); m.push(97u8); m.push(58u8); m.push(32u8); m.push(105u8); m.push(110u8); m.push(118u8); m.push(97u8);
+    m.push(108u8); m.push(105u8); m.push(100u8); m.push(32u8); m.push(80u8); m.push(97u8); m.push(114u8); m.push(97u8);
+    m.push(109u8); m.push(101u8); m.push(116u8); m.push(101u8); m.push(114u8); m.push(83u8); m.push(105u8); m.push(122u8);
+    m.push(101u8); m.push(115u8);
+    return m;
+}
+
+fn __go_dsa_err_no_params_msg() -> Vec<u8> {
+    let m = Vec::new();
+    // "crypto/dsa: parameters not set up before generating key" (55 bytes)
+    m.push(99u8); m.push(114u8); m.push(121u8); m.push(112u8); m.push(116u8); m.push(111u8); m.push(47u8); m.push(100u8);
+    m.push(115u8); m.push(97u8); m.push(58u8); m.push(32u8); m.push(112u8); m.push(97u8); m.push(114u8); m.push(97u8);
+    m.push(109u8); m.push(101u8); m.push(116u8); m.push(101u8); m.push(114u8); m.push(115u8); m.push(32u8); m.push(110u8);
+    m.push(111u8); m.push(116u8); m.push(32u8); m.push(115u8); m.push(101u8); m.push(116u8); m.push(32u8); m.push(117u8);
+    m.push(112u8); m.push(32u8); m.push(98u8); m.push(101u8); m.push(102u8); m.push(111u8); m.push(114u8); m.push(101u8);
+    m.push(32u8); m.push(103u8); m.push(101u8); m.push(110u8); m.push(101u8); m.push(114u8); m.push(97u8); m.push(116u8);
+    m.push(105u8); m.push(110u8); m.push(103u8); m.push(32u8); m.push(107u8); m.push(101u8); m.push(121u8);
+    return m;
+}
+
+fn __go_dsa_err_short_rand_msg() -> Vec<u8> {
+    let m = Vec::new();
+    // "crypto/dsa: insufficient random bytes" (37 bytes)
+    m.push(99u8); m.push(114u8); m.push(121u8); m.push(112u8); m.push(116u8); m.push(111u8); m.push(47u8); m.push(100u8);
+    m.push(115u8); m.push(97u8); m.push(58u8); m.push(32u8); m.push(105u8); m.push(110u8); m.push(115u8); m.push(117u8);
+    m.push(102u8); m.push(102u8); m.push(105u8); m.push(99u8); m.push(105u8); m.push(101u8); m.push(110u8); m.push(116u8);
+    m.push(32u8); m.push(114u8); m.push(97u8); m.push(110u8); m.push(100u8); m.push(111u8); m.push(109u8); m.push(32u8);
+    m.push(98u8); m.push(121u8); m.push(116u8); m.push(101u8); m.push(115u8);
+    return m;
+}
+
+// ErrInvalidPublicKey as a constructed error value (Go's
+// package-level var, target id 900170).
+fn go_dsa_err_invalid_public_key() -> ptr {
+    return go_errors_new_with_id(__go_dsa_err_invalid_public_key_msg(), 900170);
+}
+
+// ---------- Small helpers ----------
+
+// Element-wise clone of a borrowed Vec<u64> (the des
+// __go_des_clone_u64 shape).
+fn __go_dsa_clone_u64(v: &Vec<u64>) -> Vec<u64> {
+    let out = Vec::new();
+    let i = 0;
+    while i < len(v) {
+        out.push(v[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+// Element-wise clone of a borrowed Vec<u8>.
+fn __go_dsa_clone_u8(v: &Vec<u8>) -> Vec<u8> {
+    let out = Vec::new();
+    let i = 0;
+    while i < len(v) {
+        out.push(v[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+// Take n bytes starting at off (Go's io.ReadFull shape over
+// an explicit buffer). ok == false when the buffer runs out
+// (the caller turns that into error 900173).
+fn __go_dsa_take(rand_bytes: &Vec<u8>, off: i64, n: i64) -> GosDsaTake {
+    if off + n > len(rand_bytes) {
+        return GosDsaTake { bytes: Vec::new(), next: off, ok: false };
+    };
+    let out = Vec::new();
+    let i = 0;
+    while i < n {
+        out.push(rand_bytes[off + i]);
+        i = i + 1;
+    }
+    return GosDsaTake { bytes: out, next: off + n, ok: true };
+}
+
+// Demo-only entropy: a deterministic 32-bit LCG (Numerical
+// Recipes constants) so demos can build their random buffers
+// in a few lines. The Go mimic program (/tmp/godsa.go)
+// implements this exact generator, so the buffers agree.
+// NOT part of the Go API -- demos only.
+fn __go_dsa_demo_rand(seed: u64, n: i64) -> Vec<u8> {
+    let out = Vec::new();
+    let state = seed & 0xffffffffu64;
+    let i = 0;
+    while i < n {
+        state = (state * 1664525u64 + 1013904223u64) & 0xffffffffu64;
+        out.push(((state >> 24) & 0xffu64) as u8);
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---------- Bignum core (math/big, GosDsaBig) ----------
+
+// Remove trailing zero limbs (canonical form). The input is
+// borrowed; the output is a fresh Vec.
+fn __go_dsa_trim(limbs: &Vec<u64>) -> Vec<u64> {
+    let n = len(limbs);
+    let done = false;
+    while n > 0 && !done {
+        if limbs[n - 1] != 0u64 {
+            done = true;
+        } else {
+            n = n - 1;
+        };
+    }
+    let out = Vec::new();
+    let i = 0;
+    while i < n {
+        out.push(limbs[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn __go_dsa_big_zero() -> GosDsaBig {
+    return GosDsaBig { limbs: Vec::new() };
+}
+
+fn __go_dsa_big_one() -> GosDsaBig {
+    let limbs = Vec::new();
+    limbs.push(1u64);
+    return GosDsaBig { limbs: limbs };
+}
+
+fn __go_dsa_big_from_u64(v: u64) -> GosDsaBig {
+    let limbs = Vec::new();
+    if v > 0u64 {
+        limbs.push(v & 0xffffffffu64);
+        let hi = v >> 32;
+        if hi > 0u64 {
+            limbs.push(hi);
+        };
+    };
+    return GosDsaBig { limbs: limbs };
+}
+
+// 2^exp as a GosDsaBig (exp >= 0). Used for the 2^(n-1) /
+// 2^(l-1) masks in GenerateParameters -- a u64 literal
+// cannot hold 2^159.
+fn __go_dsa_big_pow2(exp: i64) -> GosDsaBig {
+    let limbs = Vec::new();
+    let nlimbs = exp / 32;
+    let i = 0;
+    while i < nlimbs {
+        limbs.push(0u64);
+        i = i + 1;
+    }
+    limbs.push(1u64 << ((exp - nlimbs * 32) as u64));
+    return GosDsaBig { limbs: limbs };
+}
+
+fn __go_dsa_big_is_zero(a: &GosDsaBig) -> bool {
+    return len(a.limbs) == 0;
+}
+
+// Clone of a borrowed GosDsaBig (fields are never moved out
+// of a struct -- the caller clones the field first).
+fn __go_dsa_big_clone(a: &GosDsaBig) -> GosDsaBig {
+    return GosDsaBig { limbs: __go_dsa_clone_u64(&a.limbs) };
+}
+
+// big.Int.Cmp (sign): -1 / 0 / +1.
+fn __go_dsa_big_cmp(a: &GosDsaBig, b: &GosDsaBig) -> i64 {
+    if len(a.limbs) > len(b.limbs) {
+        return 1;
+    };
+    if len(a.limbs) < len(b.limbs) {
+        return -1;
+    };
+    let i = len(a.limbs) - 1;
+    while i >= 0 {
+        if a.limbs[i] > b.limbs[i] {
+            return 1;
+        };
+        if a.limbs[i] < b.limbs[i] {
+            return -1;
+        };
+        i = i - 1;
+    }
+    return 0;
+}
+
+// big.Int.BitLen (0 for zero).
+fn __go_dsa_big_bitlen(a: &GosDsaBig) -> i64 {
+    if len(a.limbs) == 0 {
+        return 0;
+    };
+    let top = a.limbs[len(a.limbs) - 1];
+    let n = 0;
+    while n < 32 {
+        if (top >> (n as u64)) == 0u64 {
+            return (len(a.limbs) - 1) * 32 + n;
+        };
+        n = n + 1;
+    }
+    return len(a.limbs) * 32;
+}
+
+// big.Int.Bit(i): the i-th bit, 0 when i is out of range.
+fn __go_dsa_big_bit_at(a: &GosDsaBig, i: i64) -> i64 {
+    let limb = i / 32;
+    if limb >= len(a.limbs) {
+        return 0;
+    };
+    let b = i - limb * 32;
+    return ((a.limbs[limb] >> (b as u64)) & 1u64) as i64;
+}
+
+// big.Int.SetBytes (big-endian, leading zeroes tolerated).
+fn __go_dsa_big_from_bytes(bs: &Vec<u8>) -> GosDsaBig {
+    let limbs = Vec::new();
+    let i = len(bs) - 1;
+    let cur = 0u64;
+    let sh = 0;
+    while i >= 0 {
+        cur = cur | ((bs[i] as u64) << sh);
+        sh = sh + 8;
+        if sh == 32 {
+            limbs.push(cur);
+            cur = 0u64;
+            sh = 0;
+        };
+        i = i - 1;
+    }
+    if sh > 0 {
+        limbs.push(cur);
+    };
+    return GosDsaBig { limbs: __go_dsa_trim(&limbs) };
+}
+
+// big.Int.Bytes (big-endian, empty for zero). Only the
+// length/round-trip is exercised by the demos.
+fn __go_dsa_big_to_bytes(a: &GosDsaBig) -> Vec<u8> {
+    let out = Vec::new();
+    let i = len(a.limbs) - 1;
+    while i >= 0 {
+        let v = a.limbs[i];
+        let b = 3;
+        while b >= 0 {
+            let byte = ((v >> ((b * 8) as u64)) & 0xffu64) as u8;
+            if len(out) > 0 || byte != 0u8 {
+                out.push(byte);
+            };
+            b = b - 1;
+        }
+        i = i - 1;
+    }
+    return out;
+}
+
+// big.Int.Add (non-negative only).
+fn __go_dsa_big_add(a: &GosDsaBig, b: &GosDsaBig) -> GosDsaBig {
+    let n = len(a.limbs);
+    if len(b.limbs) > n {
+        n = len(b.limbs);
+    };
+    let limbs = Vec::new();
+    let carry = 0u64;
+    let i = 0;
+    while i < n {
+        let av = 0u64;
+        if i < len(a.limbs) {
+            av = a.limbs[i];
+        };
+        let bv = 0u64;
+        if i < len(b.limbs) {
+            bv = b.limbs[i];
+        };
+        let s = av + bv + carry;
+        limbs.push(s & 0xffffffffu64);
+        carry = s >> 32;
+        i = i + 1;
+    }
+    if carry > 0u64 {
+        limbs.push(carry);
+    };
+    return GosDsaBig { limbs: __go_dsa_trim(&limbs) };
+}
+
+// big.Int.Sub (non-negative only). Panics 77538 when a < b
+// (a negative result cannot be represented).
+fn __go_dsa_big_sub(a: &GosDsaBig, b: &GosDsaBig) -> GosDsaBig {
+    if __go_dsa_big_cmp(a, b) < 0 {
+        panic(77538);
+    };
+    let limbs = Vec::new();
+    let borrow = 0u64;
+    let i = 0;
+    while i < len(a.limbs) {
+        let bv = 0u64;
+        if i < len(b.limbs) {
+            bv = b.limbs[i];
+        };
+        let d = a.limbs[i] - bv - borrow;
+        if a.limbs[i] < bv + borrow {
+            borrow = 1u64;
+        } else {
+            borrow = 0u64;
+        };
+        limbs.push(d & 0xffffffffu64);
+        i = i + 1;
+    }
+    return GosDsaBig { limbs: __go_dsa_trim(&limbs) };
+}
+
+// big.Int.Lsh(x, 1).
+fn __go_dsa_big_shl1(a: &GosDsaBig) -> GosDsaBig {
+    let limbs = Vec::new();
+    let carry = 0u64;
+    let i = 0;
+    while i < len(a.limbs) {
+        let v = ((a.limbs[i] << 1) & 0xffffffffu64) | carry;
+        limbs.push(v);
+        carry = a.limbs[i] >> 31;
+        i = i + 1;
+    }
+    if carry > 0u64 {
+        limbs.push(carry);
+    };
+    return GosDsaBig { limbs: __go_dsa_trim(&limbs) };
+}
+
+// big.Int.Rsh(x, 1).
+fn __go_dsa_big_shr1(a: &GosDsaBig) -> GosDsaBig {
+    let limbs = Vec::new();
+    let i = 0;
+    while i < len(a.limbs) {
+        let low = a.limbs[i] >> 1;
+        let high = 0u64;
+        if i + 1 < len(a.limbs) {
+            high = (a.limbs[i + 1] & 1u64) << 31;
+        };
+        limbs.push(low | high);
+        i = i + 1;
+    }
+    return GosDsaBig { limbs: __go_dsa_trim(&limbs) };
+}
+
+// big.Int.Mul (schoolbook, u64 accumulator; the sum bound
+// (2^32-1)^2 + (2^32-1) + (2^32-1) < 2^64 keeps every
+// accumulation in range -- proven in the report).
+fn __go_dsa_big_mul(a: &GosDsaBig, b: &GosDsaBig) -> GosDsaBig {
+    if len(a.limbs) == 0 || len(b.limbs) == 0 {
+        return __go_dsa_big_zero();
+    };
+    let limbs = Vec::new();
+    let i = 0;
+    while i < len(a.limbs) + len(b.limbs) {
+        limbs.push(0u64);
+        i = i + 1;
+    }
+    let ai = 0;
+    while ai < len(a.limbs) {
+        let carry = 0u64;
+        let j = 0;
+        while j < len(b.limbs) {
+            let cur = limbs[ai + j] + a.limbs[ai] * b.limbs[j] + carry;
+            limbs[ai + j] = cur & 0xffffffffu64;
+            carry = cur >> 32;
+            j = j + 1;
+        }
+        let k = ai + len(b.limbs);
+        while carry > 0u64 {
+            let cur = limbs[k] + carry;
+            limbs[k] = cur & 0xffffffffu64;
+            carry = cur >> 32;
+            k = k + 1;
+        }
+        ai = ai + 1;
+    }
+    return GosDsaBig { limbs: __go_dsa_trim(&limbs) };
+}
+
+// big.Int.QuoRem (restoring binary division). Panics 77539
+// on a zero divisor. No u64 / or % anywhere -- the quotient
+// bits are tracked by hand (limb, bit) counters.
+fn __go_dsa_big_divmod(a: &GosDsaBig, b: &GosDsaBig) -> GosDsaDivmod {
+    if len(b.limbs) == 0 {
+        panic(77539);
+    };
+    if __go_dsa_big_cmp(a, b) < 0 {
+        return GosDsaDivmod { q: __go_dsa_big_zero(), r: __go_dsa_big_clone(a) };
+    };
+    let nbits = __go_dsa_big_bitlen(a);
+    let qlimbs = Vec::new();
+    let i = 0;
+    while i < (nbits + 31) / 32 {
+        qlimbs.push(0u64);
+        i = i + 1;
+    }
+    let rem = __go_dsa_big_zero();
+    let bi = nbits - 1;
+    while bi >= 0 {
+        rem = __go_dsa_big_shl1(&rem);
+        if __go_dsa_big_bit_at(a, bi) == 1 {
+            let one = __go_dsa_big_one();
+            rem = __go_dsa_big_add(&rem, &one);
+        };
+        if __go_dsa_big_cmp(&rem, b) >= 0 {
+            rem = __go_dsa_big_sub(&rem, b);
+            let limb = bi / 32;
+            let bit = bi - limb * 32;
+            qlimbs[limb] = qlimbs[limb] | (1u64 << (bit as u64));
+        };
+        bi = bi - 1;
+    }
+    return GosDsaDivmod {
+        q: GosDsaBig { limbs: __go_dsa_trim(&qlimbs) },
+        r: rem,
+    };
+}
+
+// big.Int.Mod (a mod m; Go's sign is non-negative here
+// because a and m are both non-negative).
+fn __go_dsa_big_mod(a: &GosDsaBig, m: &GosDsaBig) -> GosDsaBig {
+    let dm = __go_dsa_big_divmod(a, m);
+    return dm.r;
+}
+
+// big.Int.Exp (square-and-multiply over the bit length of
+// the exponent; Go's Exp with a non-nil modulus).
+fn __go_dsa_big_exp(x: &GosDsaBig, y: &GosDsaBig, m: &GosDsaBig) -> GosDsaBig {
+    let result = __go_dsa_big_one();
+    let i = __go_dsa_big_bitlen(y) - 1;
+    while i >= 0 {
+        // Clone first: the checker rejects two borrows of
+        // the same place in one call (BorrowConflict).
+        let r2 = __go_dsa_big_clone(&result);
+        result = __go_dsa_big_mod(&__go_dsa_big_mul(&result, &r2), m);
+        if __go_dsa_big_bit_at(y, i) == 1 {
+            result = __go_dsa_big_mod(&__go_dsa_big_mul(&result, x), m);
+        };
+        i = i - 1;
+    }
+    return result;
+}
+
+// fermatInverse (dsa.go Sign): k^(p-2) mod p, the inverse of
+// k modulo the prime p (Go: Fermat's little theorem).
+fn __go_dsa_fermat_inverse(k: &GosDsaBig, p: &GosDsaBig) -> GosDsaBig {
+    let two = __go_dsa_big_from_u64(2u64);
+    let exp = __go_dsa_big_sub(p, &two);
+    return __go_dsa_big_exp(k, &exp, p);
+}
+
+// One Miller-Rabin round (dsa.go probablyPrime: the test
+// that probablyPrime applies per base). a is the base,
+// 2 <= a <= n-2; n is odd, n > 2; n_minus_one == n-1 and d
+// is its odd part (n-1 = d * 2^r).
+fn __go_dsa_miller_rabin_round(a: &GosDsaBig, n: &GosDsaBig, d: &GosDsaBig, r: i64) -> bool {
+    let one = __go_dsa_big_one();
+    let n_minus_one = __go_dsa_big_sub(n, &one);
+    let x = __go_dsa_big_exp(a, d, n);
+    if __go_dsa_big_cmp(&x, &one) == 0 {
+        return true;
+    };
+    if __go_dsa_big_cmp(&x, &n_minus_one) == 0 {
+        return true;
+    };
+    let i = 1;
+    while i < r {
+        // Clone first: the checker rejects two borrows of
+        // the same place in one call (BorrowConflict).
+        let x2 = __go_dsa_big_clone(&x);
+        let xsq = __go_dsa_big_mod(&__go_dsa_big_mul(&x, &x2), n);
+        if __go_dsa_big_cmp(&xsq, &n_minus_one) == 0 {
+            return true;
+        };
+        if __go_dsa_big_cmp(&xsq, &one) == 0 {
+            return false;
+        };
+        x = xsq;
+        i = i + 1;
+    }
+    return false;
+}
+
+// probablyPrime (dsa.go): Miller-Rabin with ntests bases
+// drawn from rand_bytes starting at off. Each base is
+// SetBytes(taken) mod (n-4) + 2 (the same shape Go's
+// rand.Int uses -- a fresh random in [2, n-2]). ok == false
+// when the buffer runs out (the caller turns that into error
+// 900173). n must be odd and > 2; the caller guarantees it.
+fn __go_dsa_probably_prime(n: &GosDsaBig, rand_bytes: &Vec<u8>, off: i64, ntests: i64) -> GosDsaPrimeResult {
+    let one = __go_dsa_big_one();
+    let four = __go_dsa_big_from_u64(4u64);
+    let two = __go_dsa_big_from_u64(2u64);
+    let n_minus_one = __go_dsa_big_sub(n, &one);
+    let d = __go_dsa_big_clone(&n_minus_one);
+    let r = 0;
+    while (__go_dsa_big_bit_at(&d, 0) == 0) {
+        d = __go_dsa_big_shr1(&d);
+        r = r + 1;
+    }
+    let nbytes = (__go_dsa_big_bitlen(n) + 7) / 8;
+    let range = __go_dsa_big_sub(n, &four);
+    let next = off;
+    let i = 0;
+    while i < ntests {
+        let take = __go_dsa_take(rand_bytes, next, nbytes);
+        if !take.ok {
+            return GosDsaPrimeResult { prime: false, next: next, ok: false };
+        };
+        next = take.next;
+        let a = __go_dsa_big_add(&__go_dsa_big_mod(&__go_dsa_big_from_bytes(&take.bytes), &range), &two);
+        if !__go_dsa_miller_rabin_round(&a, n, &d, r) {
+            return GosDsaPrimeResult { prime: false, next: next, ok: true };
+        };
+        i = i + 1;
+    }
+    return GosDsaPrimeResult { prime: true, next: next, ok: true };
+}
+
+// ---------- Public API (dsa.go) ----------
+
+// GenerateParameters (dsa.go): FIPS 186-3 Appendix A.1.2.2
+// (with the L=1024,N=160 branch; larger sizes follow the
+// same shape with more seeds). sizes is a GO_DSA_L*_N*
+// const; rand_bytes supplies all entropy (see the header).
+// Go returns (params, error); the corpus returns a result
+// struct. Error 900171 for an invalid sizes value, 900173
+// when the buffer runs out.
+fn go_dsa_generate_parameters(sizes: i64, rand_bytes: &Vec<u8>) -> GosDsaParamsResult {
+    let l = 0;
+    let n = 0;
+    if sizes == GO_DSA_L1024_N160 {
+        l = 1024;
+        n = 160;
+    } else if sizes == GO_DSA_L2048_N224 {
+        l = 2048;
+        n = 224;
+    } else if sizes == GO_DSA_L2048_N256 {
+        l = 2048;
+        n = 256;
+    } else if sizes == GO_DSA_L3072_N256 {
+        l = 3072;
+        n = 256;
+    } else {
+        let empty = GosDsaParameters {
+            p: __go_dsa_big_zero(),
+            q: __go_dsa_big_zero(),
+            g: __go_dsa_big_zero(),
+        };
+        return GosDsaParamsResult {
+            params: empty,
+            err: go_errors_new_with_id(__go_dsa_err_invalid_sizes_msg(), 900171),
+        };
+    };
+    let one = __go_dsa_big_one();
+    let qsize = (n + 7) / 8;
+    let psize = (l + 7) / 8;
+    let next = 0;
+    let q = __go_dsa_big_zero();
+    let p = __go_dsa_big_zero();
+    let g = __go_dsa_big_zero();
+    let done = false;
+    while !done {
+        // Go: after 4*L failed p attempts the whole q is
+        // redrawn (the GeneratePrimes label). restart is
+        // set by the p loop and cleared each outer round.
+        let restart = false;
+        // Go: q = random odd N-bit prime (generateQ).
+        let qdone = false;
+        while !qdone {
+            let take = __go_dsa_take(rand_bytes, next, qsize);
+            if !take.ok {
+                let empty = GosDsaParameters {
+                    p: __go_dsa_big_zero(),
+                    q: __go_dsa_big_zero(),
+                    g: __go_dsa_big_zero(),
+                };
+                return GosDsaParamsResult {
+                    params: empty,
+                    err: go_errors_new_with_id(__go_dsa_err_short_rand_msg(), 900173),
+                };
+            };
+            next = take.next;
+            q = __go_dsa_big_from_bytes(&take.bytes);
+            q = __go_dsa_big_mod(&q, &__go_dsa_big_pow2(n - 1));
+            q = __go_dsa_big_add(&q, &__go_dsa_big_pow2(n - 1));
+            // force odd (Go: q.SetBit(q, 0, 1))
+            if __go_dsa_big_bit_at(&q, 0) == 0 {
+                q = __go_dsa_big_add(&q, &one);
+            };
+            let pr = __go_dsa_probably_prime(&q, rand_bytes, next, GO_DSA_NUM_MR_TESTS);
+            if !pr.ok {
+                let empty = GosDsaParameters {
+                    p: __go_dsa_big_zero(),
+                    q: __go_dsa_big_zero(),
+                    g: __go_dsa_big_zero(),
+                };
+                return GosDsaParamsResult {
+                    params: empty,
+                    err: go_errors_new_with_id(__go_dsa_err_short_rand_msg(), 900173),
+                };
+            };
+            next = pr.next;
+            if pr.prime {
+                qdone = true;
+            };
+        }
+        // Go: p = random L-bit prime with p = 1 mod q
+        // (generateP), repeated until p is prime.
+        let pdone = false;
+        let p_tries = 0;
+        while !pdone {
+            p_tries = p_tries + 1;
+            let take = __go_dsa_take(rand_bytes, next, psize);
+            if !take.ok {
+                let empty = GosDsaParameters {
+                    p: __go_dsa_big_zero(),
+                    q: __go_dsa_big_zero(),
+                    g: __go_dsa_big_zero(),
+                };
+                return GosDsaParamsResult {
+                    params: empty,
+                    err: go_errors_new_with_id(__go_dsa_err_short_rand_msg(), 900173),
+                };
+            };
+            next = take.next;
+            p = __go_dsa_big_from_bytes(&take.bytes);
+            p = __go_dsa_big_mod(&p, &__go_dsa_big_pow2(l - 1));
+            p = __go_dsa_big_add(&p, &__go_dsa_big_pow2(l - 1));
+            // p = p - (p mod q) + 1 (Go: rem = p mod q; if
+            // rem != 0 then p = p - rem + 1 -- the p mod q
+            // == 0 branch is the corpus's non-negative-only
+            // adaptation of Go's rem-1, which can be -1).
+            let rem = __go_dsa_big_mod(&p, &q);
+            if __go_dsa_big_is_zero(&rem) {
+                p = __go_dsa_big_add(&p, &one);
+            } else {
+                p = __go_dsa_big_sub(&p, &rem);
+                p = __go_dsa_big_add(&p, &one);
+            };
+            // force odd (Go: p.SetBit(p, 0, 1))
+            if __go_dsa_big_bit_at(&p, 0) == 0 {
+                p = __go_dsa_big_add(&p, &one);
+            };
+            // Go: a candidate that lost its top bit is
+            // discarded without a prime test (cannot
+            // trigger under the mask above, kept for
+            // fidelity so the byte stream stays Go-shaped).
+            if __go_dsa_big_bitlen(&p) >= l {
+                let pr = __go_dsa_probably_prime(&p, rand_bytes, next, GO_DSA_NUM_MR_TESTS);
+                if !pr.ok {
+                    let empty = GosDsaParameters {
+                        p: __go_dsa_big_zero(),
+                        q: __go_dsa_big_zero(),
+                        g: __go_dsa_big_zero(),
+                    };
+                    return GosDsaParamsResult {
+                        params: empty,
+                        err: go_errors_new_with_id(__go_dsa_err_short_rand_msg(), 900173),
+                    };
+                };
+                next = pr.next;
+                if pr.prime {
+                    pdone = true;
+                };
+            };
+            // Go: 4*L failed p attempts redraw q.
+            if !pdone && p_tries >= 4 * l {
+                restart = true;
+                pdone = true;
+            };
+        }
+        if !restart {
+            // Go: g = h^((p-1)/q) mod p for h = 2, 3, ... until
+            // g != 1 (generateG).
+            let dm = __go_dsa_big_divmod(&__go_dsa_big_sub(&p, &one), &q);
+            let h = __go_dsa_big_from_u64(2u64);
+            let gdone = false;
+            while !gdone {
+                g = __go_dsa_big_exp(&h, &dm.q, &p);
+                if __go_dsa_big_cmp(&g, &one) != 0 {
+                    gdone = true;
+                } else {
+                    h = __go_dsa_big_add(&h, &one);
+                };
+            }
+            done = true;
+        };
+    }
+    return GosDsaParamsResult {
+        params: GosDsaParameters { p: p, q: q, g: g },
+        err: go_errors_nil(),
+    };
+}
+
+// GenerateKey (dsa.go): x in [1, q-1], y = g^x mod p.
+// rand_bytes supplies the entropy; error 900172 when the
+// parameters are not set up (P or Q zero), 900173 when the
+// buffer runs out.
+fn go_dsa_generate_key(params: &GosDsaParameters, rand_bytes: &Vec<u8>) -> GosDsaKeyResult {
+    let zero = __go_dsa_big_zero();
+    let empty_priv = GosDsaPrivateKey {
+        public: GosDsaPublicKey {
+            params: GosDsaParameters {
+                p: __go_dsa_big_zero(),
+                q: __go_dsa_big_zero(),
+                g: __go_dsa_big_zero(),
+            },
+            y: __go_dsa_big_zero(),
+        },
+        x: __go_dsa_big_zero(),
+    };
+    if __go_dsa_big_is_zero(&params.p) || __go_dsa_big_is_zero(&params.q) {
+        return GosDsaKeyResult {
+            priv: empty_priv,
+            err: go_errors_new_with_id(__go_dsa_err_no_params_msg(), 900172),
+        };
+    };
+    let nbytes = __go_dsa_big_bitlen(&params.q) / 8;
+    let next = 0;
+    let x = __go_dsa_big_zero();
+    let xdone = false;
+    while !xdone {
+        let take = __go_dsa_take(rand_bytes, next, nbytes);
+        if !take.ok {
+            return GosDsaKeyResult {
+                priv: empty_priv,
+                err: go_errors_new_with_id(__go_dsa_err_short_rand_msg(), 900173),
+            };
+        };
+        next = take.next;
+        // Go: x = SetBytes(xBytes); accept only when
+        // 0 < x < Q (redraw otherwise -- no mod).
+        x = __go_dsa_big_from_bytes(&take.bytes);
+        if __go_dsa_big_cmp(&x, &zero) > 0 && __go_dsa_big_cmp(&x, &params.q) < 0 {
+            xdone = true;
+        };
+    }
+    let y = __go_dsa_big_exp(&params.g, &x, &params.p);
+    return GosDsaKeyResult {
+        priv: GosDsaPrivateKey {
+            public: GosDsaPublicKey {
+                params: GosDsaParameters {
+                    p: __go_dsa_big_clone(&params.p),
+                    q: __go_dsa_big_clone(&params.q),
+                    g: __go_dsa_big_clone(&params.g),
+                },
+                y: y,
+            },
+            x: x,
+        },
+        err: go_errors_nil(),
+    };
+}
+
+// Sign (dsa.go, with the fermatInverse path): Go returns
+// (r, s *big.Int, err error). rand_bytes supplies the k
+// entropy; error 900173 when the buffer runs out, 900170
+// (ErrInvalidPublicKey) when X is zero -- Go returns
+// ErrInvalidPublicKey for a bad private key.
+fn go_dsa_sign(priv: &GosDsaPrivateKey, hashed: &Vec<u8>, rand_bytes: &Vec<u8>) -> GosDsaSignResult {
+    let zero = __go_dsa_big_zero();
+    // Go's validation (dsa.go Sign): Q, P, G, X must all be
+    // positive and Q.BitLen() must be a multiple of 8 --
+    // otherwise ErrInvalidPublicKey (900170). Toy params
+    // P=47, Q=23 (Q bitlen 5) are rejected by Go itself.
+    if __go_dsa_big_cmp(&priv.public.params.q, &zero) <= 0
+        || __go_dsa_big_cmp(&priv.public.params.p, &zero) <= 0
+        || __go_dsa_big_cmp(&priv.public.params.g, &zero) <= 0
+        || __go_dsa_big_cmp(&priv.x, &zero) <= 0
+        || __go_dsa_big_bitlen(&priv.public.params.q) % 8 != 0 {
+        return GosDsaSignResult {
+            r: __go_dsa_big_zero(),
+            s: __go_dsa_big_zero(),
+            err: go_dsa_err_invalid_public_key(),
+        };
+    };
+    let nbytes = __go_dsa_big_bitlen(&priv.public.params.q) / 8;
+    let z = __go_dsa_big_from_bytes(hashed);
+    let next = 0;
+    let r = __go_dsa_big_zero();
+    let s = __go_dsa_big_zero();
+    // Go: at most 10 outer attempts (r == 0 or s == 0
+    // retries); a degenerate key that never succeeds
+    // returns ErrInvalidPublicKey.
+    let attempts = 10;
+    let outer_done = false;
+    while !outer_done {
+        let k = __go_dsa_big_zero();
+        let inner_done = false;
+        while !inner_done {
+            let take = __go_dsa_take(rand_bytes, next, nbytes);
+            if !take.ok {
+                return GosDsaSignResult {
+                    r: __go_dsa_big_zero(),
+                    s: __go_dsa_big_zero(),
+                    err: go_errors_new_with_id(__go_dsa_err_short_rand_msg(), 900173),
+                };
+            };
+            next = take.next;
+            // Go: k = SetBytes(buf); accept only when
+            // 0 < k < Q (redraw otherwise -- no mod).
+            k = __go_dsa_big_from_bytes(&take.bytes);
+            if __go_dsa_big_cmp(&k, &zero) > 0 && __go_dsa_big_cmp(&k, &priv.public.params.q) < 0 {
+                inner_done = true;
+            };
+        }
+        // Go: inv = fermatInverse(k, Q); r = (G^k mod P) mod Q
+        let inv = __go_dsa_fermat_inverse(&k, &priv.public.params.q);
+        let gk = __go_dsa_big_exp(&priv.public.params.g, &k, &priv.public.params.p);
+        r = __go_dsa_big_mod(&gk, &priv.public.params.q);
+        if __go_dsa_big_cmp(&r, &zero) != 0 {
+            // Go: s = inv * (z + x*r) mod Q
+            let xr = __go_dsa_big_mod(&__go_dsa_big_mul(&priv.x, &r), &priv.public.params.q);
+            let zxr = __go_dsa_big_mod(&__go_dsa_big_add(&z, &xr), &priv.public.params.q);
+            s = __go_dsa_big_mod(&__go_dsa_big_mul(&inv, &zxr), &priv.public.params.q);
+            if __go_dsa_big_cmp(&s, &zero) != 0 {
+                outer_done = true;
+            };
+        };
+        if !outer_done {
+            attempts = attempts - 1;
+            if attempts == 0 {
+                return GosDsaSignResult {
+                    r: __go_dsa_big_zero(),
+                    s: __go_dsa_big_zero(),
+                    err: go_dsa_err_invalid_public_key(),
+                };
+            };
+        };
+    }
+    return GosDsaSignResult { r: r, s: s, err: go_errors_nil() };
+}
+
+// Verify (dsa.go): Go returns bool. w = s^-1 mod Q via
+// Fermat + the (s*w) % Q == 1 guard (reproduces Go's
+// nil-inverse -> false); u1 = z*w mod Q, u2 = r*w mod Q;
+// v = ((G^u1 * Y^u2) mod P) mod Q; true iff v == r.
+fn go_dsa_verify(pubkey: &GosDsaPublicKey, hashed: &Vec<u8>, r: &GosDsaBig, s: &GosDsaBig) -> bool {
+    let zero = __go_dsa_big_zero();
+    let one = __go_dsa_big_one();
+    if __go_dsa_big_cmp(r, &zero) <= 0 {
+        return false;
+    };
+    if __go_dsa_big_cmp(r, &pubkey.params.q) >= 0 {
+        return false;
+    };
+    if __go_dsa_big_cmp(s, &zero) <= 0 {
+        return false;
+    };
+    if __go_dsa_big_cmp(s, &pubkey.params.q) >= 0 {
+        return false;
+    };
+    let w = __go_dsa_fermat_inverse(s, &pubkey.params.q);
+    let sw = __go_dsa_big_mod(&__go_dsa_big_mul(s, &w), &pubkey.params.q);
+    if __go_dsa_big_cmp(&sw, &one) != 0 {
+        return false;
+    };
+    // Go: Q.BitLen() must be a multiple of 8 (checked
+    // here, after ModInverse, exactly as in dsa.go).
+    if __go_dsa_big_bitlen(&pubkey.params.q) % 8 != 0 {
+        return false;
+    };
+    let z = __go_dsa_big_from_bytes(hashed);
+    let u1 = __go_dsa_big_mod(&__go_dsa_big_mul(&z, &w), &pubkey.params.q);
+    let u2 = __go_dsa_big_mod(&__go_dsa_big_mul(r, &w), &pubkey.params.q);
+    let gu1 = __go_dsa_big_exp(&pubkey.params.g, &u1, &pubkey.params.p);
+    let yu2 = __go_dsa_big_exp(&pubkey.y, &u2, &pubkey.params.p);
+    let v = __go_dsa_big_mod(&__go_dsa_big_mod(&__go_dsa_big_mul(&gu1, &yu2), &pubkey.params.p), &pubkey.params.q);
+    return __go_dsa_big_cmp(&v, r) == 0;
+}
+
+// ---------- Demos (test entry) ----------
+
+// Toy parameters, hand-computed (verified by the Go mimic
+// program /tmp/godsa.go, pass 2, against Go's real
+// crypto/dsa): P=263, Q=131, G=4, X=7, Y=78 (4^7 mod 263),
+// hash=[0x01], k=5 -> r=104, s=41. Q has BitLen 8, so Go's
+// own Sign/Verify accept these params (Go rejects any key
+// whose Q.BitLen() is not a multiple of 8 -- the P=47,
+// Q=23 toy is rejected by Go itself and is used in the
+// error demo instead). nbytes for the k draw is
+// Q.BitLen()/8 = 1, so a one-byte buffer [5] draws k=5.
+fn go_dsa_demo_toy() -> bool {
+    let p = __go_dsa_big_from_u64(263u64);
+    let q = __go_dsa_big_from_u64(131u64);
+    let g = __go_dsa_big_from_u64(4u64);
+    let x = __go_dsa_big_from_u64(7u64);
+    let y = __go_dsa_big_from_u64(78u64);
+    let params = GosDsaParameters { p: p, q: q, g: g };
+    let pubkey = GosDsaPublicKey { params: params, y: y };
+    let priv = GosDsaPrivateKey { public: pubkey, x: x };
+    let hashed = Vec::new();
+    hashed.push(1u8);
+    let buf = Vec::new();
+    buf.push(5u8);
+    let sig = go_dsa_sign(&priv, &hashed, &buf);
+    if (sig.err != go_errors_nil()) {
+        return false;
+    };
+    let r104 = __go_dsa_big_from_u64(104u64);
+    let s41 = __go_dsa_big_from_u64(41u64);
+    if __go_dsa_big_cmp(&sig.r, &r104) != 0 {
+        return false;
+    };
+    if __go_dsa_big_cmp(&sig.s, &s41) != 0 {
+        return false;
+    };
+    if !go_dsa_verify(&priv.public, &hashed, &sig.r, &sig.s) {
+        return false;
+    };
+    // tampered signature must fail
+    let s42 = __go_dsa_big_from_u64(42u64);
+    if go_dsa_verify(&priv.public, &hashed, &sig.r, &s42) {
+        return false;
+    };
+    return true;
+}
+
+// L1024N160 end-to-end (the Go mimic program /tmp/godsa.go
+// runs the same LCG + consumption scheme and prints the
+// expected values; exact r/s/X/Y are checked by the oracle
+// comparison in the report, pass 2).
+fn go_dsa_demo_l1024() -> bool {
+    let buf = __go_dsa_demo_rand(12345u64, 65536);
+    let gen = go_dsa_generate_parameters(GO_DSA_L1024_N160, &buf);
+    if (gen.err != go_errors_nil()) {
+        return false;
+    };
+    if __go_dsa_big_bitlen(&gen.params.p) != 1024 {
+        return false;
+    };
+    if __go_dsa_big_bitlen(&gen.params.q) != 160 {
+        return false;
+    };
+    // (P-1) % Q == 0
+    let one = __go_dsa_big_one();
+    let pm1 = __go_dsa_big_sub(&gen.params.p, &one);
+    let rem = __go_dsa_big_mod(&pm1, &gen.params.q);
+    if !__go_dsa_big_is_zero(&rem) {
+        return false;
+    };
+    // G^Q mod P == 1
+    let gq = __go_dsa_big_exp(&gen.params.g, &gen.params.q, &gen.params.p);
+    if __go_dsa_big_cmp(&gq, &one) != 0 {
+        return false;
+    };
+    // Q and P are (probably) prime, fresh buffers each
+    let bufq = __go_dsa_demo_rand(777u64, 4096);
+    let pq = __go_dsa_probably_prime(&gen.params.q, &bufq, 0, 8);
+    if !pq.ok || !pq.prime {
+        return false;
+    };
+    let bufp = __go_dsa_demo_rand(888u64, 4096);
+    let pp = __go_dsa_probably_prime(&gen.params.p, &bufp, 0, 8);
+    if !pp.ok || !pp.prime {
+        return false;
+    };
+    // key + sign + verify
+    let bufk = __go_dsa_demo_rand(999u64, 4096);
+    let key = go_dsa_generate_key(&gen.params, &bufk);
+    if (key.err != go_errors_nil()) {
+        return false;
+    };
+    let hashed = Vec::new();
+    hashed.push(0xabu8);
+    hashed.push(0xcdu8);
+    hashed.push(0x12u8);
+    hashed.push(0x34u8);
+    let bufs = __go_dsa_demo_rand(31337u64, 4096);
+    let sig = go_dsa_sign(&key.priv, &hashed, &bufs);
+    if (sig.err != go_errors_nil()) {
+        return false;
+    };
+    if !go_dsa_verify(&key.priv.public, &hashed, &sig.r, &sig.s) {
+        return false;
+    };
+    // tampered hash must fail
+    let hashed2 = Vec::new();
+    hashed2.push(0xabu8);
+    hashed2.push(0xcdu8);
+    hashed2.push(0x12u8);
+    hashed2.push(0x35u8);
+    if go_dsa_verify(&key.priv.public, &hashed2, &sig.r, &sig.s) {
+        return false;
+    };
+    return true;
+}
+
+// Error paths (target ids asserted by the caller-facing
+// contract; the demo checks the ids, not the messages).
+fn go_dsa_demo_errors() -> bool {
+    // invalid sizes -> 900171
+    let buf = __go_dsa_demo_rand(1u64, 64);
+    let bad = go_dsa_generate_parameters(99, &buf);
+    if (bad.err == go_errors_nil()) {
+        return false;
+    };
+    if go_errors_target_id(bad.err) != 900171 {
+        return false;
+    };
+    // GenerateKey without params -> 900172
+    let noparams = GosDsaParameters {
+        p: __go_dsa_big_zero(),
+        q: __go_dsa_big_zero(),
+        g: __go_dsa_big_zero(),
+    };
+    let key = go_dsa_generate_key(&noparams, &buf);
+    if (key.err == go_errors_nil()) {
+        return false;
+    };
+    if go_errors_target_id(key.err) != 900172 {
+        return false;
+    };
+    // Sign with X = 0 -> 900170 (ErrInvalidPublicKey)
+    let p = __go_dsa_big_from_u64(263u64);
+    let q = __go_dsa_big_from_u64(131u64);
+    let g = __go_dsa_big_from_u64(4u64);
+    let params = GosDsaParameters { p: p, q: q, g: g };
+    let y = __go_dsa_big_from_u64(78u64);
+    let pubkey = GosDsaPublicKey { params: params, y: y };
+    let x0 = __go_dsa_big_zero();
+    let priv0 = GosDsaPrivateKey { public: pubkey, x: x0 };
+    let hashed = Vec::new();
+    hashed.push(1u8);
+    let sig = go_dsa_sign(&priv0, &hashed, &buf);
+    if (sig.err == go_errors_nil()) {
+        return false;
+    };
+    if go_errors_target_id(sig.err) != 900170 {
+        return false;
+    };
+    // Sign with valid X but Q.BitLen() = 5 (not a multiple
+    // of 8) -> 900170 too: Go rejects these params itself
+    // (P=47, Q=23, G=4, X=7, Y=28).
+    let p2 = __go_dsa_big_from_u64(47u64);
+    let q2 = __go_dsa_big_from_u64(23u64);
+    let g2 = __go_dsa_big_from_u64(4u64);
+    let params2 = GosDsaParameters { p: p2, q: q2, g: g2 };
+    let y2 = __go_dsa_big_from_u64(28u64);
+    let pubkey2 = GosDsaPublicKey { params: params2, y: y2 };
+    let x7 = __go_dsa_big_from_u64(7u64);
+    let priv2 = GosDsaPrivateKey { public: pubkey2, x: x7 };
+    let sig2 = go_dsa_sign(&priv2, &hashed, &buf);
+    if (sig2.err == go_errors_nil()) {
+        return false;
+    };
+    if go_errors_target_id(sig2.err) != 900170 {
+        return false;
+    };
+    // Verify on those params -> false (same n%8 rule).
+    let r14 = __go_dsa_big_from_u64(14u64);
+    let s6 = __go_dsa_big_from_u64(6u64);
+    if go_dsa_verify(&priv2.public, &hashed, &r14, &s6) {
+        return false;
+    };
+    // exhausted buffer -> 900173 (GenerateParameters on a
+    // 4-byte buffer cannot even draw q)
+    let tiny = Vec::new();
+    tiny.push(1u8);
+    tiny.push(2u8);
+    tiny.push(3u8);
+    tiny.push(4u8);
+    let short = go_dsa_generate_parameters(GO_DSA_L1024_N160, &tiny);
+    if (short.err == go_errors_nil()) {
+        return false;
+    };
+    if go_errors_target_id(short.err) != 900173 {
+        return false;
+    };
+    // Verify r = 0 -> false
+    let r0 = __go_dsa_big_zero();
+    let s1 = __go_dsa_big_from_u64(1u64);
+    if go_dsa_verify(&priv0.public, &hashed, &r0, &s1) {
+        return false;
+    };
+    return true;
+}

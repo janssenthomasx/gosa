@@ -52,6 +52,8 @@ eb4454dfe7dde06fc62c96b05ac12c511849f5ad5038585e9daa7c165817915f  gostd/crypto.s
 d730d8fe69decc4cce863eca3a07f555f502b2d104a635ef2748ef830501bb8d  gostd/crypto_aes.sla
 27595f8239b840ec4269bb1facd1b4ed9e832864ae9d534e9575a7fb620b34d8  gostd/crypto_cipher.sla
 e303815053495b2a05c0b776de303f111013ed92087a4488fe96e321d216a785  gostd/crypto_des.sla
+cbb99acd734e723d58b75b1c9183c7418ef992560418f5a94c9298aae3a5d053  gostd/crypto_dsa.sla
+10824d16c283fa112453a4b28db490aedba46080171149e956657bf6fec5dd44  gostd/MANIFEST-crypto_dsa.md
 e23295b58632208eda7f745740688fe7ffb013e1e80268a1d979fd1edcc03b9c  gostd/MANIFEST-crypto_des.md
 f0d516100ef81abfe43e39f1682f64fea1fef6e4d5be4a64ce86a1411f500f39  gostd/MANIFEST-crypto_cipher.md
 50fd76cfc65a6142c5c6559d5b0d2919e149c374e0e93ac483d9933d95355621  gostd/MANIFEST-crypto_aes.md
@@ -106,3 +108,4 @@ Updated 2026-11-29 ~03:3x CST per Muse relay 21692 (crypto batch: DONE report + 
 Updated 2026-11-29 ~03:5x CST per Muse relay 21710/21712 (crypto batch release, same terms as ring): added the 2 crypto/aes files landing with this batch; the other 59 lines unchanged. Total 61 files. Pushed to gosa main in the same commit as the crypto/aes files.
 Updated 2026-11-29 ~04:5x CST per Muse relay 21748 (aes batch release, same terms as crypto): added the 2 crypto/cipher files landing with this batch; the other 61 lines unchanged. Total 63 files. Pushed to gosa main in the same commit as the crypto/cipher files.
 Updated 2026-11-29 ~05:3x CST per Muse relay 21891 (cipher batch release, same terms as crypto/aes): added the 2 crypto/des files landing with this batch; the other 63 lines unchanged. Total 65 files. Pushed to gosa main in the same commit as the crypto/des files.
+Updated 2026-11-29 ~06:3x CST per Muse relay 21961 (crypto/dsa batch, same terms as crypto/cipher): added the 2 crypto/dsa files landing with this batch; the other 65 lines unchanged. Total 67 files. Pushed to gosa main in the same commit as the crypto/dsa files.
