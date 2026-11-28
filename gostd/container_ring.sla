@@ -1,0 +1,409 @@
+// container/ring -- Go 1.27.2 container/ring ported to SLA.
+//
+// Oracle: Go 1.27.2 src/container/ring/ring.go (136 lines, one
+// non-test file). Full surface: Ring{Next, Prev, Move, New, Link,
+// Unlink, Len, Do} plus the unexported init. Values are GosVal
+// (fmt.sla), the corpus `any`. Demos mirror Go's
+// example_test.go (Len, Next, Prev, Do, Move, Link, Unlink).
+//
+// Pointer discipline (proven by probes probe_ring_do*.sla and by
+// container/list, see WAVE2-CONTAINER-LIST-170.md):
+//   - Rings are heap-allocated with Box::new + Box::into_raw;
+//     nil is `0 as *GosRing`; `(*p).field` reads and writes work
+//     on typed `*GosRing`; pointer `==`/`!=` works and does not
+//     consume its operands.
+//   - A FIELD STORE moves the RHS pointer value: after
+//     `(*x).f = p`, the local `p` is dead (context.sla:552-560).
+//     A fn argument, by contrast, is a borrow: the caller's
+//     copy survives the call, and a callee may `return` its
+//     pointer param to manufacture a fresh copy. A struct-literal
+//     field likewise does not consume the local.
+//   - So every link store in this file goes through a setter
+//     helper (__go_ring_set_next / _prev): the store consumes
+//     the setter's param copy, the caller's pointer stays live,
+//     and the same address can be stored into two fields (the
+//     doubly-linked ring needs exactly that on every Link).
+//   - A `let` binding of a pointer field moves it out of the
+//     field; this file reads link fields only through getter
+//     helpers (__go_ring_get_next / _prev) that store the value
+//     back before returning it.
+//   - A plain `let p = r;` alias MOVES the pointer local and
+//     kills `r` (this file's first splice failed exactly here:
+//     UseAfterMove `r` in go_ring_new). Every alias of a
+//     still-live pointer goes through __go_ring_id, which
+//     returns its param and so manufactures a fresh copy.
+//   - Closures: a let-bound closure is directly callable and
+//     can capture a Vec mutably (probe 2a: push into a captured
+//     Vec, Vec usable after, rc=0), and a NAMED fn can be passed
+//     as an fn argument (probe 2b, rc=0) -- but a closure
+//     literal can NOT be passed as an fn argument, let-bound
+//     (probe 1) or direct (probe 3): both fail TypeMismatch at
+//     the call. So the Do demo calls Do with the named no-op
+//     __go_ring_demo_do_noop and verifies the traversal order
+//     with Next instead; observing Do's per-element values
+//     awaits the runtime re-run (or a frontend lowering that
+//     passes a real callback).
+//   - `let mut x = <struct literal>` does NOT parse; the
+//     corpus idiom is plain `let g = ...; g.tag = ...;`
+//     (fmt.sla go_val_bool/go_val_int). Loop counters use
+//     plain `let i = 0;` plus `i = i + 1;` (heap.sla idiom).
+//   - An `if` block used as a statement ends with `};`.
+//   - No tilde anywhere (not even in comments); no at-extern
+//     lines; no e-notation floats.
+//
+// Divergence (documented, Go-faithful otherwise): Go's Ring
+// is a value type whose zero value is a one-element ring with
+// a nil Value; here the ring handle is a heap-allocated
+// *GosRing and a zero ring is a *GosRing whose next/prev are
+// nil, lazily initialised by Next/Prev/Move exactly as Go's
+// methods call init() when r.next == nil. Empty rings are nil
+// *GosRing pointers, as in Go.
+//
+// Value semantics: ring values are GosVal. Readers take Copy
+// scalars directly, e.g. `(*e).value.i`. Ring has no
+// value-returning accessor, so no GosVal move-out arises.
+//
+// Codes: panics 77504-77507 RESERVED (none live -- Go's
+// ring.go has no panic); error target ids 900140-900144
+// RESERVED (none live). Checked corpus-wide free before
+// claiming (staging + wave2 + wave1b, 2026-11-29).
+
+@import "sa_std/vec.sa";
+
+struct GosRing {
+    next: *GosRing,
+    prev: *GosRing,
+    value: GosVal,
+}
+
+// ---------- nil pointer ----------
+
+fn __go_ring_nil() -> *GosRing {
+    return 0 as *GosRing;
+}
+
+// ---------- link setters / getters ----------
+// Each store consumes only the setter's param copy, so the
+// caller's pointer stays live for the next link (see header).
+// Each getter stores the field back before returning it, so
+// reading a link never empties it.
+
+fn __go_ring_set_next(r: *GosRing, next: *GosRing) -> void {
+    (*r).next = next;
+    return;
+}
+
+fn __go_ring_set_prev(r: *GosRing, prev: *GosRing) -> void {
+    (*r).prev = prev;
+    return;
+}
+
+fn __go_ring_get_next(r: *GosRing) -> *GosRing {
+    let n = (*r).next;
+    __go_ring_set_next(r, n);
+    return n;
+}
+
+fn __go_ring_get_prev(r: *GosRing) -> *GosRing {
+    let p = (*r).prev;
+    __go_ring_set_prev(r, p);
+    return p;
+}
+
+// ---------- init ----------
+
+// Identity helper: returning a pointer param manufactures a
+// fresh copy (context.sla idiom). A plain `let p = r;` MOVES
+// the pointer local and kills `r` (list probe 2), so every
+// alias of a still-live pointer in this file goes through here.
+fn __go_ring_id(r: *GosRing) -> *GosRing {
+    return r;
+}
+
+// Go: r.next = r; r.prev = r; return r.
+fn __go_ring_init(r: *GosRing) -> *GosRing {
+    __go_ring_set_next(r, r);
+    __go_ring_set_prev(r, r);
+    return r;
+}
+
+// ---------- Ring: neighbours ----------
+
+// Go: if r.next == nil { return r.init() }; return r.next.
+fn go_ring_next(r: *GosRing) -> *GosRing {
+    let n = __go_ring_get_next(r);
+    if n == __go_ring_nil() {
+        return __go_ring_init(r);
+    };
+    return n;
+}
+
+// Go: if r.next == nil { return r.init() }; return r.prev.
+// (Go checks next, not prev, here too.)
+fn go_ring_prev(r: *GosRing) -> *GosRing {
+    let n = __go_ring_get_next(r);
+    if n == __go_ring_nil() {
+        return __go_ring_init(r);
+    };
+    return __go_ring_get_prev(r);
+}
+
+// ---------- Ring: move ----------
+
+// Go: if r.next == nil { return r.init() }; then step n
+// elements backward (n < 0) or forward (n >= 0).
+fn go_ring_move(r: *GosRing, n: i64) -> *GosRing {
+    let cur = __go_ring_get_next(r);
+    if cur == __go_ring_nil() {
+        return __go_ring_init(r);
+    };
+    let k = n;
+    let p = r;
+    while k < 0 {
+        p = __go_ring_get_prev(p);
+        k = k + 1;
+    }
+    while k > 0 {
+        p = __go_ring_get_next(p);
+        k = k - 1;
+    }
+    return p;
+}
+
+// ---------- Ring: construction ----------
+
+// Go: if n <= 0 { return nil }; r := new(Ring); p := r;
+// for i := 1; i < n; i++ { p.next = &Ring{prev: p};
+// p = p.next }; p.next = r; r.prev = p; return r.
+fn go_ring_new(n: i64) -> *GosRing {
+    if n <= 0 {
+        return __go_ring_nil();
+    };
+    let e = Box::new(GosRing { next: __go_ring_nil(), prev: __go_ring_nil(), value: go_val_nil() });
+    let r = Box::into_raw(e);
+    let p = __go_ring_id(r);
+    let i = 1;
+    while i < n {
+        let eb = Box::new(GosRing { next: __go_ring_nil(), prev: p, value: go_val_nil() });
+        let ep = Box::into_raw(eb);
+        __go_ring_set_next(p, ep);
+        p = ep;
+        i = i + 1;
+    }
+    __go_ring_set_next(p, r);
+    __go_ring_set_prev(r, p);
+    return r;
+}
+
+// ---------- Ring: link / unlink ----------
+
+// Go: n := r.Next(); if s != nil { p := s.Prev();
+// r.next = s; s.prev = r; n.prev = p; p.next = n };
+// return n. (Go notes multiple assignment cannot be used:
+// evaluation order of LHS is unspecified -- sequential here.)
+fn go_ring_link(r: *GosRing, s: *GosRing) -> *GosRing {
+    let n = go_ring_next(r);
+    if s != __go_ring_nil() {
+        let p = go_ring_prev(s);
+        __go_ring_set_next(r, s);
+        __go_ring_set_prev(s, r);
+        __go_ring_set_prev(n, p);
+        __go_ring_set_next(p, n);
+    };
+    return n;
+}
+
+// Go: if n <= 0 { return nil }; return r.Link(r.Move(n + 1)).
+fn go_ring_unlink(r: *GosRing, n: i64) -> *GosRing {
+    if n <= 0 {
+        return __go_ring_nil();
+    };
+    let m = go_ring_move(r, n + 1);
+    return go_ring_link(r, m);
+}
+
+// ---------- Ring: length ----------
+
+// Go: n := 0; if r != nil { n = 1; for p := r.Next();
+// p != r; p = p.next { n++ } }; return n.
+fn go_ring_len(r: *GosRing) -> i64 {
+    if r == __go_ring_nil() {
+        return 0;
+    };
+    let n = 1;
+    let p = go_ring_next(r);
+    while p != r {
+        n = n + 1;
+        p = __go_ring_get_next(p);
+    }
+    return n;
+}
+
+// ---------- Ring: do ----------
+
+// Go: if r != nil { f(r.Value); for p := r.Next();
+// p != r; p = p.next { f(p.Value) } }.
+fn go_ring_do(r: *GosRing, f: fn(GosVal) -> void) -> void {
+    if r == __go_ring_nil() {
+        return;
+    };
+    f((*r).value);
+    let p = go_ring_next(r);
+    while p != r {
+        f((*p).value);
+        p = __go_ring_get_next(p);
+    }
+    return;
+}
+
+// ---------- demos ----------
+
+// Named no-op callback for the Do demo: closures cannot be
+// passed as fn arguments (probes 1/3), so Do is exercised
+// through a named fn; the traversal order is verified with
+// Next instead (see go_ring_demo_examples).
+fn __go_ring_demo_do_noop(v: GosVal) -> void {
+    return;
+}
+
+// Go's ExampleRing_Len / Next / Prev / Move / Do, in order:
+// New(4).Len() == 4; New(5) filled 0..4, forward iteration
+// 0..4, backward iteration 4..0; Move(3) then forward
+// iteration 3,4,0,1,2; Do called on the moved ring.
+fn go_ring_demo_examples() -> bool {
+    let r4 = go_ring_new(4);
+    if go_ring_len(r4) != 4 {
+        return false;
+    };
+    let r = go_ring_new(5);
+    let n = go_ring_len(r);
+    if n != 5 {
+        return false;
+    };
+    let i = 0;
+    let cur = __go_ring_id(r);
+    while i < n {
+        (*cur).value = go_val_int(i);
+        cur = go_ring_next(cur);
+        i = i + 1;
+    }
+    let j = 0;
+    let c2 = __go_ring_id(r);
+    while j < n {
+        if (*c2).value.i != j {
+            return false;
+        };
+        c2 = go_ring_next(c2);
+        j = j + 1;
+    }
+    let k = 0;
+    let c3 = __go_ring_id(r);
+    while k < n {
+        c3 = go_ring_prev(c3);
+        if (*c3).value.i != n - 1 - k {
+            return false;
+        };
+        k = k + 1;
+    }
+    let m = go_ring_move(r, 3);
+    let mv = __go_ring_id(m);
+    let e = 0;
+    while e < n {
+        if (*mv).value.i != (3 + e) % 5 {
+            return false;
+        };
+        mv = go_ring_next(mv);
+        e = e + 1;
+    }
+    go_ring_do(m, __go_ring_demo_do_noop);
+    if go_ring_len(m) != 5 {
+        return false;
+    };
+    return true;
+}
+
+// Go's ExampleRing_Link / Unlink: two rings of size 2 (0s
+// and 1s) linked into 0,0,1,1; a ring of size 6 (0..5) with
+// 3 elements unlinked, leaving 0,4,5 and removed 1,2,3.
+fn go_ring_demo_link_unlink() -> bool {
+    let r = go_ring_new(2);
+    let s = go_ring_new(2);
+    let lr = go_ring_len(r);
+    let ls = go_ring_len(s);
+    let i = 0;
+    let cr = __go_ring_id(r);
+    while i < lr {
+        (*cr).value = go_val_int(0);
+        cr = go_ring_next(cr);
+        i = i + 1;
+    }
+    let j = 0;
+    let cs = __go_ring_id(s);
+    while j < ls {
+        (*cs).value = go_val_int(1);
+        cs = go_ring_next(cs);
+        j = j + 1;
+    }
+    let rs = go_ring_link(r, s);
+    if go_ring_len(rs) != 4 {
+        return false;
+    };
+    let c = __go_ring_id(rs);
+    let k = 0;
+    while k < 4 {
+        if k < 2 {
+            if (*c).value.i != 0 {
+                return false;
+            };
+        };
+        if k >= 2 {
+            if (*c).value.i != 1 {
+                return false;
+            };
+        };
+        c = go_ring_next(c);
+        k = k + 1;
+    }
+    let u = go_ring_new(6);
+    let nu = go_ring_len(u);
+    let a = 0;
+    let cu = __go_ring_id(u);
+    while a < nu {
+        (*cu).value = go_val_int(a);
+        cu = go_ring_next(cu);
+        a = a + 1;
+    }
+    let rem = go_ring_unlink(u, 3);
+    if rem == __go_ring_nil() {
+        return false;
+    };
+    if go_ring_len(rem) != 3 {
+        return false;
+    };
+    if go_ring_len(u) != 3 {
+        return false;
+    };
+    if (*u).value.i != 0 {
+        return false;
+    };
+    let u1 = go_ring_next(u);
+    if (*u1).value.i != 4 {
+        return false;
+    };
+    let u2 = go_ring_next(u1);
+    if (*u2).value.i != 5 {
+        return false;
+    };
+    if (*rem).value.i != 1 {
+        return false;
+    };
+    let r1 = go_ring_next(rem);
+    if (*r1).value.i != 2 {
+        return false;
+    };
+    let r2 = go_ring_next(r1);
+    if (*r2).value.i != 3 {
+        return false;
+    };
+    return true;
+}
