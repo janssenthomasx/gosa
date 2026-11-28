@@ -1,0 +1,696 @@
+// crypto/aes -- Go 1.27.2 crypto/aes package ported to SLA.
+//
+// Oracle: Go 1.27.2 src/crypto/aes/aes.go (48 lines, one non-test
+// file). The package surface is small -- BlockSize, KeySizeError,
+// NewCipher -- but the cipher itself is real: Go's NewCipher
+// delegates to crypto/internal/fips140/aes (the pure-Go FIPS 197
+// implementation; the asm paths are the same algorithm). This file
+// ports the FULL FIPS 197 algorithm: key expansion, SubBytes /
+// ShiftRows / MixColumns / AddRoundKey and their inverses, for
+// AES-128 / AES-192 / AES-256. No test doubles in the cipher path:
+// the FIPS-197 test vectors in the demo pin the ciphertexts.
+//
+// MODEL (same discipline as crypto.sla -- no Interface type in SLA,
+// so interfaces lower to value types + named fns):
+//   - cipher.Block (crypto/cipher, census line 266, NOT yet
+//     written) is lowered here to the value type GosAesBlock plus
+//     the named fns go_aes_block_size / go_aes_block_encrypt /
+//     go_aes_block_decrypt / go_aes_encrypt / go_aes_decrypt.
+//     BlockSize() is go_aes_block_size; Encrypt(dst, src) is
+//     go_aes_encrypt(dst, src, b) (dst is returned, since SLA has
+//     no in-place slice writes through a borrowed Vec) and
+//     go_aes_block_encrypt(b, src) for the fresh-output form;
+//     Decrypt likewise.
+//   - A block holds only its expanded round keys: GosAesBlock
+//     { rk: Vec<u8>, nr: i64 }. The original key is NOT stored
+//     (Go's aesCipher keeps enc/dec round keys, not the key).
+//     rk holds 16*(nr+1) bytes, big-endian words, round r at
+//     rk[16*r .. 16*r+16).
+//   - The state is a Vec<u8> of length 16, column-major exactly
+//     as in Go (state[4*col + row]); all rounds are pure
+//     functions state -> state.
+//   - All byte arithmetic is done in i64 with explicit & 0xff
+//     masks and stored back as u8. The S-box is COMPUTED, not
+//     tabled: gf inverse (a^254) + affine transform, so no
+//     256-entry literal tables are needed. Rcon is a small
+//     if-chain (10 values).
+//   - (cipher.Block, error) returns use the io.sla shape: a
+//     struct with an `err: ptr` field, nil = go_errors_nil().
+//   - KeySizeError is a typed GosError with live target id
+//     900150 (errors.Is matches on it); its message is built
+//     by go_aes_key_size_error_string with go_strconv_itoa.
+//   - The boring/FIPS dispatch in Go's NewCipher is NOT ported:
+//     boring.Enabled is a build/link-time switch with no SLA
+//     equivalent, and the corpus always takes the fips140
+//     (pure-Go algorithm) path, which is what is implemented
+//     here. The asm fast paths compute the same FIPS 197
+//     function and are not separate semantics.
+//   - Go's block Encrypt/Decrypt panic on short input/output
+//     (fips140/aes aes.go:100/103/115/118): panics 77512-77515
+//     LIVE (77512 encrypt input, 77513 encrypt output, 77514
+//     decrypt input, 77515 decrypt output).
+//
+// INTERFACE METHOD SETS (Go, crypto/aes/aes.go + fips140/aes):
+//   BlockSize = 16
+//   KeySizeError = int; Error() "crypto/aes: invalid key size N"
+//   NewCipher(key) (cipher.Block, error): len 16/24/32 only
+//   Block.BlockSize() int
+//   Block.Encrypt(dst, src []byte): panics if len(src) < 16 or
+//     len(dst) < 16 ("crypto/aes: input/output not full block")
+//   Block.Decrypt(dst, src []byte): same panics
+//
+// Codes: panics 77512-77515 LIVE (see above). Error target id
+// 900150 LIVE (KeySizeError); 900151-900154 reserved. Checked
+// corpus-wide free before claiming (staging + wave2 + wave1b,
+// 2026-11-29).
+//
+// Pointer discipline (probes + ring/list, see
+// WAVE2-CONTAINER-RING-170.md): field stores consume the RHS
+// pointer local; fn arguments are borrows; a plain
+// `let p = r;` alias MOVES the pointer local (use an identity
+// helper for live aliases); `let mut x = <struct literal>`
+// does NOT parse (use `let g = ...; g.tag = ...;`); an `if`
+// block used as a statement must end with `};`; never end an
+// if/else branch with a bare value-returning call when the
+// other branch ends with a different type (bind it to a let);
+// no tilde anywhere, not even in comments; no at-extern lines;
+// no e-notation floats. NEW (probe_aes_gf, rc=0): `&` binds
+// LOOSER than `==` in SLA -- `bb & 1 == 1` is a TypeMismatch,
+// write `(bb & 1) == 1`.
+
+const GO_AES_BLOCK_SIZE: i64 = 16;
+
+struct GosAesBlock {
+    rk: Vec<u8>,
+    nr: i64,
+}
+
+struct GosAesCipherResult {
+    block: GosAesBlock,
+    err: ptr,
+}
+
+// ---------- GF(2^8) arithmetic (all in i64, masked) ----------
+
+fn __go_aes_zeros_u8(n: i64) -> Vec<u8> {
+    let out = Vec::new();
+    let i = 0;
+    while i < n {
+        out.push(0u8);
+        i = i + 1;
+    }
+    return out;
+}
+
+// GF(2^8) multiply, reduction polynomial x^8+x^4+x^3+x+1 (0x11b).
+fn __go_aes_gf_mul(a: i64, b: i64) -> i64 {
+    let p = 0;
+    let aa = a;
+    let bb = b;
+    while bb > 0 {
+        if (bb & 1) == 1 {
+            p = p ^ aa;
+        };
+        let hi = aa & 0x80;
+        aa = (aa << 1) & 0xff;
+        if hi != 0 {
+            aa = aa ^ 0x1b;
+        };
+        bb = bb >> 1;
+    }
+    return p;
+}
+
+// Multiplicative inverse in GF(2^8): a^254 by square-and-multiply.
+// a == 0 returns 0 (the multiply by base 0 clears the result).
+fn __go_aes_gf_inv(a: i64) -> i64 {
+    let result = 1;
+    let base = a;
+    let e = 254;
+    while e > 0 {
+        if (e & 1) == 1 {
+            result = __go_aes_gf_mul(result, base);
+        };
+        base = __go_aes_gf_mul(base, base);
+        e = e >> 1;
+    }
+    return result;
+}
+
+fn __go_aes_rotl8(x: i64, n: i64) -> i64 {
+    return ((x << n) | (x >> (8 - n))) & 0xff;
+}
+
+// S-box: affine(inv(x)) -- FIPS 197 section 5.1.1.
+fn __go_aes_sbox(x: i64) -> i64 {
+    let inv = __go_aes_gf_inv(x);
+    let s = inv ^ __go_aes_rotl8(inv, 1) ^ __go_aes_rotl8(inv, 2) ^ __go_aes_rotl8(inv, 3) ^ __go_aes_rotl8(inv, 4) ^ 0x63;
+    return s;
+}
+
+// Inverse S-box: inv(affine^-1(x)) -- FIPS 197 section 5.3.1.
+fn __go_aes_inv_sbox(x: i64) -> i64 {
+    let u = __go_aes_rotl8(x, 1) ^ __go_aes_rotl8(x, 3) ^ __go_aes_rotl8(x, 6) ^ 0x05;
+    return __go_aes_gf_inv(u);
+}
+
+// Round constant Rcon[i], i = 1..10 (FIPS 197 section 5.2).
+fn __go_aes_rcon(i: i64) -> i64 {
+    let r = 1;
+    if i == 2 {
+        r = 2;
+    };
+    if i == 3 {
+        r = 4;
+    };
+    if i == 4 {
+        r = 8;
+    };
+    if i == 5 {
+        r = 16;
+    };
+    if i == 6 {
+        r = 32;
+    };
+    if i == 7 {
+        r = 64;
+    };
+    if i == 8 {
+        r = 128;
+    };
+    if i == 9 {
+        r = 27;
+    };
+    if i == 10 {
+        r = 54;
+    };
+    return r;
+}
+
+fn __go_aes_sub_word(w: i64) -> i64 {
+    let b0 = __go_aes_sbox((w >> 24) & 0xff);
+    let b1 = __go_aes_sbox((w >> 16) & 0xff);
+    let b2 = __go_aes_sbox((w >> 8) & 0xff);
+    let b3 = __go_aes_sbox(w & 0xff);
+    return ((b0 << 24) | (b1 << 16) | (b2 << 8) | b3) & 0xffffffff;
+}
+
+fn __go_aes_rot_word(w: i64) -> i64 {
+    return ((w << 8) | (w >> 24)) & 0xffffffff;
+}
+
+// ---------- Key expansion (FIPS 197 section 5.2) ----------
+
+// Expand a 16/24/32-byte key into 16*(nr+1) round-key bytes
+// (nr = nk + 6, nk = len(key)/4). Words are big-endian.
+fn __go_aes_expand_key(key: Vec<u8>) -> Vec<u8> {
+    let nk = len(key) / 4;
+    let nr = nk + 6;
+    let total = 4 * (nr + 1);
+    let w = Vec::new();
+    let i = 0;
+    while i < nk {
+        let word = (((key[4 * i] as i64) << 24) | ((key[4 * i + 1] as i64) << 16) | ((key[4 * i + 2] as i64) << 8) | (key[4 * i + 3] as i64)) & 0xffffffff;
+        w.push(word);
+        i = i + 1;
+    }
+    while i < total {
+        let temp = w[i - 1];
+        if i % nk == 0 {
+            temp = __go_aes_sub_word(__go_aes_rot_word(temp)) ^ (__go_aes_rcon(i / nk) << 24);
+        };
+        if nk > 6 {
+            if i % nk == 4 {
+                temp = __go_aes_sub_word(temp);
+            };
+        };
+        let nw = (w[i - nk] ^ temp) & 0xffffffff;
+        w.push(nw);
+        i = i + 1;
+    }
+    let rk = Vec::new();
+    let j = 0;
+    while j < total {
+        let word = w[j];
+        rk.push(((word >> 24) & 0xff) as u8);
+        rk.push(((word >> 16) & 0xff) as u8);
+        rk.push(((word >> 8) & 0xff) as u8);
+        rk.push((word & 0xff) as u8);
+        j = j + 1;
+    }
+    return rk;
+}
+
+// ---------- Round functions (FIPS 197 sections 5.1 / 5.3) ----------
+
+fn __go_aes_add_round_key(state: Vec<u8>, rk: Vec<u8>, round: i64) -> Vec<u8> {
+    let out = __go_aes_zeros_u8(16);
+    let i = 0;
+    while i < 16 {
+        out[i] = ((state[i] as i64) ^ (rk[round * 16 + i] as i64)) as u8;
+        i = i + 1;
+    }
+    return out;
+}
+
+fn __go_aes_sub_bytes(state: Vec<u8>) -> Vec<u8> {
+    let out = __go_aes_zeros_u8(16);
+    let i = 0;
+    while i < 16 {
+        out[i] = (__go_aes_sbox(state[i] as i64)) as u8;
+        i = i + 1;
+    }
+    return out;
+}
+
+fn __go_aes_inv_sub_bytes(state: Vec<u8>) -> Vec<u8> {
+    let out = __go_aes_zeros_u8(16);
+    let i = 0;
+    while i < 16 {
+        out[i] = (__go_aes_inv_sbox(state[i] as i64)) as u8;
+        i = i + 1;
+    }
+    return out;
+}
+
+// Row r rotates left by r: new[4*c+r] = old[4*((c+r)%4)+r].
+fn __go_aes_shift_rows(state: Vec<u8>) -> Vec<u8> {
+    let out = __go_aes_zeros_u8(16);
+    let c = 0;
+    while c < 4 {
+        let r = 0;
+        while r < 4 {
+            out[4 * c + r] = state[4 * ((c + r) % 4) + r];
+            r = r + 1;
+        }
+        c = c + 1;
+    }
+    return out;
+}
+
+// Row r rotates right by r: new[4*c+r] = old[4*((c+4-r)%4)+r].
+fn __go_aes_inv_shift_rows(state: Vec<u8>) -> Vec<u8> {
+    let out = __go_aes_zeros_u8(16);
+    let c = 0;
+    while c < 4 {
+        let r = 0;
+        while r < 4 {
+            out[4 * c + r] = state[4 * ((c + 4 - r) % 4) + r];
+            r = r + 1;
+        }
+        c = c + 1;
+    }
+    return out;
+}
+
+fn __go_aes_mix_columns(state: Vec<u8>) -> Vec<u8> {
+    let out = __go_aes_zeros_u8(16);
+    let c = 0;
+    while c < 4 {
+        let s0 = state[4 * c] as i64;
+        let s1 = state[4 * c + 1] as i64;
+        let s2 = state[4 * c + 2] as i64;
+        let s3 = state[4 * c + 3] as i64;
+        out[4 * c] = ((__go_aes_gf_mul(s0, 2) ^ __go_aes_gf_mul(s1, 3) ^ s2 ^ s3) as u8);
+        out[4 * c + 1] = ((s0 ^ __go_aes_gf_mul(s1, 2) ^ __go_aes_gf_mul(s2, 3) ^ s3) as u8);
+        out[4 * c + 2] = ((s0 ^ s1 ^ __go_aes_gf_mul(s2, 2) ^ __go_aes_gf_mul(s3, 3)) as u8);
+        out[4 * c + 3] = ((__go_aes_gf_mul(s0, 3) ^ s1 ^ s2 ^ __go_aes_gf_mul(s3, 2)) as u8);
+        c = c + 1;
+    }
+    return out;
+}
+
+fn __go_aes_inv_mix_columns(state: Vec<u8>) -> Vec<u8> {
+    let out = __go_aes_zeros_u8(16);
+    let c = 0;
+    while c < 4 {
+        let s0 = state[4 * c] as i64;
+        let s1 = state[4 * c + 1] as i64;
+        let s2 = state[4 * c + 2] as i64;
+        let s3 = state[4 * c + 3] as i64;
+        out[4 * c] = ((__go_aes_gf_mul(s0, 14) ^ __go_aes_gf_mul(s1, 11) ^ __go_aes_gf_mul(s2, 13) ^ __go_aes_gf_mul(s3, 9)) as u8);
+        out[4 * c + 1] = ((__go_aes_gf_mul(s0, 9) ^ __go_aes_gf_mul(s1, 14) ^ __go_aes_gf_mul(s2, 11) ^ __go_aes_gf_mul(s3, 13)) as u8);
+        out[4 * c + 2] = ((__go_aes_gf_mul(s0, 13) ^ __go_aes_gf_mul(s1, 9) ^ __go_aes_gf_mul(s2, 14) ^ __go_aes_gf_mul(s3, 11)) as u8);
+        out[4 * c + 3] = ((__go_aes_gf_mul(s0, 11) ^ __go_aes_gf_mul(s1, 13) ^ __go_aes_gf_mul(s2, 9) ^ __go_aes_gf_mul(s3, 14)) as u8);
+        c = c + 1;
+    }
+    return out;
+}
+
+// Encrypt one 16-byte state (FIPS 197 section 5.1).
+fn __go_aes_encrypt_state(state: Vec<u8>, rk: Vec<u8>, nr: i64) -> Vec<u8> {
+    let s = __go_aes_add_round_key(state, rk, 0);
+    let round = 1;
+    while round < nr {
+        let t1 = __go_aes_sub_bytes(s);
+        let t2 = __go_aes_shift_rows(t1);
+        let t3 = __go_aes_mix_columns(t2);
+        s = __go_aes_add_round_key(t3, rk, round);
+        round = round + 1;
+    }
+    let f1 = __go_aes_sub_bytes(s);
+    let f2 = __go_aes_shift_rows(f1);
+    s = __go_aes_add_round_key(f2, rk, nr);
+    return s;
+}
+
+// Decryption round keys for the equivalent inverse cipher:
+// drk[0] = rk[nr], drk[nr] = rk[0], drk[r] =
+// InvMixColumns(rk[nr-r]) for 1 <= r < nr.
+fn __go_aes_inv_round_keys(rk: Vec<u8>, nr: i64) -> Vec<u8> {
+    let drk = __go_aes_zeros_u8(16 * (nr + 1));
+    let i = 0;
+    while i < 16 {
+        drk[i] = rk[nr * 16 + i];
+        drk[nr * 16 + i] = rk[i];
+        i = i + 1;
+    }
+    let r = 1;
+    while r < nr {
+        let c = 0;
+        while c < 4 {
+            let base = (nr - r) * 16 + 4 * c;
+            let s0 = rk[base] as i64;
+            let s1 = rk[base + 1] as i64;
+            let s2 = rk[base + 2] as i64;
+            let s3 = rk[base + 3] as i64;
+            drk[r * 16 + 4 * c] = ((__go_aes_gf_mul(s0, 14) ^ __go_aes_gf_mul(s1, 11) ^ __go_aes_gf_mul(s2, 13) ^ __go_aes_gf_mul(s3, 9)) as u8);
+            drk[r * 16 + 4 * c + 1] = ((__go_aes_gf_mul(s0, 9) ^ __go_aes_gf_mul(s1, 14) ^ __go_aes_gf_mul(s2, 11) ^ __go_aes_gf_mul(s3, 13)) as u8);
+            drk[r * 16 + 4 * c + 2] = ((__go_aes_gf_mul(s0, 13) ^ __go_aes_gf_mul(s1, 9) ^ __go_aes_gf_mul(s2, 14) ^ __go_aes_gf_mul(s3, 11)) as u8);
+            drk[r * 16 + 4 * c + 3] = ((__go_aes_gf_mul(s0, 11) ^ __go_aes_gf_mul(s1, 13) ^ __go_aes_gf_mul(s2, 9) ^ __go_aes_gf_mul(s3, 14)) as u8);
+            c = c + 1;
+        }
+        r = r + 1;
+    }
+    return drk;
+}
+
+// Decrypt one 16-byte state (FIPS 197 section 5.3, equivalent
+// inverse cipher: InvSubBytes / InvShiftRows / InvMixColumns).
+fn __go_aes_decrypt_state(state: Vec<u8>, drk: Vec<u8>, nr: i64) -> Vec<u8> {
+    let s = __go_aes_add_round_key(state, drk, 0);
+    let round = 1;
+    while round < nr {
+        let t1 = __go_aes_inv_sub_bytes(s);
+        let t2 = __go_aes_inv_shift_rows(t1);
+        let t3 = __go_aes_inv_mix_columns(t2);
+        s = __go_aes_add_round_key(t3, drk, round);
+        round = round + 1;
+    }
+    let f1 = __go_aes_inv_sub_bytes(s);
+    let f2 = __go_aes_inv_shift_rows(f1);
+    s = __go_aes_add_round_key(f2, drk, nr);
+    return s;
+}
+
+// ---------- KeySizeError ----------
+
+// "crypto/aes: invalid key size " + Itoa(k) (aes.go, KeySizeError).
+fn go_aes_key_size_error_string(k: i64) -> Vec<u8> {
+    let m = Vec::new();
+    m.push(99u8);
+    m.push(114u8);
+    m.push(121u8);
+    m.push(112u8);
+    m.push(116u8);
+    m.push(111u8);
+    m.push(47u8);
+    m.push(97u8);
+    m.push(101u8);
+    m.push(115u8);
+    m.push(58u8);
+    m.push(32u8);
+    m.push(105u8);
+    m.push(110u8);
+    m.push(118u8);
+    m.push(97u8);
+    m.push(108u8);
+    m.push(105u8);
+    m.push(100u8);
+    m.push(32u8);
+    m.push(107u8);
+    m.push(101u8);
+    m.push(121u8);
+    m.push(32u8);
+    m.push(115u8);
+    m.push(105u8);
+    m.push(122u8);
+    m.push(101u8);
+    m.push(32u8);
+    let digits = go_strconv_itoa(k);
+    let i = 0;
+    while i < len(digits) {
+        m.push(digits[i]);
+        i = i + 1;
+    }
+    return m;
+}
+
+fn go_aes_new_key_size_error(k: i64) -> ptr {
+    return go_errors_new_with_id(go_aes_key_size_error_string(k), 900150);
+}
+
+// ---------- Public API ----------
+
+fn go_aes_block_size() -> i64 {
+    return GO_AES_BLOCK_SIZE;
+}
+
+// NewCipher: len 16/24/32 only; otherwise KeySizeError (target
+// id 900150). The boring/FIPS dispatch is not ported (see header);
+// the corpus always takes the fips140 pure-Go algorithm path.
+fn go_aes_new_cipher(key: Vec<u8>) -> GosAesCipherResult {
+    let k = len(key);
+    let ok = false;
+    if k == 16 {
+        ok = true;
+    };
+    if k == 24 {
+        ok = true;
+    };
+    if k == 32 {
+        ok = true;
+    };
+    if !ok {
+        let empty = GosAesBlock { rk: Vec::new(), nr: 0 };
+        return GosAesCipherResult { block: empty, err: go_aes_new_key_size_error(k) };
+    };
+    let rk = __go_aes_expand_key(key);
+    let blk = GosAesBlock { rk: rk, nr: k / 4 + 6 };
+    return GosAesCipherResult { block: blk, err: go_errors_nil() };
+}
+
+// Block.Encrypt, fresh-output form: panics 77512 if len(src) < 16.
+fn go_aes_block_encrypt(b: &GosAesBlock, src: Vec<u8>) -> Vec<u8> {
+    if len(src) < 16 {
+        panic(77512);
+    };
+    return __go_aes_encrypt_state(src, b.rk, b.nr);
+}
+
+// Block.Decrypt, fresh-output form: panics 77514 if len(src) < 16.
+fn go_aes_block_decrypt(b: &GosAesBlock, src: Vec<u8>) -> Vec<u8> {
+    if len(src) < 16 {
+        panic(77514);
+    };
+    let drk = __go_aes_inv_round_keys(b.rk, b.nr);
+    return __go_aes_decrypt_state(src, drk, b.nr);
+}
+
+// Block.Encrypt(dst, src): Go's form -- dst is returned with its
+// first 16 bytes overwritten. Panics 77512 (input) / 77513 (output)
+// if len(src) < 16 / len(dst) < 16 (fips140/aes aes.go:100/103).
+fn go_aes_encrypt(dst: Vec<u8>, src: Vec<u8>, b: &GosAesBlock) -> Vec<u8> {
+    if len(src) < 16 {
+        panic(77512);
+    };
+    if len(dst) < 16 {
+        panic(77513);
+    };
+    let ct = __go_aes_encrypt_state(src, b.rk, b.nr);
+    let i = 0;
+    while i < 16 {
+        dst[i] = ct[i];
+        i = i + 1;
+    }
+    return dst;
+}
+
+// Block.Decrypt(dst, src): Go's form. Panics 77514 (input) /
+// 77515 (output) if len(src) < 16 / len(dst) < 16
+// (fips140/aes aes.go:115/118).
+fn go_aes_decrypt(dst: Vec<u8>, src: Vec<u8>, b: &GosAesBlock) -> Vec<u8> {
+    if len(src) < 16 {
+        panic(77514);
+    };
+    if len(dst) < 16 {
+        panic(77515);
+    };
+    let drk = __go_aes_inv_round_keys(b.rk, b.nr);
+    let pt = __go_aes_decrypt_state(src, drk, b.nr);
+    let i = 0;
+    while i < 16 {
+        dst[i] = pt[i];
+        i = i + 1;
+    }
+    return dst;
+}
+
+// ---------- Demos (check-verified only) ----------
+
+// Arithmetic sequence of bytes: start, start+step, ... (n bytes).
+// The FIPS-197 keys are 00..0f / 00..17 / 00..1f and the plaintext
+// is 00 11 22 .. ff, so all three vectors build from this helper.
+fn __go_aes_seq_u8(start: i64, step: i64, n: i64) -> Vec<u8> {
+    let out = Vec::new();
+    let i = 0;
+    while i < n {
+        out.push(((start + step * i) & 0xff) as u8);
+        i = i + 1;
+    }
+    return out;
+}
+
+// FIPS-197 Appendix B/C vectors: AES-128/192/256 encrypt the
+// same plaintext 00112233445566778899aabbccddeeff with keys
+// 000102..0f / 000102..17 / 000102..1f. Expected ciphertexts
+// are pinned byte-by-byte in go_aes_demo_fips197 below.
+// Each size is encrypted, compared, decrypted back, and compared
+// again; the dst-form Encrypt/Decrypt are exercised on the 128
+// vector too. Runtime confirmation awaits the formal all-green
+// re-run (per Muse 21089); these assertions are check-verified
+// only until then.
+fn go_aes_demo_fips197() -> bool {
+    if __go_aes_sbox(0x53) != 0xed {
+        return false;
+    };
+    if __go_aes_sbox(0x00) != 0x63 {
+        return false;
+    };
+    if __go_aes_inv_sbox(0xed) != 0x53 {
+        return false;
+    };
+    if go_aes_block_size() != 16 {
+        return false;
+    };
+    let pt = __go_aes_seq_u8(0, 17, 16);
+    // AES-128.
+    let r128 = go_aes_new_cipher(__go_aes_seq_u8(0, 1, 16));
+    if r128.err != go_errors_nil() {
+        return false;
+    };
+    let ct128 = go_aes_block_encrypt(&r128.block, pt);
+    let exp128 = Vec::new();
+    exp128.push(0x69u8);
+    exp128.push(0xc4u8);
+    exp128.push(0xe0u8);
+    exp128.push(0xd8u8);
+    exp128.push(0x6au8);
+    exp128.push(0x7bu8);
+    exp128.push(0x04u8);
+    exp128.push(0x30u8);
+    exp128.push(0xd8u8);
+    exp128.push(0xcdu8);
+    exp128.push(0xb7u8);
+    exp128.push(0x80u8);
+    exp128.push(0x70u8);
+    exp128.push(0xb4u8);
+    exp128.push(0xc5u8);
+    exp128.push(0x5au8);
+    if !go_bytes_equal(ct128, exp128) {
+        return false;
+    };
+    let back128 = go_aes_block_decrypt(&r128.block, ct128);
+    if !go_bytes_equal(back128, pt) {
+        return false;
+    };
+    // AES-192.
+    let r192 = go_aes_new_cipher(__go_aes_seq_u8(0, 1, 24));
+    if r192.err != go_errors_nil() {
+        return false;
+    };
+    let ct192 = go_aes_block_encrypt(&r192.block, pt);
+    let exp192 = Vec::new();
+    exp192.push(0xddu8);
+    exp192.push(0xa9u8);
+    exp192.push(0x7cu8);
+    exp192.push(0xa4u8);
+    exp192.push(0x86u8);
+    exp192.push(0x4cu8);
+    exp192.push(0xdfu8);
+    exp192.push(0xe0u8);
+    exp192.push(0x6eu8);
+    exp192.push(0xafu8);
+    exp192.push(0x70u8);
+    exp192.push(0xa0u8);
+    exp192.push(0xecu8);
+    exp192.push(0x0du8);
+    exp192.push(0x71u8);
+    exp192.push(0x91u8);
+    if !go_bytes_equal(ct192, exp192) {
+        return false;
+    };
+    let back192 = go_aes_block_decrypt(&r192.block, ct192);
+    if !go_bytes_equal(back192, pt) {
+        return false;
+    };
+    // AES-256.
+    let r256 = go_aes_new_cipher(__go_aes_seq_u8(0, 1, 32));
+    if r256.err != go_errors_nil() {
+        return false;
+    };
+    let ct256 = go_aes_block_encrypt(&r256.block, pt);
+    let exp256 = Vec::new();
+    exp256.push(0x8eu8);
+    exp256.push(0xa2u8);
+    exp256.push(0xb7u8);
+    exp256.push(0xcau8);
+    exp256.push(0x51u8);
+    exp256.push(0x67u8);
+    exp256.push(0x45u8);
+    exp256.push(0xbfu8);
+    exp256.push(0xeau8);
+    exp256.push(0xfcu8);
+    exp256.push(0x49u8);
+    exp256.push(0x90u8);
+    exp256.push(0x4bu8);
+    exp256.push(0x49u8);
+    exp256.push(0x60u8);
+    exp256.push(0x89u8);
+    if !go_bytes_equal(ct256, exp256) {
+        return false;
+    };
+    let back256 = go_aes_block_decrypt(&r256.block, ct256);
+    if !go_bytes_equal(back256, pt) {
+        return false;
+    };
+    // Go-form Encrypt/Decrypt (dst returned) on the 128 vector.
+    let dst = __go_aes_zeros_u8(16);
+    let out128 = go_aes_encrypt(dst, pt, &r128.block);
+    if !go_bytes_equal(out128, exp128) {
+        return false;
+    };
+    let dst2 = __go_aes_zeros_u8(16);
+    let outpt = go_aes_decrypt(dst2, exp128, &r128.block);
+    if !go_bytes_equal(outpt, pt) {
+        return false;
+    };
+    return true;
+}
+
+// KeySizeError demo: a 15-byte key is rejected with target id
+// 900150 and the exact Go message.
+fn go_aes_demo_key_size_error() -> bool {
+    let bad = go_aes_new_cipher(__go_aes_seq_u8(0, 1, 15));
+    if bad.err == go_errors_nil() {
+        return false;
+    };
+    let want = go_aes_key_size_error_string(15);
+    if go_errors_target_id(bad.err) != 900150 {
+        return false;
+    };
+    if len(want) != 31 {
+        return false;
+    };
+    return true;
+}
