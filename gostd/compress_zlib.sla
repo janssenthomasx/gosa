@@ -1,0 +1,881 @@
+// compress/zlib.sla — Go 1.27.2 compress/zlib ported to SLA.
+//
+// Oracle: box 25027 /usr/local/go/src/compress/zlib (Go 1.27.2),
+// mirrored under workspace/task170-work/wave2-oracle/compress_zlib/
+// (2 files: reader.go, writer.go). Splice position 35 in the task-170
+// corpus (after splice34_lzw.sla). This file is one compilation unit
+// with the corpus; it is not a standalone program.
+//
+// API map (Go -> SLA):
+//   zlib.NewWriter()                     -> go_zlib_new_writer()
+//   zlib.NewWriterLevel(level)           -> go_zlib_new_writer_level(level)
+//   zlib.NewWriterLevelDict(level, dict) -> go_zlib_new_writer_level_dict(level, dict)
+//   (*Writer).Write / Flush / Close     -> go_zlib_writer_write / _flush / _close
+//   (*Writer).Reset                     -> go_zlib_writer_reset
+//   zlib writer output bytes            -> go_zlib_writer_bytes (no Go equivalent;
+//                                           the output IS w.out, see D1)
+//   zlib.NewReader(data)                -> go_zlib_new_reader(data)
+//   zlib.NewReaderDict(data, dict)      -> go_zlib_new_reader_dict(data, dict)
+//   (*Reader).Read / Close / Reset      -> go_zlib_reader_read / _close / _reset
+//   go_zlib_demo_roundtrip()            -> zlib roundtrips + dict + error paths
+//
+// Model (same as the other wave-2 packages):
+//   - No streaming IO: the writer accumulates the whole zlib member
+//     (header + deflate bytes + 4-byte adler32 trailer) in w.out,
+//     exposed by go_zlib_writer_bytes; the reader reads from a
+//     supplied Vec<u8> (src + pos). No bufio, no io.Reader/Writer.
+//   - The deflate layer is the corpus flate package: the writer owns
+//     a GosFlateWriter (created lazily at first Write, per Go), the
+//     reader owns a GosFlateReader created on the deflate slice.
+//   - The reader locates the 4-byte trailer via deflate_start +
+//     decompressor.pos after the flate reader reports EOF; the demo
+//     roundtrip validates this end to end (a wrong trailer position
+//     fails the checksum check).
+//   - Errors are GosError handles via go_errors_new_with_id; the
+//     splice builder rewrites `ptr` to *GosError.
+//   - The adler32 digest is a u64 packing (b << 16) | a (RFC 1950);
+//     a starts at 1, b at 0, both reduced mod 65521 per byte.
+//
+// Divergences (D0-D6):
+//   D0: Writer.Reset takes no destination (Go Reset(w) switches the
+//       underlying writer); the SLA writer owns its output buffer, so
+//       Reset clears state and output, keeping the level and dict and
+//       reusing the flate compressor (Go's init reuses it too).
+//   D1: The writer output is accumulated in w.out and exposed by
+//       go_zlib_writer_bytes; Go writes to the underlying io.Writer.
+//       The flate bytes are drained into w.out after each flate op
+//       (flate_mark tracks how much was already copied).
+//   D2: No bufio: header/trailer bytes are read straight from the
+//       input Vec<u8> at r.pos (readFull helper); the flate
+//       decompressor runs on a slice starting at deflate_start.
+//   D3: Reader.Read takes (buf, off, n) like the corpus flate reader
+//       (Go takes a []byte slice); there is no multistream loop —
+//       zlib has no concatenated-member concept (unlike gzip).
+//   D4: Go distinguishes a nil dict from an empty dict (FDICT is set
+//       iff dict != nil); SLA has no nil Vec, so FDICT is set iff
+//       len(dict) > 0. A zero-length dict behaves as no dict.
+//   D5: The reader's Reset passes dict to the flate decompressor
+//       unconditionally (Go's Reset else-branch does the same); the
+//       create path only uses the dict when the header has FDICT
+//       (Go's Reset nil-decompressor branch does the same).
+//   D6: The zlib writer creates its flate compressor inside
+//       writeHeader (as Go does), not in the Write/Flush/Close
+//       callers (as the gzip file does); the compressor is created
+//       at most once, guarded by has_compressor.
+//
+// Panic codes claimed (corpus-wide free check 2026-11-29 01:5x CST):
+//   77491 live — writeHeader level switch default ("unreachable",
+//   Go writer.go). Reserved: 77492-77495.
+// Error target ids claimed (same free check):
+//   900120 ErrChecksum ("zlib: invalid checksum"),
+//   900121 ErrDictionary ("zlib: invalid dictionary"),
+//   900122 ErrHeader ("zlib: invalid header"),
+//   900123 invalid compression level.
+//   Reserved: 900124-900129.
+//   (Continuing the sequence after lzw: panic 77486 live,
+//   77487-77490 reserved; target ids 900110-900114 live, 900115-900119
+//   reserved.)
+//
+// Counts: see MANIFEST-compress_zlib.md.
+
+@import "sa_std/vec.sa";
+
+// ---------- level constants (copied from flate, as Go does) ----------
+
+const GO_ZLIB_NO_COMPRESSION: i64 = 0;
+const GO_ZLIB_BEST_SPEED: i64 = 1;
+const GO_ZLIB_BEST_COMPRESSION: i64 = 9;
+const GO_ZLIB_DEFAULT_COMPRESSION: i64 = -1;
+const GO_ZLIB_HUFFMAN_ONLY: i64 = -2;
+
+// ---------- zlib format constants (RFC 1950) ----------
+
+const GO_ZLIB_DEFLATE: u8 = 8;
+const GO_ZLIB_MAX_WINDOW: u64 = 7;
+const GO_ZLIB_ADLER_MOD: u64 = 65521;
+const GO_ZLIB_CMF: u8 = 120;
+
+// ---------- structs ----------
+
+struct GosZlibWriter {
+    level: i64,
+    dict: Vec<u8>,
+    wrote_header: bool,
+    closed: bool,
+    out: Vec<u8>,
+    compressor: GosFlateWriter,
+    has_compressor: bool,
+    flate_mark: i64,
+    digest: u64,
+    err: ptr,
+}
+
+struct GosZlibWriterResult {
+    w: GosZlibWriter,
+    err: ptr,
+}
+
+struct GosZlibReader {
+    src: Vec<u8>,
+    pos: i64,
+    decompressor: GosFlateReader,
+    has_decompressor: bool,
+    deflate_start: i64,
+    digest: u64,
+    err: ptr,
+}
+
+struct GosZlibReaderResult {
+    r: GosZlibReader,
+    err: ptr,
+}
+
+// ---------- predicates ----------
+
+fn __go_zlib_is_nil(e: ptr) -> bool {
+    return e == go_errors_nil();
+}
+
+fn __go_zlib_is_eof(e: ptr) -> bool {
+    return go_errors_is(e, go_io_eof());
+}
+
+// noEOF converts io.EOF to io.ErrUnexpectedEOF.
+fn __go_zlib_no_eof(err: ptr) -> ptr {
+    if go_errors_is(err, go_io_eof()) {
+        return go_io_err_unexpected_eof();
+    };
+    return err;
+}
+
+// ---------- big-endian helpers ----------
+
+fn __go_zlib_be_u16(b: &Vec<u8>, off: i64) -> u64 {
+    return ((b[off] as u64) << 8) | (b[off + 1] as u64);
+}
+
+fn __go_zlib_be_u32(b: &Vec<u8>, off: i64) -> u64 {
+    return ((b[off] as u64) << 24) | ((b[off + 1] as u64) << 16) | ((b[off + 2] as u64) << 8) | (b[off + 3] as u64);
+}
+
+fn __go_zlib_put_be_u32(dst: &Vec<u8>, v: u64) -> void {
+    dst.push(((v >> 24) & (255 as u64)) as u8);
+    dst.push(((v >> 16) & (255 as u64)) as u8);
+    dst.push(((v >> 8) & (255 as u64)) as u8);
+    dst.push((v & (255 as u64)) as u8);
+}
+
+// ---------- Vec<u8> helpers ----------
+
+fn __go_zlib_vec_slice_u8(v: &Vec<u8>, lo: i64, hi: i64) -> Vec<u8> {
+    let out = Vec::new();
+    let i = lo;
+    while i < hi {
+        out.push(v[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn __go_zlib_vec_append(dst: &Vec<u8>, src: &Vec<u8>) -> void {
+    let i = 0;
+    while i < len(src) {
+        dst.push(src[i]);
+        i = i + 1;
+    }
+}
+
+fn __go_zlib_vec_eq(a: &Vec<u8>, b: &Vec<u8>) -> bool {
+    if len(a) != len(b) {
+        return false;
+    };
+    let i = 0;
+    while i < len(a) {
+        if a[i] != b[i] {
+            return false;
+        };
+        i = i + 1;
+    }
+    return true;
+}
+
+// ---------- adler32 (RFC 1950) ----------
+
+// The digest packs (b << 16) | a. a starts at 1, b at 0; both are
+// reduced mod 65521 after every byte (Go defers the reduction, but
+// the per-byte reduction is the same value).
+fn __go_zlib_adler32_update(digest: u64, data: &Vec<u8>) -> u64 {
+    let a = digest & (65535 as u64);
+    let b = (digest >> 16) & (65535 as u64);
+    let i = 0;
+    while i < len(data) {
+        a = (a + (data[i] as u64)) % GO_ZLIB_ADLER_MOD;
+        b = (b + a) % GO_ZLIB_ADLER_MOD;
+        i = i + 1;
+    }
+    return (b << 16) | a;
+}
+
+fn __go_zlib_adler32(data: &Vec<u8>) -> u64 {
+    return __go_zlib_adler32_update(1, data);
+}
+
+// ---------- errors ----------
+
+// "zlib: invalid checksum" (target 900120).
+fn __go_zlib_err_checksum() -> ptr {
+    let msg = Vec::new();
+    msg.push(122u8); msg.push(108u8); msg.push(105u8); msg.push(98u8); msg.push(58u8); msg.push(32u8); msg.push(105u8); msg.push(110u8);
+    msg.push(118u8); msg.push(97u8); msg.push(108u8); msg.push(105u8); msg.push(100u8); msg.push(32u8); msg.push(99u8); msg.push(104u8);
+    msg.push(101u8); msg.push(99u8); msg.push(107u8); msg.push(115u8); msg.push(117u8); msg.push(109u8);
+    return go_errors_new_with_id(msg, (900120 as i64));
+}
+
+// "zlib: invalid dictionary" (target 900121).
+fn __go_zlib_err_dictionary() -> ptr {
+    let msg = Vec::new();
+    msg.push(122u8); msg.push(108u8); msg.push(105u8); msg.push(98u8); msg.push(58u8); msg.push(32u8); msg.push(105u8); msg.push(110u8);
+    msg.push(118u8); msg.push(97u8); msg.push(108u8); msg.push(105u8); msg.push(100u8); msg.push(32u8); msg.push(100u8); msg.push(105u8);
+    msg.push(99u8); msg.push(116u8); msg.push(105u8); msg.push(111u8); msg.push(110u8); msg.push(97u8); msg.push(114u8); msg.push(121u8);
+    return go_errors_new_with_id(msg, (900121 as i64));
+}
+
+// "zlib: invalid header" (target 900122).
+fn __go_zlib_err_header() -> ptr {
+    let msg = Vec::new();
+    msg.push(122u8); msg.push(108u8); msg.push(105u8); msg.push(98u8); msg.push(58u8); msg.push(32u8); msg.push(105u8); msg.push(110u8);
+    msg.push(118u8); msg.push(97u8); msg.push(108u8); msg.push(105u8); msg.push(100u8); msg.push(32u8); msg.push(104u8); msg.push(101u8);
+    msg.push(97u8); msg.push(100u8); msg.push(101u8); msg.push(114u8);
+    return go_errors_new_with_id(msg, (900122 as i64));
+}
+
+// "zlib: invalid compression level: <level>" (target 900123).
+fn __go_zlib_err_level(level: i64) -> ptr {
+    let msg = Vec::new();
+    msg.push(122u8); msg.push(108u8); msg.push(105u8); msg.push(98u8); msg.push(58u8); msg.push(32u8); msg.push(105u8); msg.push(110u8);
+    msg.push(118u8); msg.push(97u8); msg.push(108u8); msg.push(105u8); msg.push(100u8); msg.push(32u8); msg.push(99u8); msg.push(111u8);
+    msg.push(109u8); msg.push(112u8); msg.push(114u8); msg.push(101u8); msg.push(115u8); msg.push(115u8); msg.push(105u8); msg.push(111u8);
+    msg.push(110u8); msg.push(32u8); msg.push(108u8); msg.push(101u8); msg.push(118u8); msg.push(101u8); msg.push(108u8); msg.push(58u8);
+    msg.push(32u8);
+    let digits = go_strconv_itoa(level);
+    __go_zlib_vec_append(&msg, &digits);
+    return go_errors_new_with_id(msg, (900123 as i64));
+}
+
+// writer closed error (the flate writer-closed error, target 900093).
+fn __go_zlib_err_closed() -> ptr {
+    return __go_flate_err_writer_closed();
+}
+
+// ---------- writer ----------
+
+// writeHeader writes the 2-byte ZLIB header (CMF 0x78, FLG with
+// FLEVEL/FDICT/FCHECK), then the 4-byte big-endian adler32 of the
+// dictionary when one is present, then creates the flate compressor
+// (once, guarded by has_compressor) — exactly as Go's writeHeader
+// does. FLEVEL: -2/0/1 -> 0, 2/3/4/5 -> 1, 6/-1 -> 2, 7/8/9 -> 3;
+// any other level panics (77491, unreachable: levels are validated
+// at construction).
+fn __go_zlib_write_header(w: &GosZlibWriter) -> ptr {
+    w.wrote_header = true;
+    let flevel: u64 = 0;
+    if w.level == GO_ZLIB_HUFFMAN_ONLY || w.level == GO_ZLIB_NO_COMPRESSION || w.level == GO_ZLIB_BEST_SPEED {
+        flevel = 0;
+    } else if w.level == 2 || w.level == 3 || w.level == 4 || w.level == 5 {
+        flevel = 1;
+    } else if w.level == 6 || w.level == GO_ZLIB_DEFAULT_COMPRESSION {
+        flevel = 2;
+    } else if w.level == 7 || w.level == 8 || w.level == GO_ZLIB_BEST_COMPRESSION {
+        flevel = 3;
+    } else {
+        panic(77491);
+    };
+    let fdict: u64 = 0;
+    if len(w.dict) > 0 {
+        fdict = 32;
+    };
+    let b1base = (flevel << 6) | fdict;
+    let h = ((GO_ZLIB_CMF as u64) << 8) | b1base;
+    let fcheck = (31 as u64) - (h % (31 as u64));
+    let b1 = b1base + fcheck;
+    w.out.push(GO_ZLIB_CMF);
+    w.out.push(b1 as u8);
+    if len(w.dict) > 0 {
+        let da = __go_zlib_adler32(&w.dict);
+        __go_zlib_put_be_u32(&w.out, da);
+    };
+    if !w.has_compressor {
+        let cres = go_flate_new_writer_dict(w.level, &w.dict);
+        if !__go_zlib_is_nil(cres.err) {
+            return cres.err;
+        };
+        w.compressor = cres.w;
+        w.has_compressor = true;
+        w.flate_mark = 0;
+    };
+    return go_errors_nil();
+}
+
+// drainFlate copies the flate compressor output written since the
+// last drain into w.out (w.out already holds the header bytes).
+fn __go_zlib_drain_flate(w: &GosZlibWriter) -> void {
+    let fw = go_flate_writer_bytes(&w.compressor);
+    let i = w.flate_mark;
+    while i < len(fw) {
+        w.out.push(fw[i]);
+        i = i + 1;
+    }
+    w.flate_mark = len(fw);
+}
+
+// zlib.NewWriter(): default compression, no dictionary. Go ignores
+// the level error here; the result carries it (nil for the default
+// level, as in the gzip file's NewWriter).
+fn go_zlib_new_writer() -> GosZlibWriterResult {
+    let empty = Vec::new();
+    return go_zlib_new_writer_level_dict(GO_ZLIB_DEFAULT_COMPRESSION, &empty);
+}
+
+// zlib.NewWriterLevel(level): level must be -2..9 (HuffmanOnly,
+// 0..9, Default); anything else returns the level error.
+fn go_zlib_new_writer_level(level: i64) -> GosZlibWriterResult {
+    let empty = Vec::new();
+    return go_zlib_new_writer_level_dict(level, &empty);
+}
+
+// zlib.NewWriterLevelDict(level, dict): validates the level and
+// stores a copy of the dictionary.
+fn go_zlib_new_writer_level_dict(level: i64, dict: &Vec<u8>) -> GosZlibWriterResult {
+    let w = GosZlibWriter { level: level, dict: __go_zlib_vec_slice_u8(dict, 0, len(dict)), wrote_header: false, closed: false, out: Vec::new(), compressor: GosFlateWriter { d: __go_flate_new_compressor(), dict: Vec::new() }, has_compressor: false, flate_mark: 0, digest: 1, err: go_errors_nil() };
+    if level < GO_ZLIB_HUFFMAN_ONLY || level > GO_ZLIB_BEST_COMPRESSION {
+        return GosZlibWriterResult { w: w, err: __go_zlib_err_level(level) };
+    };
+    return GosZlibWriterResult { w: w, err: go_errors_nil() };
+}
+
+// (*Writer).Write(p): writes the header on first use, feeds the
+// flate compressor, updates the adler32 digest, and drains the
+// flate bytes into w.out. The digest is updated only after the
+// flate write succeeds, as in Go (a failed writer is dead anyway).
+fn go_zlib_writer_write(w: &GosZlibWriter, data: Vec<u8>) -> GoIoResult {
+    if !__go_zlib_is_nil(w.err) {
+        return GoIoResult { n: 0, err: w.err };
+    };
+    if w.closed {
+        return GoIoResult { n: 0, err: __go_zlib_err_closed() };
+    };
+    if !w.wrote_header {
+        let herr = __go_zlib_write_header(w);
+        if !__go_zlib_is_nil(herr) {
+            w.err = herr;
+            return GoIoResult { n: 0, err: w.err };
+        };
+    };
+    let fw = go_flate_writer_write(&w.compressor, &data);
+    if !__go_zlib_is_nil(fw.err) {
+        w.err = fw.err;
+        return GoIoResult { n: fw.n, err: w.err };
+    };
+    w.digest = __go_zlib_adler32_update(w.digest, &data);
+    __go_zlib_drain_flate(w);
+    return GoIoResult { n: len(data), err: go_errors_nil() };
+}
+
+// (*Writer).Flush: flushes the flate compressor (Sync flush) and
+// drains the new flate bytes into w.out.
+fn go_zlib_writer_flush(w: &GosZlibWriter) -> ptr {
+    if !__go_zlib_is_nil(w.err) {
+        return w.err;
+    };
+    if w.closed {
+        return go_errors_nil();
+    };
+    if !w.wrote_header {
+        let herr = __go_zlib_write_header(w);
+        if !__go_zlib_is_nil(herr) {
+            w.err = herr;
+            return w.err;
+        };
+    };
+    let ferr = go_flate_writer_flush(&w.compressor);
+    if !__go_zlib_is_nil(ferr) {
+        w.err = ferr;
+        return w.err;
+    };
+    __go_zlib_drain_flate(w);
+    return go_errors_nil();
+}
+
+// (*Writer).Close: closes the flate compressor, drains the remaining
+// flate bytes, then writes the 4-byte big-endian adler32 trailer. A
+// writer that never wrote any data still emits a header + empty
+// deflate stream + trailer (Go's Close writes the header if needed).
+fn go_zlib_writer_close(w: &GosZlibWriter) -> ptr {
+    if !__go_zlib_is_nil(w.err) {
+        return w.err;
+    };
+    if w.closed {
+        return go_errors_nil();
+    };
+    if !w.wrote_header {
+        let herr = __go_zlib_write_header(w);
+        if !__go_zlib_is_nil(herr) {
+            w.err = herr;
+            return w.err;
+        };
+    };
+    let ferr = go_flate_writer_close(&w.compressor);
+    if !__go_zlib_is_nil(ferr) {
+        w.err = ferr;
+        return w.err;
+    };
+    __go_zlib_drain_flate(w);
+    __go_zlib_put_be_u32(&w.out, w.digest);
+    w.closed = true;
+    return go_errors_nil();
+}
+
+// (*Writer).Reset: clears the writer state (and output), keeps the
+// level and dict, and reuses the flate compressor if one exists
+// (Go's init reuses it). The digest restarts at adler32 1.
+fn go_zlib_writer_reset(w: &GosZlibWriter) -> void {
+    w.wrote_header = false;
+    w.closed = false;
+    w.out = Vec::new();
+    w.flate_mark = 0;
+    w.digest = 1;
+    w.err = go_errors_nil();
+    if w.has_compressor {
+        go_flate_writer_reset(&w.compressor);
+    };
+}
+
+// go_zlib_writer_bytes returns a copy of the complete zlib member
+// bytes written so far (header + deflate + trailer after Close).
+fn go_zlib_writer_bytes(w: &GosZlibWriter) -> Vec<u8> {
+    return __go_zlib_vec_slice_u8(&w.out, 0, len(w.out));
+}
+
+// ---------- reader ----------
+
+// __go_zlib_new_reader_struct builds a reader over a copy of src; the
+// decompressor is a placeholder (an empty-input flate reader) until
+// readHeader creates or resets the real one.
+fn __go_zlib_new_reader_struct(src: &Vec<u8>) -> GosZlibReader {
+    let empty = Vec::new();
+    let dec = go_flate_new_reader(&empty);
+    return GosZlibReader {
+        src: __go_zlib_vec_slice_u8(src, 0, len(src)),
+        pos: 0,
+        decompressor: dec,
+        has_decompressor: false,
+        deflate_start: 0,
+        digest: 1,
+        err: go_errors_nil(),
+    };
+}
+
+// readFull reads exactly n bytes at r.pos: EOF when no bytes remain,
+// ErrUnexpectedEOF when only a prefix remains.
+fn __go_zlib_read_full(r: &GosZlibReader, n: i64) -> GoIoBytes {
+    let avail = (len(r.src) as i64) - r.pos;
+    if avail <= 0 {
+        return GoIoBytes { v: Vec::new(), err: go_io_eof() };
+    };
+    if avail < n {
+        return GoIoBytes { v: Vec::new(), err: go_io_err_unexpected_eof() };
+    };
+    let v = __go_zlib_vec_slice_u8(&r.src, r.pos, r.pos + n);
+    r.pos = r.pos + n;
+    return GoIoBytes { v: v, err: go_errors_nil() };
+}
+
+// readHeader reads one zlib member header at r.pos (RFC 1950 2.2).
+// A short header read converts EOF to ErrUnexpectedEOF, as Go does.
+// The checks, in Go's order: CM must be 8, CINFO at most 7, the
+// 16-bit header must be a multiple of 31; when FDICT is set the
+// 4-byte dictionary adler32 must match adler32(dict), else
+// ErrDictionary. The digest restarts at adler32 1 and the
+// decompressor is created or reset on the deflate slice starting
+// at r.pos.
+fn __go_zlib_read_header(r: &GosZlibReader, dict: &Vec<u8>) -> ptr {
+    let bres = __go_zlib_read_full(r, 2);
+    if !__go_zlib_is_nil(bres.err) {
+        return __go_zlib_no_eof(bres.err);
+    };
+    let b = bres.v;
+    let h = __go_zlib_be_u16(&b, 0);
+    let cm = (b[0] as u64) & (15 as u64);
+    let cinfo = (b[0] as u64) >> 4;
+    if cm != (GO_ZLIB_DEFLATE as u64) || cinfo > GO_ZLIB_MAX_WINDOW || (h % (31 as u64)) != (0 as u64) {
+        return __go_zlib_err_header();
+    };
+    let have_dict = ((b[1] as u64) & (32 as u64)) != (0 as u64);
+    if have_dict {
+        let dres = __go_zlib_read_full(r, 4);
+        if !__go_zlib_is_nil(dres.err) {
+            return __go_zlib_no_eof(dres.err);
+        };
+        let dsum = __go_zlib_be_u32(&dres.v, 0);
+        if dsum != __go_zlib_adler32(dict) {
+            return __go_zlib_err_dictionary();
+        };
+    };
+    r.digest = 1;
+    r.deflate_start = r.pos;
+    if !r.has_decompressor {
+        let rest = __go_zlib_vec_slice_u8(&r.src, r.deflate_start, len(r.src));
+        if have_dict {
+            r.decompressor = go_flate_new_reader_dict(&rest, dict);
+        } else {
+            r.decompressor = go_flate_new_reader(&rest);
+        };
+        r.has_decompressor = true;
+    } else {
+        let rest = __go_zlib_vec_slice_u8(&r.src, r.deflate_start, len(r.src));
+        let d = __go_zlib_vec_slice_u8(dict, 0, len(dict));
+        let _rerr = go_flate_reader_reset(&r.decompressor, &rest, &d);
+    };
+    return go_errors_nil();
+}
+
+// checkTrailer reads the 4-byte big-endian adler32 trailer at
+// deflate_start + decompressor.pos (the flate bit reader pulls bytes
+// on demand only, so pos is exactly the end of the deflate stream)
+// and compares it against the running digest. A short trailer is
+// ErrUnexpectedEOF. On success it resets the digest to adler32 1
+// and advances r.pos past the trailer.
+fn __go_zlib_check_trailer(r: &GosZlibReader) -> ptr {
+    let start = r.deflate_start + r.decompressor.pos;
+    let avail = (len(r.src) as i64) - start;
+    if avail < 4 {
+        return go_io_err_unexpected_eof();
+    };
+    let tb = __go_zlib_vec_slice_u8(&r.src, start, start + 4);
+    let checksum = __go_zlib_be_u32(&tb, 0);
+    if checksum != r.digest {
+        return __go_zlib_err_checksum();
+    };
+    r.digest = 1;
+    r.pos = start + 4;
+    return go_errors_nil();
+}
+
+// zlib.NewReader(data): reads the first member header. An empty
+// input returns ErrUnexpectedEOF (Go converts the header EOF);
+// a bad header returns ErrHeader.
+fn go_zlib_new_reader(src: &Vec<u8>) -> GosZlibReaderResult {
+    let empty = Vec::new();
+    return go_zlib_new_reader_dict(src, &empty);
+}
+
+// zlib.NewReaderDict(data, dict): like NewReader but with a preset
+// dictionary. The dictionary is ignored when the data does not
+// refer to one; a mismatching dictionary returns ErrDictionary.
+fn go_zlib_new_reader_dict(src: &Vec<u8>, dict: &Vec<u8>) -> GosZlibReaderResult {
+    let r = __go_zlib_new_reader_struct(src);
+    let err = go_zlib_reader_reset(&r, src, dict);
+    return GosZlibReaderResult { r: r, err: err };
+}
+
+// (*Reader).Reset: discards the reader state (keeping the flate
+// decompressor struct, as Go does) and reads the first member
+// header from src with the given dictionary.
+fn go_zlib_reader_reset(r: &GosZlibReader, src: &Vec<u8>, dict: &Vec<u8>) -> ptr {
+    r.src = __go_zlib_vec_slice_u8(src, 0, len(src));
+    r.pos = 0;
+    r.deflate_start = 0;
+    r.digest = 1;
+    r.err = go_errors_nil();
+    let err = __go_zlib_read_header(r, dict);
+    if !__go_zlib_is_nil(err) {
+        r.err = err;
+        return r.err;
+    };
+    return go_errors_nil();
+}
+
+// (*Reader).Read(buf, off, n): mirrors Go's Read. The flate bytes
+// just read are adler32-updated; when the flate reader reports EOF
+// the trailer is checked and EOF is returned on success (with r.err
+// set to EOF, so a later Read returns EOF again, as in Go). There
+// is no multistream loop — zlib has no concatenated-member concept.
+fn go_zlib_reader_read(r: &GosZlibReader, buf: &Vec<u8>, off: i64, n: i64) -> GoIoResult {
+    if !__go_zlib_is_nil(r.err) {
+        return GoIoResult { n: 0, err: r.err };
+    };
+    let rr = go_flate_reader_read(&r.decompressor, buf, off, n);
+    let got = __go_zlib_vec_slice_u8(buf, off, off + rr.n);
+    r.digest = __go_zlib_adler32_update(r.digest, &got);
+    if !__go_zlib_is_eof(rr.err) {
+        r.err = rr.err;
+        return GoIoResult { n: rr.n, err: r.err };
+    };
+    let terr = __go_zlib_check_trailer(r);
+    if !__go_zlib_is_nil(terr) {
+        r.err = terr;
+        return GoIoResult { n: rr.n, err: r.err };
+    };
+    r.err = go_io_eof();
+    return GoIoResult { n: rr.n, err: go_io_eof() };
+}
+
+// (*Reader).Close: returns the reader's sticky error when it is set
+// and not EOF (as Go does), else closes the flate decompressor.
+// Close does not close the underlying input.
+fn go_zlib_reader_close(r: &GosZlibReader) -> ptr {
+    if !__go_zlib_is_nil(r.err) && !__go_zlib_is_eof(r.err) {
+        return r.err;
+    };
+    if !r.has_decompressor {
+        return go_errors_nil();
+    };
+    return go_flate_reader_close(&r.decompressor);
+}
+
+// ---------- demo ----------
+
+// "zlib demo: mismatch" (plain error, no target id).
+fn __go_zlib_demo_mismatch_err() -> ptr {
+    let msg = Vec::new();
+    msg.push(122u8); msg.push(108u8); msg.push(105u8); msg.push(98u8); msg.push(32u8); msg.push(100u8); msg.push(101u8); msg.push(109u8);
+    msg.push(111u8); msg.push(58u8); msg.push(32u8); msg.push(109u8); msg.push(105u8); msg.push(115u8); msg.push(109u8); msg.push(97u8);
+    msg.push(116u8); msg.push(99u8); msg.push(104u8);
+    return go_errors_new(msg);
+}
+
+// The demo plaintext: 400 x "abc" (1,200 bytes) + bytes 0..255.
+fn __go_zlib_demo_data() -> Vec<u8> {
+    let data = Vec::new();
+    let i = 0;
+    while i < 400 {
+        data.push(97u8); data.push(98u8); data.push(99u8);
+        i = i + 1;
+    }
+    let j = 0;
+    while j < 256 {
+        data.push(j as u8);
+        j = j + 1;
+    }
+    return data;
+}
+
+// "hello dictionary" (the demo preset dictionary).
+fn __go_zlib_demo_dict() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(104u8); v.push(101u8); v.push(108u8); v.push(108u8); v.push(111u8); v.push(32u8); v.push(100u8); v.push(105u8);
+    v.push(99u8); v.push(116u8); v.push(105u8); v.push(111u8); v.push(110u8); v.push(97u8); v.push(114u8); v.push(121u8);
+    return v;
+}
+
+// "wrong dictionary" (a different dictionary for the mismatch path).
+fn __go_zlib_demo_wrong_dict() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(119u8); v.push(114u8); v.push(111u8); v.push(110u8); v.push(103u8); v.push(32u8); v.push(100u8); v.push(105u8);
+    v.push(99u8); v.push(116u8); v.push(105u8); v.push(111u8); v.push(110u8); v.push(97u8); v.push(114u8); v.push(121u8);
+    return v;
+}
+
+// go_zlib_demo_roundtrip compresses 1,456 bytes at level 6, verifies
+// the emitted header bytes (0x78 0x9C) and the big-endian adler32
+// trailer, decompresses and compares byte for byte, then repeats
+// the roundtrip with a preset dictionary (header FDICT bit and
+// dictionary adler checked, wrong dictionary rejected), checks the
+// level-1 header bytes (0x78 0x01), and checks six error paths (bad
+// FCHECK, bad CM, empty input, corrupt trailer, bad level, wrong
+// dictionary). Check-verified only, not executed. Returns the total
+// verified byte count on success.
+fn go_zlib_demo_roundtrip() -> GoIoResult {
+    let data = __go_zlib_demo_data();
+    let wr = go_zlib_new_writer_level(6);
+    if !__go_zlib_is_nil(wr.err) {
+        return GoIoResult { n: 0, err: wr.err };
+    };
+    let c1 = __go_zlib_vec_slice_u8(&data, 0, 1000);
+    let w1 = go_zlib_writer_write(&wr.w, c1);
+    if !__go_zlib_is_nil(w1.err) {
+        return GoIoResult { n: 0, err: w1.err };
+    };
+    if w1.n != 1000 {
+        return GoIoResult { n: 0, err: __go_zlib_demo_mismatch_err() };
+    };
+    let c2 = __go_zlib_vec_slice_u8(&data, 1000, len(data));
+    let w2 = go_zlib_writer_write(&wr.w, c2);
+    if !__go_zlib_is_nil(w2.err) {
+        return GoIoResult { n: 0, err: w2.err };
+    };
+    if w2.n != 456 {
+        return GoIoResult { n: 0, err: __go_zlib_demo_mismatch_err() };
+    };
+    let ferr = go_zlib_writer_flush(&wr.w);
+    if !__go_zlib_is_nil(ferr) {
+        return GoIoResult { n: 0, err: ferr };
+    };
+    let cerr = go_zlib_writer_close(&wr.w);
+    if !__go_zlib_is_nil(cerr) {
+        return GoIoResult { n: 0, err: cerr };
+    };
+    let gz = go_zlib_writer_bytes(&wr.w);
+    if len(gz) <= 6 {
+        return GoIoResult { n: 0, err: __go_zlib_demo_mismatch_err() };
+    };
+    if gz[0] != 120u8 || gz[1] != 156u8 {
+        return GoIoResult { n: 0, err: __go_zlib_demo_mismatch_err() };
+    };
+    let want_sum = __go_zlib_adler32(&data);
+    let got_sum = __go_zlib_be_u32(&gz, len(gz) - 4);
+    if got_sum != want_sum {
+        return GoIoResult { n: 0, err: __go_zlib_demo_mismatch_err() };
+    };
+    let rd = go_zlib_new_reader(&gz);
+    if !__go_zlib_is_nil(rd.err) {
+        return GoIoResult { n: 0, err: rd.err };
+    };
+    let scratch = Vec::new();
+    let k = 0;
+    while k < 512 {
+        scratch.push(0u8);
+        k = k + 1;
+    }
+    let out = Vec::new();
+    let total = 0;
+    while true {
+        let rr = go_zlib_reader_read(&rd.r, &scratch, 0, 512);
+        let m = 0;
+        while m < rr.n {
+            out.push(scratch[m]);
+            m = m + 1;
+        }
+        total = total + rr.n;
+        if __go_zlib_is_eof(rr.err) {
+            break;
+        };
+        if !__go_zlib_is_nil(rr.err) {
+            return GoIoResult { n: total, err: rr.err };
+        };
+    }
+    if total != 1456 {
+        return GoIoResult { n: 0, err: __go_zlib_demo_mismatch_err() };
+    };
+    if !__go_zlib_vec_eq(&out, &data) {
+        return GoIoResult { n: 0, err: __go_zlib_demo_mismatch_err() };
+    };
+    let dict = __go_zlib_demo_dict();
+    let wr2 = go_zlib_new_writer_level_dict(6, &dict);
+    if !__go_zlib_is_nil(wr2.err) {
+        return GoIoResult { n: 0, err: wr2.err };
+    };
+    let d2c = __go_zlib_vec_slice_u8(&data, 0, len(data));
+    let w2b = go_zlib_writer_write(&wr2.w, d2c);
+    if !__go_zlib_is_nil(w2b.err) {
+        return GoIoResult { n: 0, err: w2b.err };
+    };
+    if w2b.n != 1456 {
+        return GoIoResult { n: 0, err: __go_zlib_demo_mismatch_err() };
+    };
+    let cerr2 = go_zlib_writer_close(&wr2.w);
+    if !__go_zlib_is_nil(cerr2) {
+        return GoIoResult { n: 0, err: cerr2 };
+    };
+    let gz2 = go_zlib_writer_bytes(&wr2.w);
+    if gz2[0] != 120u8 {
+        return GoIoResult { n: 0, err: __go_zlib_demo_mismatch_err() };
+    };
+    if ((gz2[1] as u64) & (32 as u64)) == (0 as u64) {
+        return GoIoResult { n: 0, err: __go_zlib_demo_mismatch_err() };
+    };
+    if __go_zlib_be_u32(&gz2, 2) != __go_zlib_adler32(&dict) {
+        return GoIoResult { n: 0, err: __go_zlib_demo_mismatch_err() };
+    };
+    let rd2 = go_zlib_new_reader_dict(&gz2, &dict);
+    if !__go_zlib_is_nil(rd2.err) {
+        return GoIoResult { n: 0, err: rd2.err };
+    };
+    let out2 = Vec::new();
+    let total2 = 0;
+    while true {
+        let rr = go_zlib_reader_read(&rd2.r, &scratch, 0, 512);
+        let m = 0;
+        while m < rr.n {
+            out2.push(scratch[m]);
+            m = m + 1;
+        }
+        total2 = total2 + rr.n;
+        if __go_zlib_is_eof(rr.err) {
+            break;
+        };
+        if !__go_zlib_is_nil(rr.err) {
+            return GoIoResult { n: total2, err: rr.err };
+        };
+    }
+    if total2 != 1456 {
+        return GoIoResult { n: 0, err: __go_zlib_demo_mismatch_err() };
+    };
+    if !__go_zlib_vec_eq(&out2, &data) {
+        return GoIoResult { n: 0, err: __go_zlib_demo_mismatch_err() };
+    };
+    let dict_bad = __go_zlib_demo_wrong_dict();
+    let rd_bad = go_zlib_new_reader_dict(&gz2, &dict_bad);
+    if !go_errors_is(rd_bad.err, __go_zlib_err_dictionary()) {
+        return GoIoResult { n: 0, err: __go_zlib_demo_mismatch_err() };
+    };
+    let wr1 = go_zlib_new_writer_level(1);
+    if !__go_zlib_is_nil(wr1.err) {
+        return GoIoResult { n: 0, err: wr1.err };
+    };
+    let d1c = __go_zlib_vec_slice_u8(&data, 0, 100);
+    let w1b = go_zlib_writer_write(&wr1.w, d1c);
+    if !__go_zlib_is_nil(w1b.err) {
+        return GoIoResult { n: 0, err: w1b.err };
+    };
+    let cerr1 = go_zlib_writer_close(&wr1.w);
+    if !__go_zlib_is_nil(cerr1) {
+        return GoIoResult { n: 0, err: cerr1 };
+    };
+    let gz1 = go_zlib_writer_bytes(&wr1.w);
+    if gz1[0] != 120u8 || gz1[1] != 1u8 {
+        return GoIoResult { n: 0, err: __go_zlib_demo_mismatch_err() };
+    };
+    let bad = __go_zlib_vec_slice_u8(&gz, 0, len(gz));
+    bad[1] = 0u8;
+    let brd = go_zlib_new_reader(&bad);
+    if !go_errors_is(brd.err, __go_zlib_err_header()) {
+        return GoIoResult { n: 0, err: __go_zlib_demo_mismatch_err() };
+    };
+    let cmbad = Vec::new();
+    cmbad.push(119u8); cmbad.push(9u8); cmbad.push(0u8); cmbad.push(0u8);
+    let crd = go_zlib_new_reader(&cmbad);
+    if !go_errors_is(crd.err, __go_zlib_err_header()) {
+        return GoIoResult { n: 0, err: __go_zlib_demo_mismatch_err() };
+    };
+    let empty = Vec::new();
+    let erd = go_zlib_new_reader(&empty);
+    if !go_errors_is(erd.err, go_io_err_unexpected_eof()) {
+        return GoIoResult { n: 0, err: __go_zlib_demo_mismatch_err() };
+    };
+    let bad2 = __go_zlib_vec_slice_u8(&gz, 0, len(gz));
+    let last = len(bad2) - 1;
+    if bad2[last] == 0u8 {
+        bad2[last] = 1u8;
+    } else {
+        bad2[last] = 0u8;
+    };
+    let trd = go_zlib_new_reader(&bad2);
+    if !__go_zlib_is_nil(trd.err) {
+        return GoIoResult { n: 0, err: trd.err };
+    };
+    while true {
+        let rr = go_zlib_reader_read(&trd.r, &scratch, 0, 512);
+        if !__go_zlib_is_nil(rr.err) {
+            if !go_errors_is(rr.err, __go_zlib_err_checksum()) {
+                return GoIoResult { n: 0, err: __go_zlib_demo_mismatch_err() };
+            };
+            break;
+        };
+    }
+    let lv = go_zlib_new_writer_level(99);
+    if !go_errors_is(lv.err, __go_zlib_err_level(99)) {
+        return GoIoResult { n: 0, err: __go_zlib_demo_mismatch_err() };
+    };
+    return GoIoResult { n: 2912, err: go_errors_nil() };
+}
