@@ -391,10 +391,10 @@ fn go_crypto_md5_unmarshal(b: &Vec<u8>) -> GosMd5Result {
     if len(b) != 92 {
         return GosMd5Result { md5: go_crypto_md5_new(), err: __go_md5_err_bad_size() };
     };
-    let s0 = ((b[5] as u64) << 24u64) | ((b[6] as u64) << 16u64) | ((b[7] as u64) << 8u64) | (b[8] as u64);
-    let s1 = ((b[9] as u64) << 24u64) | ((b[10] as u64) << 16u64) | ((b[11] as u64) << 8u64) | (b[12] as u64);
-    let s2 = ((b[13] as u64) << 24u64) | ((b[14] as u64) << 16u64) | ((b[15] as u64) << 8u64) | (b[16] as u64);
-    let s3 = ((b[17] as u64) << 24u64) | ((b[18] as u64) << 16u64) | ((b[19] as u64) << 8u64) | (b[20] as u64);
+    let s0 = ((b[4] as u64) << 24u64) | ((b[5] as u64) << 16u64) | ((b[6] as u64) << 8u64) | (b[7] as u64);
+    let s1 = ((b[8] as u64) << 24u64) | ((b[9] as u64) << 16u64) | ((b[10] as u64) << 8u64) | (b[11] as u64);
+    let s2 = ((b[12] as u64) << 24u64) | ((b[13] as u64) << 16u64) | ((b[14] as u64) << 8u64) | (b[15] as u64);
+    let s3 = ((b[16] as u64) << 24u64) | ((b[17] as u64) << 16u64) | ((b[18] as u64) << 8u64) | (b[19] as u64);
     let x = Vec::new();
     let i = 0;
     while i < 64 {
@@ -708,6 +708,71 @@ fn go_crypto_md5_demo_marshal() -> bool {
     };
     let full = __go_md5_vec_abcxyz();
     if !__go_md5_demo_sum_eq(&full, &dxyz) {
+        return false;
+    };
+    return true;
+}
+
+fn go_crypto_md5_demo_roundtrip() -> bool {
+    // FIX 2026-11-29 (Muse 23243): unmarshal read s0..s3 one byte late
+    // (b[5..8] instead of b[4..7]); fixed to marshal's b[4..7] offsets.
+    // This demo asserts the round trip directly: marshal -> unmarshal ->
+    // marshal must be byte-identical, and equal to the known vector.
+    // NOTE: demos do not execute under `sa check` — the executed version
+    // of this test lives in md5_model.py + gomd5-mimic_test.go.
+    let h = go_crypto_md5_new();
+    let abc = __go_md5_vec_rfc3();
+    let w1 = go_crypto_md5_write(&h, &abc);
+    if w1 != go_errors_nil() {
+        return false;
+    };
+    let m1 = go_crypto_md5_marshal(&h);
+    if m1.err != go_errors_nil() {
+        return false;
+    };
+    let b1 = __go_dsa_clone_u8(&m1.out);
+    let u = go_crypto_md5_unmarshal(&b1);
+    if u.err != go_errors_nil() {
+        return false;
+    };
+    let m2 = go_crypto_md5_marshal(&u.md5);
+    if m2.err != go_errors_nil() {
+        return false;
+    };
+    let g1 = __go_dsa_clone_u8(&m1.out);
+    let e1 = __go_dsa_clone_u8(&m2.out);
+    if !go_bytes_equal(g1, e1) {
+        return false;
+    };
+    let want = __go_md5_vec_marshal_abc();
+    let g2 = __go_dsa_clone_u8(&m1.out);
+    let e2 = __go_dsa_clone_u8(&want);
+    if !go_bytes_equal(g2, e2) {
+        return false;
+    };
+    let hf = go_crypto_md5_new();
+    let mf1 = go_crypto_md5_marshal(&hf);
+    if mf1.err != go_errors_nil() {
+        return false;
+    };
+    let bf = __go_dsa_clone_u8(&mf1.out);
+    let uf = go_crypto_md5_unmarshal(&bf);
+    if uf.err != go_errors_nil() {
+        return false;
+    };
+    let mf2 = go_crypto_md5_marshal(&uf.md5);
+    if mf2.err != go_errors_nil() {
+        return false;
+    };
+    let g3 = __go_dsa_clone_u8(&mf1.out);
+    let e3 = __go_dsa_clone_u8(&mf2.out);
+    if !go_bytes_equal(g3, e3) {
+        return false;
+    };
+    let wantf = __go_md5_vec_marshal_fresh();
+    let g4 = __go_dsa_clone_u8(&mf1.out);
+    let e4 = __go_dsa_clone_u8(&wantf);
+    if !go_bytes_equal(g4, e4) {
         return false;
     };
     return true;

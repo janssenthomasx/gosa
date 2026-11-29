@@ -60,7 +60,7 @@ b4d2956c9114b896ea3d64ca17c12c69d3f0774debe2b83676d8be0002b2532a  gostd/crypto_e
 3c0b0a981be3b33e8f952a1d9f3b39914aef3670067c116d0158e247f7408b87  gostd/crypto_hkdf.sla
 cd1c0bb2dfe0006155274efd624877152f4201e24af3e5bd18d2ec7ac6ea454f  gostd/crypto_hmac.sla
 9db357a2ee46fdf88b341d44f6cd7d3547d8e137ce7426c2801985f98b70823c  gostd/crypto_hpke.sla
-28ba25762e0143dc3c25459c510c691e3789989b2e5231bc13f1ca623670efde  gostd/crypto_md5.sla
+2f179abedc9fafa1a165560c5c2937790dc966c1c6531de94b61b96f1724d7e5  gostd/crypto_md5.sla
 ac4417d1a5ff41508b21953ee45d01a58587801de6c5f80bf3d822c69354a326  gostd/crypto_mldsa.sla
 5b63d5409185601a72e6c050cc149dbd1f5451d3f9b5eb2f3f64fd30f6c1e18a  gostd/MANIFEST-crypto_mldsa.md
 1d963aabbf65d64feb0b3acd454544b1ef14d756850bf0032dfb4094bcee1fe4  gostd/crypto_mlkem.sla
@@ -85,7 +85,7 @@ bca196f32aa7fc7014554831047a4ec564ed0acadaeda0b7678cab43777f2041  gostd/MANIFEST
 cc9acf3b443b0a4c1e7fa4708eda5847b0639539ca16c0aeff39159f3395921a  gostd/MANIFEST-debug_dwarf.md
 95b2afdf2761769673ba5422c576c05b656c68a5ae052579f0a4938d0160c525  gostd/debug_elf.sla
 2258657b4610ff5a23a9b31cd97dc57ae487649ade81f35264304f1907cd3564  gostd/MANIFEST-debug_elf.md
-dddf98d94218afdb368b9fef32d1ac56dbd00596184ede6164f120d7a4e98f0a  gostd/MANIFEST-crypto_md5.md
+4616690ab58de4053dfc51b93265e31be7c1035ce845d5bca48289e916c72c8a  gostd/MANIFEST-crypto_md5.md
 258faeaed576543a3a611a28d20b316639e55071bb55711472c9b39209a02890  gostd/MANIFEST-crypto_hpke.md
 04fa46117546374f8d72d0775ed020980082873badc66a656f3b0c21a619c8a8  gostd/MANIFEST-crypto_hmac.md
 26a8e063d8dea9a5658a9679ce8deb4cb51cd50093cb305d7892d826bebedc1e  gostd/MANIFEST-crypto_hkdf.md
@@ -169,3 +169,4 @@ Updated 2026-11-29 ~20:20 CST per Muse relay 23053 (crypto/sha512 batch, same te
 Updated 2026-11-29 ~20:20 CST per Muse relay 23053 (crypto/subtle batch, same terms as crypto/sha512): added the 2 crypto/subtle files landing with this batch; the other 101 lines unchanged. Total 103 files. Pushed to gosa main in the same commit as the crypto/subtle files.
 Updated 2026-11-29 ~23:16 CST per Muse relay 23214 (debug/dwarf batch, same terms as crypto/subtle): added the 2 debug/dwarf files landing with this batch; the other 103 lines unchanged. Total 105 files. Pushed to gosa main in the same commit as the debug/dwarf files.
 Updated 2026-11-29 ~23:27 CST per Muse relay 23214 (debug/elf batch, same terms as debug/dwarf; standing rule: push directly on completion, no release wait): added the 2 debug/elf files landing with this batch; the other 105 lines unchanged. Total 107 files. Pushed to gosa main in the same commit as the debug/elf files.
+Updated 2026-11-29 ~23:5x CST per Muse relay 23243 (crypto/md5 landed-defect fix: unmarshal s0..s3 one byte late, fixed to marshal b[4..7] offsets + executed round-trip test; same terms as debug/elf): REPLACED the 2 crypto/md5 entry lines with the fixed files' shas; the other 105 lines unchanged. Total 107 files. Pushed to gosa main in the same commit as the fixed crypto/md5 files.
