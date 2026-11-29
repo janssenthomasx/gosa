@@ -1,0 +1,2026 @@
+// encoding_body.sla — Go encoding (interface definitions), task 170 wave 2,
+// splice 68.
+// Oracle: Go 1.27.2 encoding — encoding.go, mirrored under
+// wave2-oracle/encoding/ and sha-verified identical to the box Go tree
+// (/usr/local/go/src/, box 25027) on 2026-11-30. The pure-Python
+// first-principles model in encoding_model.py reproduces Go on the
+// interface table, the counter/text-only demo types and the error shapes
+// (MODEL-ALL-OK, 191 keys) and the Go mimic (goencoding-mimic_test.go)
+// runs on the box; model vs mimic cross-check XCHECK.
+//
+// Shape: Go's encoding package defines six interfaces and nothing else —
+// no functions, no concrete types, no consts. The corpus follows the
+// crypto.sla discipline (no Interface type in SLA, so interfaces lower
+// to value types + fn values):
+//   - Each interface is a value struct (GosEncodingIface) holding its
+//     name and its method list (GosEncodingMethod { name, sig }); the
+//     six descriptors are the go_encoding_* fns, in Go's declaration
+//     order. Names, method names and signatures are generated literals
+//     (encoding_tables.sla) taken verbatim from encoding.go.
+//   - A value's method set is GosEncodingMethodSet { methods }; the
+//     counter type implements all six methods, the text-only type the
+//     three text methods; go_encoding_implements checks a method set
+//     against an interface's method list by name.
+//   - The demo types are concrete: GosEncodingCounter { n: i64 } with
+//     real MarshalBinary/UnmarshalBinary (BE int64), AppendBinary,
+//     MarshalText/UnmarshalText (decimal via landed strconv), AppendText;
+//     GosEncodingTextOnly { text: Vec<u8> } with the three text methods.
+//     Their marshal/unmarshal round-trips are the executed 23243 test
+//     (model + Go mimic), not just `sa check` demos.
+//   - (value, error) returns use the io.sla shape: a struct with an
+//     `err: ptr` field, nil = go_errors_nil(). On error the value is a
+//     dummy (empty iface / zero counter) and err is non-nil.
+//   - Errors are ptr with target ids; the message carries Go's exact
+//     text: unknown interface is 900401; UnmarshalBinary short input is
+//     900402 with message "unexpected EOF" (Go binary.Read shape);
+//     UnmarshalText wraps the strconv.Atoi error verbatim as 900403
+//     ("strconv.Atoi: parsing \"12a\": invalid syntax"); the full
+//     message is reconstructed here because the landed strconv's
+//     NumError wrap stores the msg without the cause suffix
+//     (__go_sc_num_error builds "strconv.Atoi: parsing \"12a\"" and
+//     error_string returns a wrap node's msg verbatim), so the corpus
+//     appends ": " + the cause's string via go_errors_unwrap. The
+//     cause is always the 900001/900002 sentinel (go_strconv_atoi
+//     wraps every error through __go_sc_num_error). This is a
+//     composition over landed pieces, not a change to strconv; the
+//     truncation is flagged as a strconv follow-up candidate in the
+//     batch report; method index out of range is 900404.
+//
+// Deliberate deviations, stated plainly:
+// - Go interfaces are satisfied implicitly by any type with the methods;
+//   the corpus has no implicit satisfaction: conformance is checked
+//   explicitly with go_encoding_implements over a method set.
+// - Go's UnmarshalBinary/UnmarshalText are methods on a receiver the
+//   caller owns; the corpus returns a fresh value struct instead
+//   (GosEncodingCounterResult / GosEncodingTextOnlyResult) — same bytes
+//   in, same value out.
+// - Go's binary.Read reads exactly 8 bytes and ignores the rest; the
+//   corpus UnmarshalBinary likewise decodes the first 8 bytes and
+//   ignores any trailing bytes.
+//
+// Codes claimed (collision-checked against the landed corpus +
+// CENSUS-170.md before assigning):
+// panics LIVE: none. Reserved: 77640-77643.
+// Error target ids LIVE: 900401 (unknown interface name), 900402
+// (UnmarshalBinary short input), 900403 (UnmarshalText strconv error),
+// 900404 (method index out of range). Reserved: 900405+.
+//
+// The encoding package has no other marshal surface; the executed
+// round-trip coverage is the counter binary/text round-trips in the
+// model + Go mimic + XCHECK (191 keys).
+
+@import "sa_std/vec.sa";
+
+const GO_ENCODING_ERR_UNKNOWN_IFACE: i64 = 900401;
+const GO_ENCODING_ERR_BINARY_SHORT: i64 = 900402;
+const GO_ENCODING_ERR_TEXT_INVALID: i64 = 900403;
+const GO_ENCODING_ERR_METHOD_INDEX: i64 = 900404;
+
+struct GosEncodingMethod {
+    name: Vec<u8>,
+    sig: Vec<u8>,
+}
+
+struct GosEncodingIface {
+    name: Vec<u8>,
+    methods: Vec<GosEncodingMethod>,
+}
+
+struct GosEncodingIfaceResult {
+    iface: GosEncodingIface,
+    err: ptr,
+}
+
+struct GosEncodingMethodResult {
+    method: GosEncodingMethod,
+    err: ptr,
+}
+
+struct GosEncodingBytesResult {
+    data: Vec<u8>,
+    err: ptr,
+}
+
+struct GosEncodingBoolResult {
+    ok: bool,
+    err: ptr,
+}
+
+struct GosEncodingCounter {
+    n: i64,
+}
+
+struct GosEncodingCounterResult {
+    value: GosEncodingCounter,
+    err: ptr,
+}
+
+struct GosEncodingTextOnly {
+    text: Vec<u8>,
+}
+
+struct GosEncodingTextOnlyResult {
+    value: GosEncodingTextOnly,
+    err: ptr,
+}
+
+struct GosEncodingMethodSet {
+    methods: Vec<GosEncodingMethod>,
+}
+
+struct GosEncodingDemoResult {
+    n: i64,
+    s: Vec<u8>,
+    err: ptr,
+}
+
+// ---------- byte helpers (self-contained) ----------
+
+fn __go_encoding_vec_eq(a: &Vec<u8>, b: &Vec<u8>) -> bool {
+    if len(a) != len(b) {
+        return false;
+    };
+    let i = 0;
+    while i < len(a) {
+        if a[i] != b[i] {
+            return false;
+        };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn __go_encoding_clone_u8(v: &Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = Vec::new();
+    let i = 0;
+    while i < len(v) {
+        out.push(v[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn __go_encoding_clone_methods(v: &Vec<GosEncodingMethod>) -> Vec<GosEncodingMethod> {
+    let out: Vec<GosEncodingMethod> = Vec::new();
+    let i = 0;
+    while i < len(v) {
+        let m = v[i];
+        let nm = __go_encoding_clone_u8(&m.name);
+        let sg = __go_encoding_clone_u8(&m.sig);
+        out.push(GosEncodingMethod { name: nm, sig: sg });
+        i = i + 1;
+    }
+    return out;
+}
+
+fn __go_encoding_rd_u64be(data: &Vec<u8>, off: i64) -> u64 {
+    return ((data[off] as u64) << 56) | ((data[off + 1] as u64) << 48) | ((data[off + 2] as u64) << 40) | ((data[off + 3] as u64) << 32) | ((data[off + 4] as u64) << 24) | ((data[off + 5] as u64) << 16) | ((data[off + 6] as u64) << 8) | (data[off + 7] as u64);
+}
+
+fn __go_encoding_wr_u64be(v: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec::new();
+    out.push(((v >> 56) & 255u64) as u8);
+    out.push(((v >> 48) & 255u64) as u8);
+    out.push(((v >> 40) & 255u64) as u8);
+    out.push(((v >> 32) & 255u64) as u8);
+    out.push(((v >> 24) & 255u64) as u8);
+    out.push(((v >> 16) & 255u64) as u8);
+    out.push(((v >> 8) & 255u64) as u8);
+    out.push((v & 255u64) as u8);
+    return out;
+}
+
+// ---------- error constructors ----------
+
+fn __go_encoding_empty_method() -> GosEncodingMethod {
+    return GosEncodingMethod { name: Vec::new(), sig: Vec::new() };
+}
+
+fn __go_encoding_empty_iface() -> GosEncodingIface {
+    return GosEncodingIface { name: Vec::new(), methods: Vec::new() };
+}
+
+fn __go_encoding_err_unknown_iface(name: Vec<u8>) -> ptr {
+    let msg = __go_encoding_msg_unknown_prefix();
+    __go_b_append(msg, name);
+    __go_b_append(msg, __go_encoding_msg_quote());
+    return go_errors_new_with_id(msg, GO_ENCODING_ERR_UNKNOWN_IFACE);
+}
+
+fn __go_encoding_err_method_index(i: i64) -> ptr {
+    let msg = __go_encoding_msg_index_prefix();
+    __go_b_append(msg, go_strconv_itoa(i));
+    __go_b_append(msg, __go_encoding_msg_index_suffix());
+    return go_errors_new_with_id(msg, GO_ENCODING_ERR_METHOD_INDEX);
+}
+
+fn __go_encoding_err_binary_short() -> ptr {
+    return go_errors_new_with_id(__go_encoding_msg_unexpected_eof(), GO_ENCODING_ERR_BINARY_SHORT);
+}
+
+// ---------- interface descriptors (Go declaration order) ----------
+
+fn go_encoding_binary_marshaler() -> GosEncodingIface {
+    let methods: Vec<GosEncodingMethod> = Vec::new();
+    methods.push(GosEncodingMethod { name: __go_encoding_method_marshal_binary(), sig: __go_encoding_sig_marshal_binary() });
+    return GosEncodingIface { name: __go_encoding_name_binary_marshaler(), methods: methods };
+}
+
+fn go_encoding_binary_unmarshaler() -> GosEncodingIface {
+    let methods: Vec<GosEncodingMethod> = Vec::new();
+    methods.push(GosEncodingMethod { name: __go_encoding_method_unmarshal_binary(), sig: __go_encoding_sig_unmarshal_binary() });
+    return GosEncodingIface { name: __go_encoding_name_binary_unmarshaler(), methods: methods };
+}
+
+fn go_encoding_binary_appender() -> GosEncodingIface {
+    let methods: Vec<GosEncodingMethod> = Vec::new();
+    methods.push(GosEncodingMethod { name: __go_encoding_method_append_binary(), sig: __go_encoding_sig_append_binary() });
+    return GosEncodingIface { name: __go_encoding_name_binary_appender(), methods: methods };
+}
+
+fn go_encoding_text_marshaler() -> GosEncodingIface {
+    let methods: Vec<GosEncodingMethod> = Vec::new();
+    methods.push(GosEncodingMethod { name: __go_encoding_method_marshal_text(), sig: __go_encoding_sig_marshal_text() });
+    return GosEncodingIface { name: __go_encoding_name_text_marshaler(), methods: methods };
+}
+
+fn go_encoding_text_unmarshaler() -> GosEncodingIface {
+    let methods: Vec<GosEncodingMethod> = Vec::new();
+    methods.push(GosEncodingMethod { name: __go_encoding_method_unmarshal_text(), sig: __go_encoding_sig_unmarshal_text() });
+    return GosEncodingIface { name: __go_encoding_name_text_unmarshaler(), methods: methods };
+}
+
+fn go_encoding_text_appender() -> GosEncodingIface {
+    let methods: Vec<GosEncodingMethod> = Vec::new();
+    methods.push(GosEncodingMethod { name: __go_encoding_method_append_text(), sig: __go_encoding_sig_append_text() });
+    return GosEncodingIface { name: __go_encoding_name_text_appender(), methods: methods };
+}
+
+fn go_encoding_interfaces() -> Vec<GosEncodingIface> {
+    let out: Vec<GosEncodingIface> = Vec::new();
+    out.push(go_encoding_binary_marshaler());
+    out.push(go_encoding_binary_unmarshaler());
+    out.push(go_encoding_binary_appender());
+    out.push(go_encoding_text_marshaler());
+    out.push(go_encoding_text_unmarshaler());
+    out.push(go_encoding_text_appender());
+    return out;
+}
+
+fn go_encoding_interface_named(name: Vec<u8>) -> GosEncodingIfaceResult {
+    let want0 = __go_encoding_name_binary_marshaler();
+    if __go_encoding_vec_eq(&name, &want0) {
+        return GosEncodingIfaceResult { iface: go_encoding_binary_marshaler(), err: go_errors_nil() };
+    };
+    let want1 = __go_encoding_name_binary_unmarshaler();
+    if __go_encoding_vec_eq(&name, &want1) {
+        return GosEncodingIfaceResult { iface: go_encoding_binary_unmarshaler(), err: go_errors_nil() };
+    };
+    let want2 = __go_encoding_name_binary_appender();
+    if __go_encoding_vec_eq(&name, &want2) {
+        return GosEncodingIfaceResult { iface: go_encoding_binary_appender(), err: go_errors_nil() };
+    };
+    let want3 = __go_encoding_name_text_marshaler();
+    if __go_encoding_vec_eq(&name, &want3) {
+        return GosEncodingIfaceResult { iface: go_encoding_text_marshaler(), err: go_errors_nil() };
+    };
+    let want4 = __go_encoding_name_text_unmarshaler();
+    if __go_encoding_vec_eq(&name, &want4) {
+        return GosEncodingIfaceResult { iface: go_encoding_text_unmarshaler(), err: go_errors_nil() };
+    };
+    let want5 = __go_encoding_name_text_appender();
+    if __go_encoding_vec_eq(&name, &want5) {
+        return GosEncodingIfaceResult { iface: go_encoding_text_appender(), err: go_errors_nil() };
+    };
+    return GosEncodingIfaceResult { iface: __go_encoding_empty_iface(), err: __go_encoding_err_unknown_iface(name) };
+}
+
+fn go_encoding_interface_method_count(iface: &GosEncodingIface) -> i64 {
+    return len(iface.methods);
+}
+
+fn go_encoding_interface_method(iface: &GosEncodingIface, i: i64) -> GosEncodingMethodResult {
+    if i < 0 || i >= len(iface.methods) {
+        return GosEncodingMethodResult { method: __go_encoding_empty_method(), err: __go_encoding_err_method_index(i) };
+    };
+    let m = iface.methods[i];
+    let nm = __go_encoding_clone_u8(&m.name);
+    let sg = __go_encoding_clone_u8(&m.sig);
+    return GosEncodingMethodResult { method: GosEncodingMethod { name: nm, sig: sg }, err: go_errors_nil() };
+}
+
+fn go_encoding_interface_has_method(iface: &GosEncodingIface, method: Vec<u8>) -> bool {
+    let i = 0;
+    while i < len(iface.methods) {
+        let m = iface.methods[i];
+        if __go_encoding_vec_eq(&m.name, &method) {
+            return true;
+        };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn go_encoding_implements(iface: &GosEncodingIface, set: &GosEncodingMethodSet) -> bool {
+    let i = 0;
+    while i < len(iface.methods) {
+        let want = iface.methods[i];
+        let j = 0;
+        let found = false;
+        while j < len(set.methods) {
+            let have = set.methods[j];
+            if __go_encoding_vec_eq(&want.name, &have.name) {
+                found = true;
+            };
+            j = j + 1;
+        }
+        if !found {
+            return false;
+        };
+        i = i + 1;
+    }
+    return true;
+}
+
+// ---------- method sets ----------
+
+fn go_encoding_method_set_new() -> GosEncodingMethodSet {
+    return GosEncodingMethodSet { methods: Vec::new() };
+}
+
+fn go_encoding_method_set_add(set: &GosEncodingMethodSet, name: Vec<u8>, sig: Vec<u8>) -> GosEncodingMethodSet {
+    let ms = __go_encoding_clone_methods(&set.methods);
+    ms.push(GosEncodingMethod { name: name, sig: sig });
+    return GosEncodingMethodSet { methods: ms };
+}
+
+fn go_encoding_counter_method_set() -> GosEncodingMethodSet {
+    let s0 = go_encoding_method_set_new();
+    let s1 = go_encoding_method_set_add(&s0, __go_encoding_method_marshal_binary(), __go_encoding_sig_marshal_binary());
+    let s2 = go_encoding_method_set_add(&s1, __go_encoding_method_unmarshal_binary(), __go_encoding_sig_unmarshal_binary());
+    let s3 = go_encoding_method_set_add(&s2, __go_encoding_method_append_binary(), __go_encoding_sig_append_binary());
+    let s4 = go_encoding_method_set_add(&s3, __go_encoding_method_marshal_text(), __go_encoding_sig_marshal_text());
+    let s5 = go_encoding_method_set_add(&s4, __go_encoding_method_unmarshal_text(), __go_encoding_sig_unmarshal_text());
+    let s6 = go_encoding_method_set_add(&s5, __go_encoding_method_append_text(), __go_encoding_sig_append_text());
+    return s6;
+}
+
+fn go_encoding_text_only_method_set() -> GosEncodingMethodSet {
+    let s0 = go_encoding_method_set_new();
+    let s1 = go_encoding_method_set_add(&s0, __go_encoding_method_marshal_text(), __go_encoding_sig_marshal_text());
+    let s2 = go_encoding_method_set_add(&s1, __go_encoding_method_unmarshal_text(), __go_encoding_sig_unmarshal_text());
+    let s3 = go_encoding_method_set_add(&s2, __go_encoding_method_append_text(), __go_encoding_sig_append_text());
+    return s3;
+}
+
+// ---------- counter: implements all six methods ----------
+
+fn go_encoding_counter_new(n: i64) -> GosEncodingCounter {
+    return GosEncodingCounter { n: n };
+}
+
+fn go_encoding_counter_marshal_binary(c: &GosEncodingCounter) -> GosEncodingBytesResult {
+    return GosEncodingBytesResult { data: __go_encoding_wr_u64be(c.n as u64), err: go_errors_nil() };
+}
+
+fn go_encoding_counter_unmarshal_binary(data: Vec<u8>) -> GosEncodingCounterResult {
+    if len(data) < 8 {
+        return GosEncodingCounterResult { value: GosEncodingCounter { n: 0 }, err: __go_encoding_err_binary_short() };
+    };
+    let v = __go_encoding_rd_u64be(&data, 0);
+    return GosEncodingCounterResult { value: GosEncodingCounter { n: v as i64 }, err: go_errors_nil() };
+}
+
+fn go_encoding_counter_append_binary(c: &GosEncodingCounter, b: Vec<u8>) -> GosEncodingBytesResult {
+    let out = __go_encoding_clone_u8(&b);
+    __go_b_append(out, __go_encoding_wr_u64be(c.n as u64));
+    return GosEncodingBytesResult { data: out, err: go_errors_nil() };
+}
+
+fn go_encoding_counter_marshal_text(c: &GosEncodingCounter) -> GosEncodingBytesResult {
+    return GosEncodingBytesResult { data: go_strconv_itoa(c.n), err: go_errors_nil() };
+}
+
+fn go_encoding_counter_unmarshal_text(text: Vec<u8>) -> GosEncodingCounterResult {
+    let r = go_strconv_atoi(text);
+    if r.err != go_errors_nil() {
+        let base = go_errors_error_string(r.err);
+        let cause = go_errors_unwrap(r.err);
+        __go_b_append(base, __go_encoding_msg_colon_space());
+        __go_b_append(base, go_errors_error_string(cause));
+        return GosEncodingCounterResult { value: GosEncodingCounter { n: 0 }, err: go_errors_new_with_id(base, GO_ENCODING_ERR_TEXT_INVALID) };
+    };
+    return GosEncodingCounterResult { value: GosEncodingCounter { n: r.v }, err: go_errors_nil() };
+}
+
+fn go_encoding_counter_append_text(c: &GosEncodingCounter, b: Vec<u8>) -> GosEncodingBytesResult {
+    let out = __go_encoding_clone_u8(&b);
+    __go_b_append(out, go_strconv_itoa(c.n));
+    return GosEncodingBytesResult { data: out, err: go_errors_nil() };
+}
+
+// ---------- text-only: implements the three text methods ----------
+
+fn go_encoding_text_only_new(text: Vec<u8>) -> GosEncodingTextOnly {
+    return GosEncodingTextOnly { text: text };
+}
+
+fn go_encoding_text_only_marshal_text(t: &GosEncodingTextOnly) -> GosEncodingBytesResult {
+    let out = __go_encoding_clone_u8(&t.text);
+    return GosEncodingBytesResult { data: out, err: go_errors_nil() };
+}
+
+fn go_encoding_text_only_unmarshal_text(text: Vec<u8>) -> GosEncodingTextOnlyResult {
+    return GosEncodingTextOnlyResult { value: GosEncodingTextOnly { text: text }, err: go_errors_nil() };
+}
+
+fn go_encoding_text_only_append_text(t: &GosEncodingTextOnly, b: Vec<u8>) -> GosEncodingBytesResult {
+    let out = __go_encoding_clone_u8(&b);
+    __go_b_append(out, __go_encoding_clone_u8(&t.text));
+    return GosEncodingBytesResult { data: out, err: go_errors_nil() };
+}
+// encoding_demo.sla — demos for Go encoding (task 170 wave 2, splice 68).
+// Each demo runs the go_encoding_* public API and checks the results
+// against the model expectations (wave2-oracle/encoding/expectations.json).
+// Demos return GosEncodingDemoResult { n, s, err } (defined in
+// encoding_body.sla): n is the assertion count on success, -1 on failure.
+// The marshal/unmarshal round-trips (demos 4 and 5) are the executed
+// 23243 coverage: the counter's binary and text round-trips run in the
+// model and in the Go mimic (goencoding-mimic_test.go) as well as here.
+
+fn __go_encoding_demo_eq(a: Vec<u8>, b: Vec<u8>) -> bool {
+    return __go_encoding_vec_eq(&a, &b);
+}
+
+fn __go_encoding_demo_fail() -> GosEncodingDemoResult {
+    return GosEncodingDemoResult { n: -1, s: Vec::new(), err: go_errors_nil() };
+}
+
+fn __go_encoding_demo_fail_err(e: ptr) -> GosEncodingDemoResult {
+    return GosEncodingDemoResult { n: -1, s: Vec::new(), err: e };
+}
+
+// Check an error's target id.
+fn __go_encoding_demo_check_id(e: ptr, id: i64) -> bool {
+    if e == go_errors_nil() {
+        return false;
+    };
+    return go_errors_target_id(e) == id;
+}
+
+// Check an error's full message.
+fn __go_encoding_demo_check_msg(e: ptr, want: Vec<u8>) -> bool {
+    if e == go_errors_nil() {
+        return false;
+    };
+    return __go_encoding_demo_eq(go_errors_error_string(e), want);
+}
+
+// Demo 1: the interface table — 6 interfaces in Go declaration order,
+// 1 method each, names and signatures verbatim from encoding.go.
+// 31 checks.
+fn go_encoding_demo_interfaces() -> GosEncodingDemoResult {
+    let ifaces = go_encoding_interfaces();
+    if len(ifaces) != 6 {
+        return __go_encoding_demo_fail();
+    };
+    let i0 = ifaces[0];
+    if !__go_encoding_demo_eq(i0.name, __go_encoding_name_binary_marshaler()) {
+        return __go_encoding_demo_fail();
+    };
+    let i1 = ifaces[1];
+    if !__go_encoding_demo_eq(i1.name, __go_encoding_name_binary_unmarshaler()) {
+        return __go_encoding_demo_fail();
+    };
+    let i2 = ifaces[2];
+    if !__go_encoding_demo_eq(i2.name, __go_encoding_name_binary_appender()) {
+        return __go_encoding_demo_fail();
+    };
+    let i3 = ifaces[3];
+    if !__go_encoding_demo_eq(i3.name, __go_encoding_name_text_marshaler()) {
+        return __go_encoding_demo_fail();
+    };
+    let i4 = ifaces[4];
+    if !__go_encoding_demo_eq(i4.name, __go_encoding_name_text_unmarshaler()) {
+        return __go_encoding_demo_fail();
+    };
+    let i5 = ifaces[5];
+    if !__go_encoding_demo_eq(i5.name, __go_encoding_name_text_appender()) {
+        return __go_encoding_demo_fail();
+    };
+    if go_encoding_interface_method_count(&i0) != 1 {
+        return __go_encoding_demo_fail();
+    };
+    let m0 = go_encoding_interface_method(&i0, 0);
+    if m0.err != go_errors_nil() {
+        return __go_encoding_demo_fail_err(m0.err);
+    };
+    if !__go_encoding_demo_eq(m0.method.name, __go_encoding_method_marshal_binary()) {
+        return __go_encoding_demo_fail();
+    };
+    if !__go_encoding_demo_eq(m0.method.sig, __go_encoding_sig_marshal_binary()) {
+        return __go_encoding_demo_fail();
+    };
+    if go_encoding_interface_method_count(&i1) != 1 {
+        return __go_encoding_demo_fail();
+    };
+    let m1 = go_encoding_interface_method(&i1, 0);
+    if m1.err != go_errors_nil() {
+        return __go_encoding_demo_fail_err(m1.err);
+    };
+    if !__go_encoding_demo_eq(m1.method.name, __go_encoding_method_unmarshal_binary()) {
+        return __go_encoding_demo_fail();
+    };
+    if !__go_encoding_demo_eq(m1.method.sig, __go_encoding_sig_unmarshal_binary()) {
+        return __go_encoding_demo_fail();
+    };
+    if go_encoding_interface_method_count(&i2) != 1 {
+        return __go_encoding_demo_fail();
+    };
+    let m2 = go_encoding_interface_method(&i2, 0);
+    if m2.err != go_errors_nil() {
+        return __go_encoding_demo_fail_err(m2.err);
+    };
+    if !__go_encoding_demo_eq(m2.method.name, __go_encoding_method_append_binary()) {
+        return __go_encoding_demo_fail();
+    };
+    if !__go_encoding_demo_eq(m2.method.sig, __go_encoding_sig_append_binary()) {
+        return __go_encoding_demo_fail();
+    };
+    if go_encoding_interface_method_count(&i3) != 1 {
+        return __go_encoding_demo_fail();
+    };
+    let m3 = go_encoding_interface_method(&i3, 0);
+    if m3.err != go_errors_nil() {
+        return __go_encoding_demo_fail_err(m3.err);
+    };
+    if !__go_encoding_demo_eq(m3.method.name, __go_encoding_method_marshal_text()) {
+        return __go_encoding_demo_fail();
+    };
+    if !__go_encoding_demo_eq(m3.method.sig, __go_encoding_sig_marshal_text()) {
+        return __go_encoding_demo_fail();
+    };
+    if go_encoding_interface_method_count(&i4) != 1 {
+        return __go_encoding_demo_fail();
+    };
+    let m4 = go_encoding_interface_method(&i4, 0);
+    if m4.err != go_errors_nil() {
+        return __go_encoding_demo_fail_err(m4.err);
+    };
+    if !__go_encoding_demo_eq(m4.method.name, __go_encoding_method_unmarshal_text()) {
+        return __go_encoding_demo_fail();
+    };
+    if !__go_encoding_demo_eq(m4.method.sig, __go_encoding_sig_unmarshal_text()) {
+        return __go_encoding_demo_fail();
+    };
+    if go_encoding_interface_method_count(&i5) != 1 {
+        return __go_encoding_demo_fail();
+    };
+    let m5 = go_encoding_interface_method(&i5, 0);
+    if m5.err != go_errors_nil() {
+        return __go_encoding_demo_fail_err(m5.err);
+    };
+    if !__go_encoding_demo_eq(m5.method.name, __go_encoding_method_append_text()) {
+        return __go_encoding_demo_fail();
+    };
+    if !__go_encoding_demo_eq(m5.method.sig, __go_encoding_sig_append_text()) {
+        return __go_encoding_demo_fail();
+    };
+    return GosEncodingDemoResult { n: 31, s: Vec::new(), err: go_errors_nil() };
+}
+
+// Demo 2: interface lookup by name, method by index, has_method.
+// 21 checks.
+fn go_encoding_demo_lookup() -> GosEncodingDemoResult {
+    let r = go_encoding_interface_named(__go_encoding_name_binary_marshaler());
+    if r.err != go_errors_nil() {
+        return __go_encoding_demo_fail_err(r.err);
+    };
+    let bm = r.iface;
+    if !__go_encoding_demo_eq(bm.name, __go_encoding_name_binary_marshaler()) {
+        return __go_encoding_demo_fail();
+    };
+    if go_encoding_interface_method_count(&bm) != 1 {
+        return __go_encoding_demo_fail();
+    };
+    let r2 = go_encoding_interface_named(__go_encoding_name_text_appender());
+    if r2.err != go_errors_nil() {
+        return __go_encoding_demo_fail_err(r2.err);
+    };
+    let ta = r2.iface;
+    let tm = go_encoding_interface_method(&ta, 0);
+    if tm.err != go_errors_nil() {
+        return __go_encoding_demo_fail_err(tm.err);
+    };
+    if !__go_encoding_demo_eq(tm.method.name, __go_encoding_method_append_text()) {
+        return __go_encoding_demo_fail();
+    };
+    let bad = go_encoding_interface_named(__go_encoding_demo_text_foo());
+    if bad.err == go_errors_nil() {
+        return __go_encoding_demo_fail();
+    };
+    if !__go_encoding_demo_check_id(bad.err, 900401) {
+        return __go_encoding_demo_fail();
+    };
+    if !__go_encoding_demo_check_msg(bad.err, __go_encoding_demo_msg_unknown_foo()) {
+        return __go_encoding_demo_fail();
+    };
+    let bad2 = go_encoding_interface_named(__go_encoding_demo_text_empty());
+    if bad2.err == go_errors_nil() {
+        return __go_encoding_demo_fail();
+    };
+    if !__go_encoding_demo_check_id(bad2.err, 900401) {
+        return __go_encoding_demo_fail();
+    };
+    let bad3 = go_encoding_interface_named(__go_encoding_demo_text_lower_binary());
+    if bad3.err == go_errors_nil() {
+        return __go_encoding_demo_fail();
+    };
+    if !__go_encoding_demo_check_id(bad3.err, 900401) {
+        return __go_encoding_demo_fail();
+    };
+    let mi = go_encoding_interface_method(&bm, 1);
+    if mi.err == go_errors_nil() {
+        return __go_encoding_demo_fail();
+    };
+    if !__go_encoding_demo_check_id(mi.err, 900404) {
+        return __go_encoding_demo_fail();
+    };
+    if !__go_encoding_demo_check_msg(mi.err, __go_encoding_demo_msg_index_1()) {
+        return __go_encoding_demo_fail();
+    };
+    let mn = go_encoding_interface_method(&bm, 0 - 1);
+    if mn.err == go_errors_nil() {
+        return __go_encoding_demo_fail();
+    };
+    if !__go_encoding_demo_check_id(mn.err, 900404) {
+        return __go_encoding_demo_fail();
+    };
+    if !__go_encoding_demo_check_msg(mn.err, __go_encoding_demo_msg_index_neg1()) {
+        return __go_encoding_demo_fail();
+    };
+    if !go_encoding_interface_has_method(&bm, __go_encoding_method_marshal_binary()) {
+        return __go_encoding_demo_fail();
+    };
+    if go_encoding_interface_has_method(&bm, __go_encoding_method_append_binary()) {
+        return __go_encoding_demo_fail();
+    };
+    return GosEncodingDemoResult { n: 21, s: Vec::new(), err: go_errors_nil() };
+}
+
+// Demo 3: method-set conformance — counter implements all six,
+// text-only the three text ones, empty none, partial only its own.
+// 16 checks.
+fn go_encoding_demo_implements() -> GosEncodingDemoResult {
+    let cs = go_encoding_counter_method_set();
+    let ifaces = go_encoding_interfaces();
+    let c0 = ifaces[0];
+    if !go_encoding_implements(&c0, &cs) {
+        return __go_encoding_demo_fail();
+    };
+    let c1 = ifaces[1];
+    if !go_encoding_implements(&c1, &cs) {
+        return __go_encoding_demo_fail();
+    };
+    let c2 = ifaces[2];
+    if !go_encoding_implements(&c2, &cs) {
+        return __go_encoding_demo_fail();
+    };
+    let c3 = ifaces[3];
+    if !go_encoding_implements(&c3, &cs) {
+        return __go_encoding_demo_fail();
+    };
+    let c4 = ifaces[4];
+    if !go_encoding_implements(&c4, &cs) {
+        return __go_encoding_demo_fail();
+    };
+    let c5 = ifaces[5];
+    if !go_encoding_implements(&c5, &cs) {
+        return __go_encoding_demo_fail();
+    };
+    let ts = go_encoding_text_only_method_set();
+    if !go_encoding_implements(&c3, &ts) {
+        return __go_encoding_demo_fail();
+    };
+    if !go_encoding_implements(&c4, &ts) {
+        return __go_encoding_demo_fail();
+    };
+    if !go_encoding_implements(&c5, &ts) {
+        return __go_encoding_demo_fail();
+    };
+    if go_encoding_implements(&c0, &ts) {
+        return __go_encoding_demo_fail();
+    };
+    if go_encoding_implements(&c1, &ts) {
+        return __go_encoding_demo_fail();
+    };
+    if go_encoding_implements(&c2, &ts) {
+        return __go_encoding_demo_fail();
+    };
+    let es = go_encoding_method_set_new();
+    if go_encoding_implements(&c0, &es) {
+        return __go_encoding_demo_fail();
+    };
+    if go_encoding_implements(&c3, &es) {
+        return __go_encoding_demo_fail();
+    };
+    let ps = go_encoding_method_set_add(&es, __go_encoding_method_marshal_binary(), __go_encoding_sig_marshal_binary());
+    if !go_encoding_implements(&c0, &ps) {
+        return __go_encoding_demo_fail();
+    };
+    if go_encoding_implements(&c1, &ps) {
+        return __go_encoding_demo_fail();
+    };
+    return GosEncodingDemoResult { n: 16, s: Vec::new(), err: go_errors_nil() };
+}
+
+// Demo 4: counter binary round-trip (executed 23243 coverage) — BE
+// int64 marshal, unmarshal of exact / long / short / empty input,
+// append with and without a prefix. 31 checks.
+fn go_encoding_demo_counter_binary() -> GosEncodingDemoResult {
+    let c = go_encoding_counter_new(42);
+    let m = go_encoding_counter_marshal_binary(&c);
+    if m.err != go_errors_nil() {
+        return __go_encoding_demo_fail_err(m.err);
+    };
+    if len(m.data) != 8 {
+        return __go_encoding_demo_fail();
+    };
+    if m.data[0] != 0u8 {
+        return __go_encoding_demo_fail();
+    };
+    if m.data[7] != 42u8 {
+        return __go_encoding_demo_fail();
+    };
+    let u = go_encoding_counter_unmarshal_binary(m.data);
+    if u.err != go_errors_nil() {
+        return __go_encoding_demo_fail_err(u.err);
+    };
+    if u.value.n != 42 {
+        return __go_encoding_demo_fail();
+    };
+    let cneg = go_encoding_counter_new(0 - 1);
+    let mn = go_encoding_counter_marshal_binary(&cneg);
+    if mn.err != go_errors_nil() {
+        return __go_encoding_demo_fail_err(mn.err);
+    };
+    if mn.data[0] != 255u8 {
+        return __go_encoding_demo_fail();
+    };
+    if mn.data[7] != 255u8 {
+        return __go_encoding_demo_fail();
+    };
+    let un = go_encoding_counter_unmarshal_binary(mn.data);
+    if un.err != go_errors_nil() {
+        return __go_encoding_demo_fail_err(un.err);
+    };
+    if un.value.n != 0 - 1 {
+        return __go_encoding_demo_fail();
+    };
+    let cz = go_encoding_counter_new(0);
+    let mz = go_encoding_counter_marshal_binary(&cz);
+    if mz.err != go_errors_nil() {
+        return __go_encoding_demo_fail_err(mz.err);
+    };
+    if mz.data[0] != 0u8 {
+        return __go_encoding_demo_fail();
+    };
+    if mz.data[7] != 0u8 {
+        return __go_encoding_demo_fail();
+    };
+    let uz = go_encoding_counter_unmarshal_binary(mz.data);
+    if uz.err != go_errors_nil() {
+        return __go_encoding_demo_fail_err(uz.err);
+    };
+    if uz.value.n != 0 {
+        return __go_encoding_demo_fail();
+    };
+    let nine = __go_encoding_clone_u8(&m.data);
+    nine.push(99u8);
+    let u9 = go_encoding_counter_unmarshal_binary(nine);
+    if u9.err != go_errors_nil() {
+        return __go_encoding_demo_fail_err(u9.err);
+    };
+    if u9.value.n != 42 {
+        return __go_encoding_demo_fail();
+    };
+    let short: Vec<u8> = Vec::new();
+    short.push(0u8);
+    short.push(0u8);
+    short.push(0u8);
+    short.push(0u8);
+    short.push(0u8);
+    short.push(0u8);
+    short.push(0u8);
+    let us = go_encoding_counter_unmarshal_binary(short);
+    if us.err == go_errors_nil() {
+        return __go_encoding_demo_fail();
+    };
+    if !__go_encoding_demo_check_id(us.err, 900402) {
+        return __go_encoding_demo_fail();
+    };
+    if !__go_encoding_demo_check_msg(us.err, __go_encoding_msg_unexpected_eof()) {
+        return __go_encoding_demo_fail();
+    };
+    let ue = go_encoding_counter_unmarshal_binary(Vec::new());
+    if ue.err == go_errors_nil() {
+        return __go_encoding_demo_fail();
+    };
+    if !__go_encoding_demo_check_id(ue.err, 900402) {
+        return __go_encoding_demo_fail();
+    };
+    let ab = go_encoding_counter_append_binary(&c, __go_encoding_demo_text_prefix());
+    if ab.err != go_errors_nil() {
+        return __go_encoding_demo_fail_err(ab.err);
+    };
+    if len(ab.data) != 10 {
+        return __go_encoding_demo_fail();
+    };
+    if ab.data[0] != 62u8 {
+        return __go_encoding_demo_fail();
+    };
+    if ab.data[1] != 62u8 {
+        return __go_encoding_demo_fail();
+    };
+    if ab.data[9] != 42u8 {
+        return __go_encoding_demo_fail();
+    };
+    let ab0 = go_encoding_counter_append_binary(&c, Vec::new());
+    if ab0.err != go_errors_nil() {
+        return __go_encoding_demo_fail_err(ab0.err);
+    };
+    if len(ab0.data) != 8 {
+        return __go_encoding_demo_fail();
+    };
+    if ab0.data[7] != 42u8 {
+        return __go_encoding_demo_fail();
+    };
+    return GosEncodingDemoResult { n: 31, s: Vec::new(), err: go_errors_nil() };
+}
+
+// Demo 5: counter text round-trip (executed 23243 coverage) — decimal
+// marshal, unmarshal of valid / signed / padded / bad / overflowing
+// input, append. 32 checks.
+fn go_encoding_demo_counter_text() -> GosEncodingDemoResult {
+    let c = go_encoding_counter_new(42);
+    let mt = go_encoding_counter_marshal_text(&c);
+    if mt.err != go_errors_nil() {
+        return __go_encoding_demo_fail_err(mt.err);
+    };
+    if !__go_encoding_demo_eq(mt.data, __go_encoding_demo_text_42()) {
+        return __go_encoding_demo_fail();
+    };
+    let cm7 = go_encoding_counter_new(0 - 7);
+    let mt7 = go_encoding_counter_marshal_text(&cm7);
+    if mt7.err != go_errors_nil() {
+        return __go_encoding_demo_fail_err(mt7.err);
+    };
+    if !__go_encoding_demo_eq(mt7.data, __go_encoding_demo_text_minus7()) {
+        return __go_encoding_demo_fail();
+    };
+    let cz = go_encoding_counter_new(0);
+    let mt0 = go_encoding_counter_marshal_text(&cz);
+    if mt0.err != go_errors_nil() {
+        return __go_encoding_demo_fail_err(mt0.err);
+    };
+    if !__go_encoding_demo_eq(mt0.data, __go_encoding_demo_text_0()) {
+        return __go_encoding_demo_fail();
+    };
+    let u42 = go_encoding_counter_unmarshal_text(__go_encoding_demo_text_42());
+    if u42.err != go_errors_nil() {
+        return __go_encoding_demo_fail_err(u42.err);
+    };
+    if u42.value.n != 42 {
+        return __go_encoding_demo_fail();
+    };
+    let up = go_encoding_counter_unmarshal_text(__go_encoding_demo_text_plus42());
+    if up.err != go_errors_nil() {
+        return __go_encoding_demo_fail_err(up.err);
+    };
+    if up.value.n != 42 {
+        return __go_encoding_demo_fail();
+    };
+    let u007 = go_encoding_counter_unmarshal_text(__go_encoding_demo_text_007());
+    if u007.err != go_errors_nil() {
+        return __go_encoding_demo_fail_err(u007.err);
+    };
+    if u007.value.n != 7 {
+        return __go_encoding_demo_fail();
+    };
+    let ub = go_encoding_counter_unmarshal_text(__go_encoding_demo_text_12a());
+    if ub.err == go_errors_nil() {
+        return __go_encoding_demo_fail();
+    };
+    if !__go_encoding_demo_check_id(ub.err, 900403) {
+        return __go_encoding_demo_fail();
+    };
+    if !__go_encoding_demo_check_msg(ub.err, __go_encoding_demo_msg_syntax_12a()) {
+        return __go_encoding_demo_fail();
+    };
+    let ue = go_encoding_counter_unmarshal_text(__go_encoding_demo_text_empty());
+    if ue.err == go_errors_nil() {
+        return __go_encoding_demo_fail();
+    };
+    if !__go_encoding_demo_check_id(ue.err, 900403) {
+        return __go_encoding_demo_fail();
+    };
+    let us = go_encoding_counter_unmarshal_text(__go_encoding_demo_text_space42());
+    if us.err == go_errors_nil() {
+        return __go_encoding_demo_fail();
+    };
+    if !__go_encoding_demo_check_id(us.err, 900403) {
+        return __go_encoding_demo_fail();
+    };
+    let ut = go_encoding_counter_unmarshal_text(__go_encoding_demo_text_42space());
+    if ut.err == go_errors_nil() {
+        return __go_encoding_demo_fail();
+    };
+    if !__go_encoding_demo_check_id(ut.err, 900403) {
+        return __go_encoding_demo_fail();
+    };
+    let uu = go_encoding_counter_unmarshal_text(__go_encoding_demo_text_1_0());
+    if uu.err == go_errors_nil() {
+        return __go_encoding_demo_fail();
+    };
+    if !__go_encoding_demo_check_id(uu.err, 900403) {
+        return __go_encoding_demo_fail();
+    };
+    let ubig = go_encoding_counter_unmarshal_text(__go_encoding_demo_text_big());
+    if ubig.err == go_errors_nil() {
+        return __go_encoding_demo_fail();
+    };
+    if !__go_encoding_demo_check_id(ubig.err, 900403) {
+        return __go_encoding_demo_fail();
+    };
+    if !__go_encoding_demo_check_msg(ubig.err, __go_encoding_demo_msg_range_big()) {
+        return __go_encoding_demo_fail();
+    };
+    let rt = go_encoding_counter_unmarshal_text(mt.data);
+    if rt.err != go_errors_nil() {
+        return __go_encoding_demo_fail_err(rt.err);
+    };
+    if rt.value.n != 42 {
+        return __go_encoding_demo_fail();
+    };
+    let rt7 = go_encoding_counter_unmarshal_text(mt7.data);
+    if rt7.err != go_errors_nil() {
+        return __go_encoding_demo_fail_err(rt7.err);
+    };
+    if rt7.value.n != 0 - 7 {
+        return __go_encoding_demo_fail();
+    };
+    let at = go_encoding_counter_append_text(&c, __go_encoding_demo_text_prefix());
+    if at.err != go_errors_nil() {
+        return __go_encoding_demo_fail_err(at.err);
+    };
+    if !__go_encoding_demo_eq(at.data, __go_encoding_demo_text_gt42()) {
+        return __go_encoding_demo_fail();
+    };
+    return GosEncodingDemoResult { n: 32, s: Vec::new(), err: go_errors_nil() };
+}
+
+// Demo 6: text-only type — marshal/unmarshal/append and its method set.
+// 10 checks.
+fn go_encoding_demo_text_only() -> GosEncodingDemoResult {
+    let t = go_encoding_text_only_new(__go_encoding_demo_text_hello());
+    let mh = go_encoding_text_only_marshal_text(&t);
+    if mh.err != go_errors_nil() {
+        return __go_encoding_demo_fail_err(mh.err);
+    };
+    if !__go_encoding_demo_eq(mh.data, __go_encoding_demo_text_hello()) {
+        return __go_encoding_demo_fail();
+    };
+    let ua = go_encoding_text_only_unmarshal_text(__go_encoding_demo_text_abc());
+    if ua.err != go_errors_nil() {
+        return __go_encoding_demo_fail_err(ua.err);
+    };
+    if !__go_encoding_demo_eq(ua.value.text, __go_encoding_demo_text_abc()) {
+        return __go_encoding_demo_fail();
+    };
+    let ah = go_encoding_text_only_append_text(&t, __go_encoding_demo_text_prefix());
+    if ah.err != go_errors_nil() {
+        return __go_encoding_demo_fail_err(ah.err);
+    };
+    if !__go_encoding_demo_eq(ah.data, __go_encoding_demo_text_gthello()) {
+        return __go_encoding_demo_fail();
+    };
+    let ah0 = go_encoding_text_only_append_text(&t, Vec::new());
+    if ah0.err != go_errors_nil() {
+        return __go_encoding_demo_fail_err(ah0.err);
+    };
+    if !__go_encoding_demo_eq(ah0.data, __go_encoding_demo_text_hello()) {
+        return __go_encoding_demo_fail();
+    };
+    let ts = go_encoding_text_only_method_set();
+    let tm = go_encoding_text_marshaler();
+    if !go_encoding_implements(&tm, &ts) {
+        return __go_encoding_demo_fail();
+    };
+    let bm = go_encoding_binary_marshaler();
+    if go_encoding_implements(&bm, &ts) {
+        return __go_encoding_demo_fail();
+    };
+    return GosEncodingDemoResult { n: 10, s: Vec::new(), err: go_errors_nil() };
+}
+// encoding_tables.sla — generated literals for Go encoding
+// (task 170 wave 2, splice 68). Generated by
+// wave2-oracle/encoding/gen_encoding_tables.py; do not edit
+// by hand. Interface names, method names and signatures are
+// the Go declaration text from encoding.go (oracle sha
+// aacbbaa4...); message parts are the corpus error strings.
+
+fn __go_encoding_name_binary_marshaler() -> Vec<u8> {
+    let s: Vec<u8> = Vec::new();
+    s.push(0x42u8);
+    s.push(0x69u8);
+    s.push(0x6eu8);
+    s.push(0x61u8);
+    s.push(0x72u8);
+    s.push(0x79u8);
+    s.push(0x4du8);
+    s.push(0x61u8);
+    s.push(0x72u8);
+    s.push(0x73u8);
+    s.push(0x68u8);
+    s.push(0x61u8);
+    s.push(0x6cu8);
+    s.push(0x65u8);
+    s.push(0x72u8);
+    return s;
+}
+
+fn __go_encoding_name_binary_unmarshaler() -> Vec<u8> {
+    let s: Vec<u8> = Vec::new();
+    s.push(0x42u8);
+    s.push(0x69u8);
+    s.push(0x6eu8);
+    s.push(0x61u8);
+    s.push(0x72u8);
+    s.push(0x79u8);
+    s.push(0x55u8);
+    s.push(0x6eu8);
+    s.push(0x6du8);
+    s.push(0x61u8);
+    s.push(0x72u8);
+    s.push(0x73u8);
+    s.push(0x68u8);
+    s.push(0x61u8);
+    s.push(0x6cu8);
+    s.push(0x65u8);
+    s.push(0x72u8);
+    return s;
+}
+
+fn __go_encoding_name_binary_appender() -> Vec<u8> {
+    let s: Vec<u8> = Vec::new();
+    s.push(0x42u8);
+    s.push(0x69u8);
+    s.push(0x6eu8);
+    s.push(0x61u8);
+    s.push(0x72u8);
+    s.push(0x79u8);
+    s.push(0x41u8);
+    s.push(0x70u8);
+    s.push(0x70u8);
+    s.push(0x65u8);
+    s.push(0x6eu8);
+    s.push(0x64u8);
+    s.push(0x65u8);
+    s.push(0x72u8);
+    return s;
+}
+
+fn __go_encoding_name_text_marshaler() -> Vec<u8> {
+    let s: Vec<u8> = Vec::new();
+    s.push(0x54u8);
+    s.push(0x65u8);
+    s.push(0x78u8);
+    s.push(0x74u8);
+    s.push(0x4du8);
+    s.push(0x61u8);
+    s.push(0x72u8);
+    s.push(0x73u8);
+    s.push(0x68u8);
+    s.push(0x61u8);
+    s.push(0x6cu8);
+    s.push(0x65u8);
+    s.push(0x72u8);
+    return s;
+}
+
+fn __go_encoding_name_text_unmarshaler() -> Vec<u8> {
+    let s: Vec<u8> = Vec::new();
+    s.push(0x54u8);
+    s.push(0x65u8);
+    s.push(0x78u8);
+    s.push(0x74u8);
+    s.push(0x55u8);
+    s.push(0x6eu8);
+    s.push(0x6du8);
+    s.push(0x61u8);
+    s.push(0x72u8);
+    s.push(0x73u8);
+    s.push(0x68u8);
+    s.push(0x61u8);
+    s.push(0x6cu8);
+    s.push(0x65u8);
+    s.push(0x72u8);
+    return s;
+}
+
+fn __go_encoding_name_text_appender() -> Vec<u8> {
+    let s: Vec<u8> = Vec::new();
+    s.push(0x54u8);
+    s.push(0x65u8);
+    s.push(0x78u8);
+    s.push(0x74u8);
+    s.push(0x41u8);
+    s.push(0x70u8);
+    s.push(0x70u8);
+    s.push(0x65u8);
+    s.push(0x6eu8);
+    s.push(0x64u8);
+    s.push(0x65u8);
+    s.push(0x72u8);
+    return s;
+}
+
+fn __go_encoding_method_marshal_binary() -> Vec<u8> {
+    let s: Vec<u8> = Vec::new();
+    s.push(0x4du8);
+    s.push(0x61u8);
+    s.push(0x72u8);
+    s.push(0x73u8);
+    s.push(0x68u8);
+    s.push(0x61u8);
+    s.push(0x6cu8);
+    s.push(0x42u8);
+    s.push(0x69u8);
+    s.push(0x6eu8);
+    s.push(0x61u8);
+    s.push(0x72u8);
+    s.push(0x79u8);
+    return s;
+}
+
+fn __go_encoding_method_unmarshal_binary() -> Vec<u8> {
+    let s: Vec<u8> = Vec::new();
+    s.push(0x55u8);
+    s.push(0x6eu8);
+    s.push(0x6du8);
+    s.push(0x61u8);
+    s.push(0x72u8);
+    s.push(0x73u8);
+    s.push(0x68u8);
+    s.push(0x61u8);
+    s.push(0x6cu8);
+    s.push(0x42u8);
+    s.push(0x69u8);
+    s.push(0x6eu8);
+    s.push(0x61u8);
+    s.push(0x72u8);
+    s.push(0x79u8);
+    return s;
+}
+
+fn __go_encoding_method_append_binary() -> Vec<u8> {
+    let s: Vec<u8> = Vec::new();
+    s.push(0x41u8);
+    s.push(0x70u8);
+    s.push(0x70u8);
+    s.push(0x65u8);
+    s.push(0x6eu8);
+    s.push(0x64u8);
+    s.push(0x42u8);
+    s.push(0x69u8);
+    s.push(0x6eu8);
+    s.push(0x61u8);
+    s.push(0x72u8);
+    s.push(0x79u8);
+    return s;
+}
+
+fn __go_encoding_method_marshal_text() -> Vec<u8> {
+    let s: Vec<u8> = Vec::new();
+    s.push(0x4du8);
+    s.push(0x61u8);
+    s.push(0x72u8);
+    s.push(0x73u8);
+    s.push(0x68u8);
+    s.push(0x61u8);
+    s.push(0x6cu8);
+    s.push(0x54u8);
+    s.push(0x65u8);
+    s.push(0x78u8);
+    s.push(0x74u8);
+    return s;
+}
+
+fn __go_encoding_method_unmarshal_text() -> Vec<u8> {
+    let s: Vec<u8> = Vec::new();
+    s.push(0x55u8);
+    s.push(0x6eu8);
+    s.push(0x6du8);
+    s.push(0x61u8);
+    s.push(0x72u8);
+    s.push(0x73u8);
+    s.push(0x68u8);
+    s.push(0x61u8);
+    s.push(0x6cu8);
+    s.push(0x54u8);
+    s.push(0x65u8);
+    s.push(0x78u8);
+    s.push(0x74u8);
+    return s;
+}
+
+fn __go_encoding_method_append_text() -> Vec<u8> {
+    let s: Vec<u8> = Vec::new();
+    s.push(0x41u8);
+    s.push(0x70u8);
+    s.push(0x70u8);
+    s.push(0x65u8);
+    s.push(0x6eu8);
+    s.push(0x64u8);
+    s.push(0x54u8);
+    s.push(0x65u8);
+    s.push(0x78u8);
+    s.push(0x74u8);
+    return s;
+}
+
+fn __go_encoding_sig_marshal_binary() -> Vec<u8> {
+    let s: Vec<u8> = Vec::new();
+    s.push(0x4du8);
+    s.push(0x61u8);
+    s.push(0x72u8);
+    s.push(0x73u8);
+    s.push(0x68u8);
+    s.push(0x61u8);
+    s.push(0x6cu8);
+    s.push(0x42u8);
+    s.push(0x69u8);
+    s.push(0x6eu8);
+    s.push(0x61u8);
+    s.push(0x72u8);
+    s.push(0x79u8);
+    s.push(0x28u8);
+    s.push(0x29u8);
+    s.push(0x20u8);
+    s.push(0x28u8);
+    s.push(0x64u8);
+    s.push(0x61u8);
+    s.push(0x74u8);
+    s.push(0x61u8);
+    s.push(0x20u8);
+    s.push(0x5bu8);
+    s.push(0x5du8);
+    s.push(0x62u8);
+    s.push(0x79u8);
+    s.push(0x74u8);
+    s.push(0x65u8);
+    s.push(0x2cu8);
+    s.push(0x20u8);
+    s.push(0x65u8);
+    s.push(0x72u8);
+    s.push(0x72u8);
+    s.push(0x20u8);
+    s.push(0x65u8);
+    s.push(0x72u8);
+    s.push(0x72u8);
+    s.push(0x6fu8);
+    s.push(0x72u8);
+    s.push(0x29u8);
+    return s;
+}
+
+fn __go_encoding_sig_unmarshal_binary() -> Vec<u8> {
+    let s: Vec<u8> = Vec::new();
+    s.push(0x55u8);
+    s.push(0x6eu8);
+    s.push(0x6du8);
+    s.push(0x61u8);
+    s.push(0x72u8);
+    s.push(0x73u8);
+    s.push(0x68u8);
+    s.push(0x61u8);
+    s.push(0x6cu8);
+    s.push(0x42u8);
+    s.push(0x69u8);
+    s.push(0x6eu8);
+    s.push(0x61u8);
+    s.push(0x72u8);
+    s.push(0x79u8);
+    s.push(0x28u8);
+    s.push(0x64u8);
+    s.push(0x61u8);
+    s.push(0x74u8);
+    s.push(0x61u8);
+    s.push(0x20u8);
+    s.push(0x5bu8);
+    s.push(0x5du8);
+    s.push(0x62u8);
+    s.push(0x79u8);
+    s.push(0x74u8);
+    s.push(0x65u8);
+    s.push(0x29u8);
+    s.push(0x20u8);
+    s.push(0x65u8);
+    s.push(0x72u8);
+    s.push(0x72u8);
+    s.push(0x6fu8);
+    s.push(0x72u8);
+    return s;
+}
+
+fn __go_encoding_sig_append_binary() -> Vec<u8> {
+    let s: Vec<u8> = Vec::new();
+    s.push(0x41u8);
+    s.push(0x70u8);
+    s.push(0x70u8);
+    s.push(0x65u8);
+    s.push(0x6eu8);
+    s.push(0x64u8);
+    s.push(0x42u8);
+    s.push(0x69u8);
+    s.push(0x6eu8);
+    s.push(0x61u8);
+    s.push(0x72u8);
+    s.push(0x79u8);
+    s.push(0x28u8);
+    s.push(0x62u8);
+    s.push(0x20u8);
+    s.push(0x5bu8);
+    s.push(0x5du8);
+    s.push(0x62u8);
+    s.push(0x79u8);
+    s.push(0x74u8);
+    s.push(0x65u8);
+    s.push(0x29u8);
+    s.push(0x20u8);
+    s.push(0x28u8);
+    s.push(0x5bu8);
+    s.push(0x5du8);
+    s.push(0x62u8);
+    s.push(0x79u8);
+    s.push(0x74u8);
+    s.push(0x65u8);
+    s.push(0x2cu8);
+    s.push(0x20u8);
+    s.push(0x65u8);
+    s.push(0x72u8);
+    s.push(0x72u8);
+    s.push(0x6fu8);
+    s.push(0x72u8);
+    s.push(0x29u8);
+    return s;
+}
+
+fn __go_encoding_sig_marshal_text() -> Vec<u8> {
+    let s: Vec<u8> = Vec::new();
+    s.push(0x4du8);
+    s.push(0x61u8);
+    s.push(0x72u8);
+    s.push(0x73u8);
+    s.push(0x68u8);
+    s.push(0x61u8);
+    s.push(0x6cu8);
+    s.push(0x54u8);
+    s.push(0x65u8);
+    s.push(0x78u8);
+    s.push(0x74u8);
+    s.push(0x28u8);
+    s.push(0x29u8);
+    s.push(0x20u8);
+    s.push(0x28u8);
+    s.push(0x74u8);
+    s.push(0x65u8);
+    s.push(0x78u8);
+    s.push(0x74u8);
+    s.push(0x20u8);
+    s.push(0x5bu8);
+    s.push(0x5du8);
+    s.push(0x62u8);
+    s.push(0x79u8);
+    s.push(0x74u8);
+    s.push(0x65u8);
+    s.push(0x2cu8);
+    s.push(0x20u8);
+    s.push(0x65u8);
+    s.push(0x72u8);
+    s.push(0x72u8);
+    s.push(0x20u8);
+    s.push(0x65u8);
+    s.push(0x72u8);
+    s.push(0x72u8);
+    s.push(0x6fu8);
+    s.push(0x72u8);
+    s.push(0x29u8);
+    return s;
+}
+
+fn __go_encoding_sig_unmarshal_text() -> Vec<u8> {
+    let s: Vec<u8> = Vec::new();
+    s.push(0x55u8);
+    s.push(0x6eu8);
+    s.push(0x6du8);
+    s.push(0x61u8);
+    s.push(0x72u8);
+    s.push(0x73u8);
+    s.push(0x68u8);
+    s.push(0x61u8);
+    s.push(0x6cu8);
+    s.push(0x54u8);
+    s.push(0x65u8);
+    s.push(0x78u8);
+    s.push(0x74u8);
+    s.push(0x28u8);
+    s.push(0x74u8);
+    s.push(0x65u8);
+    s.push(0x78u8);
+    s.push(0x74u8);
+    s.push(0x20u8);
+    s.push(0x5bu8);
+    s.push(0x5du8);
+    s.push(0x62u8);
+    s.push(0x79u8);
+    s.push(0x74u8);
+    s.push(0x65u8);
+    s.push(0x29u8);
+    s.push(0x20u8);
+    s.push(0x65u8);
+    s.push(0x72u8);
+    s.push(0x72u8);
+    s.push(0x6fu8);
+    s.push(0x72u8);
+    return s;
+}
+
+fn __go_encoding_sig_append_text() -> Vec<u8> {
+    let s: Vec<u8> = Vec::new();
+    s.push(0x41u8);
+    s.push(0x70u8);
+    s.push(0x70u8);
+    s.push(0x65u8);
+    s.push(0x6eu8);
+    s.push(0x64u8);
+    s.push(0x54u8);
+    s.push(0x65u8);
+    s.push(0x78u8);
+    s.push(0x74u8);
+    s.push(0x28u8);
+    s.push(0x62u8);
+    s.push(0x20u8);
+    s.push(0x5bu8);
+    s.push(0x5du8);
+    s.push(0x62u8);
+    s.push(0x79u8);
+    s.push(0x74u8);
+    s.push(0x65u8);
+    s.push(0x29u8);
+    s.push(0x20u8);
+    s.push(0x28u8);
+    s.push(0x5bu8);
+    s.push(0x5du8);
+    s.push(0x62u8);
+    s.push(0x79u8);
+    s.push(0x74u8);
+    s.push(0x65u8);
+    s.push(0x2cu8);
+    s.push(0x20u8);
+    s.push(0x65u8);
+    s.push(0x72u8);
+    s.push(0x72u8);
+    s.push(0x6fu8);
+    s.push(0x72u8);
+    s.push(0x29u8);
+    return s;
+}
+
+fn __go_encoding_msg_unknown_prefix() -> Vec<u8> {
+    let s: Vec<u8> = Vec::new();
+    s.push(0x65u8);
+    s.push(0x6eu8);
+    s.push(0x63u8);
+    s.push(0x6fu8);
+    s.push(0x64u8);
+    s.push(0x69u8);
+    s.push(0x6eu8);
+    s.push(0x67u8);
+    s.push(0x3au8);
+    s.push(0x20u8);
+    s.push(0x75u8);
+    s.push(0x6eu8);
+    s.push(0x6bu8);
+    s.push(0x6eu8);
+    s.push(0x6fu8);
+    s.push(0x77u8);
+    s.push(0x6eu8);
+    s.push(0x20u8);
+    s.push(0x69u8);
+    s.push(0x6eu8);
+    s.push(0x74u8);
+    s.push(0x65u8);
+    s.push(0x72u8);
+    s.push(0x66u8);
+    s.push(0x61u8);
+    s.push(0x63u8);
+    s.push(0x65u8);
+    s.push(0x20u8);
+    s.push(0x22u8);
+    return s;
+}
+
+fn __go_encoding_msg_quote() -> Vec<u8> {
+    let s: Vec<u8> = Vec::new();
+    s.push(0x22u8);
+    return s;
+}
+
+fn __go_encoding_msg_index_prefix() -> Vec<u8> {
+    let s: Vec<u8> = Vec::new();
+    s.push(0x65u8);
+    s.push(0x6eu8);
+    s.push(0x63u8);
+    s.push(0x6fu8);
+    s.push(0x64u8);
+    s.push(0x69u8);
+    s.push(0x6eu8);
+    s.push(0x67u8);
+    s.push(0x3au8);
+    s.push(0x20u8);
+    s.push(0x6du8);
+    s.push(0x65u8);
+    s.push(0x74u8);
+    s.push(0x68u8);
+    s.push(0x6fu8);
+    s.push(0x64u8);
+    s.push(0x20u8);
+    s.push(0x69u8);
+    s.push(0x6eu8);
+    s.push(0x64u8);
+    s.push(0x65u8);
+    s.push(0x78u8);
+    s.push(0x20u8);
+    return s;
+}
+
+fn __go_encoding_msg_index_suffix() -> Vec<u8> {
+    let s: Vec<u8> = Vec::new();
+    s.push(0x20u8);
+    s.push(0x6fu8);
+    s.push(0x75u8);
+    s.push(0x74u8);
+    s.push(0x20u8);
+    s.push(0x6fu8);
+    s.push(0x66u8);
+    s.push(0x20u8);
+    s.push(0x72u8);
+    s.push(0x61u8);
+    s.push(0x6eu8);
+    s.push(0x67u8);
+    s.push(0x65u8);
+    return s;
+}
+
+fn __go_encoding_msg_unexpected_eof() -> Vec<u8> {
+    let s: Vec<u8> = Vec::new();
+    s.push(0x75u8);
+    s.push(0x6eu8);
+    s.push(0x65u8);
+    s.push(0x78u8);
+    s.push(0x70u8);
+    s.push(0x65u8);
+    s.push(0x63u8);
+    s.push(0x74u8);
+    s.push(0x65u8);
+    s.push(0x64u8);
+    s.push(0x20u8);
+    s.push(0x45u8);
+    s.push(0x4fu8);
+    s.push(0x46u8);
+    return s;
+}
+
+fn __go_encoding_msg_colon_space() -> Vec<u8> {
+    let s: Vec<u8> = Vec::new();
+    s.push(0x3au8);
+    s.push(0x20u8);
+    return s;
+}
+
+fn __go_encoding_demo_text_42() -> Vec<u8> {
+    let s: Vec<u8> = Vec::new();
+    s.push(0x34u8);
+    s.push(0x32u8);
+    return s;
+}
+
+fn __go_encoding_demo_text_plus42() -> Vec<u8> {
+    let s: Vec<u8> = Vec::new();
+    s.push(0x2bu8);
+    s.push(0x34u8);
+    s.push(0x32u8);
+    return s;
+}
+
+fn __go_encoding_demo_text_007() -> Vec<u8> {
+    let s: Vec<u8> = Vec::new();
+    s.push(0x30u8);
+    s.push(0x30u8);
+    s.push(0x37u8);
+    return s;
+}
+
+fn __go_encoding_demo_text_12a() -> Vec<u8> {
+    let s: Vec<u8> = Vec::new();
+    s.push(0x31u8);
+    s.push(0x32u8);
+    s.push(0x61u8);
+    return s;
+}
+
+fn __go_encoding_demo_text_empty() -> Vec<u8> {
+    let s: Vec<u8> = Vec::new();
+    return s;
+}
+
+fn __go_encoding_demo_text_space42() -> Vec<u8> {
+    let s: Vec<u8> = Vec::new();
+    s.push(0x20u8);
+    s.push(0x34u8);
+    s.push(0x32u8);
+    return s;
+}
+
+fn __go_encoding_demo_text_42space() -> Vec<u8> {
+    let s: Vec<u8> = Vec::new();
+    s.push(0x34u8);
+    s.push(0x32u8);
+    s.push(0x20u8);
+    return s;
+}
+
+fn __go_encoding_demo_text_1_0() -> Vec<u8> {
+    let s: Vec<u8> = Vec::new();
+    s.push(0x31u8);
+    s.push(0x5fu8);
+    s.push(0x30u8);
+    return s;
+}
+
+fn __go_encoding_demo_text_big() -> Vec<u8> {
+    let s: Vec<u8> = Vec::new();
+    s.push(0x39u8);
+    s.push(0x32u8);
+    s.push(0x32u8);
+    s.push(0x33u8);
+    s.push(0x33u8);
+    s.push(0x37u8);
+    s.push(0x32u8);
+    s.push(0x30u8);
+    s.push(0x33u8);
+    s.push(0x36u8);
+    s.push(0x38u8);
+    s.push(0x35u8);
+    s.push(0x34u8);
+    s.push(0x37u8);
+    s.push(0x37u8);
+    s.push(0x35u8);
+    s.push(0x38u8);
+    s.push(0x30u8);
+    s.push(0x38u8);
+    return s;
+}
+
+fn __go_encoding_demo_text_minus7() -> Vec<u8> {
+    let s: Vec<u8> = Vec::new();
+    s.push(0x2du8);
+    s.push(0x37u8);
+    return s;
+}
+
+fn __go_encoding_demo_text_0() -> Vec<u8> {
+    let s: Vec<u8> = Vec::new();
+    s.push(0x30u8);
+    return s;
+}
+
+fn __go_encoding_demo_text_1() -> Vec<u8> {
+    let s: Vec<u8> = Vec::new();
+    s.push(0x31u8);
+    return s;
+}
+
+fn __go_encoding_demo_text_foo() -> Vec<u8> {
+    let s: Vec<u8> = Vec::new();
+    s.push(0x46u8);
+    s.push(0x6fu8);
+    s.push(0x6fu8);
+    return s;
+}
+
+fn __go_encoding_demo_text_lower_binary() -> Vec<u8> {
+    let s: Vec<u8> = Vec::new();
+    s.push(0x62u8);
+    s.push(0x69u8);
+    s.push(0x6eu8);
+    s.push(0x61u8);
+    s.push(0x72u8);
+    s.push(0x79u8);
+    s.push(0x4du8);
+    s.push(0x61u8);
+    s.push(0x72u8);
+    s.push(0x73u8);
+    s.push(0x68u8);
+    s.push(0x61u8);
+    s.push(0x6cu8);
+    s.push(0x65u8);
+    s.push(0x72u8);
+    return s;
+}
+
+fn __go_encoding_demo_text_prefix() -> Vec<u8> {
+    let s: Vec<u8> = Vec::new();
+    s.push(0x3eu8);
+    s.push(0x3eu8);
+    return s;
+}
+
+fn __go_encoding_demo_text_hello() -> Vec<u8> {
+    let s: Vec<u8> = Vec::new();
+    s.push(0x68u8);
+    s.push(0x65u8);
+    s.push(0x6cu8);
+    s.push(0x6cu8);
+    s.push(0x6fu8);
+    return s;
+}
+
+fn __go_encoding_demo_text_abc() -> Vec<u8> {
+    let s: Vec<u8> = Vec::new();
+    s.push(0x61u8);
+    s.push(0x62u8);
+    s.push(0x63u8);
+    return s;
+}
+
+fn __go_encoding_demo_text_gt42() -> Vec<u8> {
+    let s: Vec<u8> = Vec::new();
+    s.push(0x3eu8);
+    s.push(0x3eu8);
+    s.push(0x34u8);
+    s.push(0x32u8);
+    return s;
+}
+
+fn __go_encoding_demo_text_gthello() -> Vec<u8> {
+    let s: Vec<u8> = Vec::new();
+    s.push(0x3eu8);
+    s.push(0x3eu8);
+    s.push(0x68u8);
+    s.push(0x65u8);
+    s.push(0x6cu8);
+    s.push(0x6cu8);
+    s.push(0x6fu8);
+    return s;
+}
+
+fn __go_encoding_demo_msg_syntax_12a() -> Vec<u8> {
+    let s: Vec<u8> = Vec::new();
+    s.push(0x73u8);
+    s.push(0x74u8);
+    s.push(0x72u8);
+    s.push(0x63u8);
+    s.push(0x6fu8);
+    s.push(0x6eu8);
+    s.push(0x76u8);
+    s.push(0x2eu8);
+    s.push(0x41u8);
+    s.push(0x74u8);
+    s.push(0x6fu8);
+    s.push(0x69u8);
+    s.push(0x3au8);
+    s.push(0x20u8);
+    s.push(0x70u8);
+    s.push(0x61u8);
+    s.push(0x72u8);
+    s.push(0x73u8);
+    s.push(0x69u8);
+    s.push(0x6eu8);
+    s.push(0x67u8);
+    s.push(0x20u8);
+    s.push(0x22u8);
+    s.push(0x31u8);
+    s.push(0x32u8);
+    s.push(0x61u8);
+    s.push(0x22u8);
+    s.push(0x3au8);
+    s.push(0x20u8);
+    s.push(0x69u8);
+    s.push(0x6eu8);
+    s.push(0x76u8);
+    s.push(0x61u8);
+    s.push(0x6cu8);
+    s.push(0x69u8);
+    s.push(0x64u8);
+    s.push(0x20u8);
+    s.push(0x73u8);
+    s.push(0x79u8);
+    s.push(0x6eu8);
+    s.push(0x74u8);
+    s.push(0x61u8);
+    s.push(0x78u8);
+    return s;
+}
+
+fn __go_encoding_demo_msg_range_big() -> Vec<u8> {
+    let s: Vec<u8> = Vec::new();
+    s.push(0x73u8);
+    s.push(0x74u8);
+    s.push(0x72u8);
+    s.push(0x63u8);
+    s.push(0x6fu8);
+    s.push(0x6eu8);
+    s.push(0x76u8);
+    s.push(0x2eu8);
+    s.push(0x41u8);
+    s.push(0x74u8);
+    s.push(0x6fu8);
+    s.push(0x69u8);
+    s.push(0x3au8);
+    s.push(0x20u8);
+    s.push(0x70u8);
+    s.push(0x61u8);
+    s.push(0x72u8);
+    s.push(0x73u8);
+    s.push(0x69u8);
+    s.push(0x6eu8);
+    s.push(0x67u8);
+    s.push(0x20u8);
+    s.push(0x22u8);
+    s.push(0x39u8);
+    s.push(0x32u8);
+    s.push(0x32u8);
+    s.push(0x33u8);
+    s.push(0x33u8);
+    s.push(0x37u8);
+    s.push(0x32u8);
+    s.push(0x30u8);
+    s.push(0x33u8);
+    s.push(0x36u8);
+    s.push(0x38u8);
+    s.push(0x35u8);
+    s.push(0x34u8);
+    s.push(0x37u8);
+    s.push(0x37u8);
+    s.push(0x35u8);
+    s.push(0x38u8);
+    s.push(0x30u8);
+    s.push(0x38u8);
+    s.push(0x22u8);
+    s.push(0x3au8);
+    s.push(0x20u8);
+    s.push(0x76u8);
+    s.push(0x61u8);
+    s.push(0x6cu8);
+    s.push(0x75u8);
+    s.push(0x65u8);
+    s.push(0x20u8);
+    s.push(0x6fu8);
+    s.push(0x75u8);
+    s.push(0x74u8);
+    s.push(0x20u8);
+    s.push(0x6fu8);
+    s.push(0x66u8);
+    s.push(0x20u8);
+    s.push(0x72u8);
+    s.push(0x61u8);
+    s.push(0x6eu8);
+    s.push(0x67u8);
+    s.push(0x65u8);
+    return s;
+}
+
+fn __go_encoding_demo_msg_unknown_foo() -> Vec<u8> {
+    let s: Vec<u8> = Vec::new();
+    s.push(0x65u8);
+    s.push(0x6eu8);
+    s.push(0x63u8);
+    s.push(0x6fu8);
+    s.push(0x64u8);
+    s.push(0x69u8);
+    s.push(0x6eu8);
+    s.push(0x67u8);
+    s.push(0x3au8);
+    s.push(0x20u8);
+    s.push(0x75u8);
+    s.push(0x6eu8);
+    s.push(0x6bu8);
+    s.push(0x6eu8);
+    s.push(0x6fu8);
+    s.push(0x77u8);
+    s.push(0x6eu8);
+    s.push(0x20u8);
+    s.push(0x69u8);
+    s.push(0x6eu8);
+    s.push(0x74u8);
+    s.push(0x65u8);
+    s.push(0x72u8);
+    s.push(0x66u8);
+    s.push(0x61u8);
+    s.push(0x63u8);
+    s.push(0x65u8);
+    s.push(0x20u8);
+    s.push(0x22u8);
+    s.push(0x46u8);
+    s.push(0x6fu8);
+    s.push(0x6fu8);
+    s.push(0x22u8);
+    return s;
+}
+
+fn __go_encoding_demo_msg_index_1() -> Vec<u8> {
+    let s: Vec<u8> = Vec::new();
+    s.push(0x65u8);
+    s.push(0x6eu8);
+    s.push(0x63u8);
+    s.push(0x6fu8);
+    s.push(0x64u8);
+    s.push(0x69u8);
+    s.push(0x6eu8);
+    s.push(0x67u8);
+    s.push(0x3au8);
+    s.push(0x20u8);
+    s.push(0x6du8);
+    s.push(0x65u8);
+    s.push(0x74u8);
+    s.push(0x68u8);
+    s.push(0x6fu8);
+    s.push(0x64u8);
+    s.push(0x20u8);
+    s.push(0x69u8);
+    s.push(0x6eu8);
+    s.push(0x64u8);
+    s.push(0x65u8);
+    s.push(0x78u8);
+    s.push(0x20u8);
+    s.push(0x31u8);
+    s.push(0x20u8);
+    s.push(0x6fu8);
+    s.push(0x75u8);
+    s.push(0x74u8);
+    s.push(0x20u8);
+    s.push(0x6fu8);
+    s.push(0x66u8);
+    s.push(0x20u8);
+    s.push(0x72u8);
+    s.push(0x61u8);
+    s.push(0x6eu8);
+    s.push(0x67u8);
+    s.push(0x65u8);
+    return s;
+}
+
+fn __go_encoding_demo_msg_index_neg1() -> Vec<u8> {
+    let s: Vec<u8> = Vec::new();
+    s.push(0x65u8);
+    s.push(0x6eu8);
+    s.push(0x63u8);
+    s.push(0x6fu8);
+    s.push(0x64u8);
+    s.push(0x69u8);
+    s.push(0x6eu8);
+    s.push(0x67u8);
+    s.push(0x3au8);
+    s.push(0x20u8);
+    s.push(0x6du8);
+    s.push(0x65u8);
+    s.push(0x74u8);
+    s.push(0x68u8);
+    s.push(0x6fu8);
+    s.push(0x64u8);
+    s.push(0x20u8);
+    s.push(0x69u8);
+    s.push(0x6eu8);
+    s.push(0x64u8);
+    s.push(0x65u8);
+    s.push(0x78u8);
+    s.push(0x20u8);
+    s.push(0x2du8);
+    s.push(0x31u8);
+    s.push(0x20u8);
+    s.push(0x6fu8);
+    s.push(0x75u8);
+    s.push(0x74u8);
+    s.push(0x20u8);
+    s.push(0x6fu8);
+    s.push(0x66u8);
+    s.push(0x20u8);
+    s.push(0x72u8);
+    s.push(0x61u8);
+    s.push(0x6eu8);
+    s.push(0x67u8);
+    s.push(0x65u8);
+    return s;
+}
