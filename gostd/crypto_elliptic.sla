@@ -1,0 +1,2340 @@
+// crypto_elliptic.sla -- task 170, wave 2, splice position 47.
+// Go 1.27.2 crypto/elliptic in full: P224/P256/P384/P521
+// (the four NIST prime curves), Params, IsOnCurve, Add,
+// Double, ScalarMult, ScalarBaseMult, GenerateKey, Marshal,
+// MarshalCompressed, Unmarshal, UnmarshalCompressed.
+//
+// Curve ids follow the corpus convention already used by
+// crypto/ecdh.sla and crypto/ecdsa.sla: 0 = P-256, 1 = P-384,
+// 2 = P-521, 4 = P-224 (3 is X25519, which is not an
+// elliptic-curve id and is rejected here). All arithmetic
+// reuses the splice: the NIST parameters come from the
+// __go_ecdsa_curve_* accessors (P-224 builders generated in
+// crypto_ecdsa.sla, P-256/P-384/P-521 builders in
+// crypto_ecdh.sla), the point arithmetic from
+// __go_ecdh_point_add / _double / _mul / _on_curve / _encode
+// and the field arithmetic from __go_ecdh_fe_*, over the
+// GosDsaBig bignum of crypto_dsa.sla. No test doubles in
+// the elliptic path: Add/Double/ScalarMult are the real
+// short-Weierstrass formulas with a = -3, UnmarshalCompressed
+// does a real Tonelli-Shanks square root, and GenerateKey
+// follows Go's exact mask (top bits of byte 0) + xor
+// (byte 1 with 0x42) redraw rule.
+//
+// Go faithfulness notes (verified against the Go mimic
+// goelliptic-mimic.go, output goelliptic-mimic.out):
+//   - ScalarMult normalizes exactly like Go's
+//     normalizeScalar: a scalar longer than byteLen is
+//     reduced mod n; a shorter one is used as-is.
+//   - ScalarBaseMult(k) is k*G with the same rule, so
+//     k = n gives the point at infinity, k = n+1 gives G,
+//     and k = 0 gives the point at infinity.
+//   - IsOnCurve follows nistec: (0, 0) is rejected, then
+//     BitLen > BitSize is rejected, then the curve
+//     equation is checked mod p.
+//   - Marshal panics on a point that is not on the curve
+//     (Go's panicIfNotOnCurve), except (0, 0), which
+//     encodes as 0x04 followed by zeros. Unmarshal and
+//     UnmarshalCompressed return errors instead of
+//     panicking, as in Go.
+//   - GenerateKey draws byteLen-sized candidates from the
+//     front of rand_bytes and retries on an invalid
+//     candidate, as Go redraws on an invalid scalar; it
+//     fails only when the material runs out.
+// Deliberate deviations: none. Go's Unmarshal returns
+// (nil, nil) on error; the corpus returns a result struct
+// with ok = false and a target-id error instead (the corpus
+// has no nil *big.Int), which is the same contract the
+// ecdsa/ecdh batches use.
+//
+// Panic codes LIVE: 77556 (Marshal/MarshalCompressed on a
+// point that is not on the curve), 77557 (operation called
+// with an unsupported curve id). Reserved: 77558-77559.
+// Error target ids LIVE: 900234 invalid point, 900235
+// invalid length, 900236 invalid prefix, 900237 no square
+// root (UnmarshalCompressed on a non-residue), 900238 short
+// random / no usable key material, 900239 invalid curve id.
+// Reserved: 900240-900243.
+//
+// Oracle: Go 1.27.2 crypto/elliptic -- elliptic.go
+// (280 lines), nistec.go (270 lines), params.go
+// (334 lines), mirrored under
+// wave2-oracle/crypto_elliptic/ and sha-verified identical
+// to the box Go tree (/usr/local/go/src/crypto/elliptic/,
+// box 25027). Only the top-level non-test .go files were
+// mirrored for THIS package (3 files, 884 lines; test
+// files were not mirrored as oracle sources).
+// The Python model elliptic_model.py (in the same oracle
+// dir) mirrors this file's math fn-by-fn (same a = -3
+// formulas, same Tonelli-Shanks, same GenerateKey masking)
+// and reproduces every Go vector: MODEL-ALL-OK.
+
+// ---------- Constants ----------
+
+const GO_ELLIPTIC_P256: i64 = 0;
+const GO_ELLIPTIC_P384: i64 = 1;
+const GO_ELLIPTIC_P521: i64 = 2;
+const GO_ELLIPTIC_P224: i64 = 4;
+
+const GO_ELLIPTIC_PANIC_INVALID_POINT: i64 = 77556;
+const GO_ELLIPTIC_PANIC_INVALID_CURVE: i64 = 77557;
+
+const GO_ELLIPTIC_ERR_INVALID_POINT: i64 = 900234;
+const GO_ELLIPTIC_ERR_INVALID_LENGTH: i64 = 900235;
+const GO_ELLIPTIC_ERR_INVALID_PREFIX: i64 = 900236;
+const GO_ELLIPTIC_ERR_NO_SQRT: i64 = 900237;
+const GO_ELLIPTIC_ERR_SHORT_RAND: i64 = 900238;
+const GO_ELLIPTIC_ERR_INVALID_CURVE: i64 = 900239;
+
+// ---------- Structs ----------
+
+// Curve parameters (Go's elliptic.CurveParams, without
+// the unexported nistec handle: p, n, b, gx, gy are the
+// GosDsaBig values the __go_ecdsa_curve_* accessors
+// return).
+struct GosEllipticParams {
+    name: Vec<u8>,
+    bitsize: i64,
+    p: GosDsaBig,
+    n: GosDsaBig,
+    b: GosDsaBig,
+    gx: GosDsaBig,
+    gy: GosDsaBig,
+}
+
+// GenerateKey result (Go returns priv, x, y, err).
+struct GosEllipticKeyResult {
+    priv: Vec<u8>,
+    x: GosDsaBig,
+    y: GosDsaBig,
+    err: ptr,
+}
+
+// Unmarshal / UnmarshalCompressed result (Go returns
+// x, y, with nil, nil on error; the corpus has no nil
+// *big.Int, so ok = false + a target-id error carries
+// the failure instead).
+struct GosEllipticPointResult {
+    x: GosDsaBig,
+    y: GosDsaBig,
+    ok: bool,
+    err: ptr,
+}
+
+// Tonelli-Shanks result: root is a square root of the
+// input mod p when ok is true, zero when ok is false.
+struct GosEllipticSqrtResult {
+    root: GosDsaBig,
+    ok: bool,
+}
+
+// ---------- Messages (byte-built, no string literals) ----------
+
+// "P-224" (5 bytes)
+fn __go_elliptic_msg_p224_name() -> Vec<u8> {
+    let m = Vec::new();
+    m.push(80u8); m.push(45u8); m.push(50u8); m.push(50u8); m.push(52u8);
+    return m;
+}
+
+// "P-256" (5 bytes)
+fn __go_elliptic_msg_p256_name() -> Vec<u8> {
+    let m = Vec::new();
+    m.push(80u8); m.push(45u8); m.push(50u8); m.push(53u8); m.push(54u8);
+    return m;
+}
+
+// "P-384" (5 bytes)
+fn __go_elliptic_msg_p384_name() -> Vec<u8> {
+    let m = Vec::new();
+    m.push(80u8); m.push(45u8); m.push(51u8); m.push(56u8); m.push(52u8);
+    return m;
+}
+
+// "P-521" (5 bytes)
+fn __go_elliptic_msg_p521_name() -> Vec<u8> {
+    let m = Vec::new();
+    m.push(80u8); m.push(45u8); m.push(53u8); m.push(50u8); m.push(49u8);
+    return m;
+}
+
+// "invalid point" (13 bytes)
+fn __go_elliptic_msg_invalid_point() -> Vec<u8> {
+    let m = Vec::new();
+    m.push(105u8); m.push(110u8); m.push(118u8); m.push(97u8); m.push(108u8); m.push(105u8); m.push(100u8); m.push(32u8); m.push(112u8); m.push(111u8); m.push(105u8); m.push(110u8); m.push(116u8);
+    return m;
+}
+
+// "invalid length" (14 bytes)
+fn __go_elliptic_msg_invalid_length() -> Vec<u8> {
+    let m = Vec::new();
+    m.push(105u8); m.push(110u8); m.push(118u8); m.push(97u8); m.push(108u8); m.push(105u8); m.push(100u8); m.push(32u8); m.push(108u8); m.push(101u8); m.push(110u8); m.push(103u8); m.push(116u8); m.push(104u8);
+    return m;
+}
+
+// "invalid prefix" (14 bytes)
+fn __go_elliptic_msg_invalid_prefix() -> Vec<u8> {
+    let m = Vec::new();
+    m.push(105u8); m.push(110u8); m.push(118u8); m.push(97u8); m.push(108u8); m.push(105u8); m.push(100u8); m.push(32u8); m.push(112u8); m.push(114u8); m.push(101u8); m.push(102u8); m.push(105u8); m.push(120u8);
+    return m;
+}
+
+// "no square root" (14 bytes)
+fn __go_elliptic_msg_no_sqrt() -> Vec<u8> {
+    let m = Vec::new();
+    m.push(110u8); m.push(111u8); m.push(32u8); m.push(115u8); m.push(113u8); m.push(117u8); m.push(97u8); m.push(114u8); m.push(101u8); m.push(32u8); m.push(114u8); m.push(111u8); m.push(111u8); m.push(116u8);
+    return m;
+}
+
+// "short random" (12 bytes)
+fn __go_elliptic_msg_short_rand() -> Vec<u8> {
+    let m = Vec::new();
+    m.push(115u8); m.push(104u8); m.push(111u8); m.push(114u8); m.push(116u8); m.push(32u8); m.push(114u8); m.push(97u8); m.push(110u8); m.push(100u8); m.push(111u8); m.push(109u8);
+    return m;
+}
+
+// "invalid curve" (13 bytes)
+fn __go_elliptic_msg_invalid_curve() -> Vec<u8> {
+    let m = Vec::new();
+    m.push(105u8); m.push(110u8); m.push(118u8); m.push(97u8); m.push(108u8); m.push(105u8); m.push(100u8); m.push(32u8); m.push(99u8); m.push(117u8); m.push(114u8); m.push(118u8); m.push(101u8);
+    return m;
+}
+
+// ---------- Error constructors ----------
+
+fn go_crypto_elliptic_err_invalid_point() -> ptr {
+    return go_errors_new_with_id(__go_elliptic_msg_invalid_point(), 900234);
+}
+
+fn go_crypto_elliptic_err_invalid_length() -> ptr {
+    return go_errors_new_with_id(__go_elliptic_msg_invalid_length(), 900235);
+}
+
+fn go_crypto_elliptic_err_invalid_prefix() -> ptr {
+    return go_errors_new_with_id(__go_elliptic_msg_invalid_prefix(), 900236);
+}
+
+fn go_crypto_elliptic_err_no_sqrt() -> ptr {
+    return go_errors_new_with_id(__go_elliptic_msg_no_sqrt(), 900237);
+}
+
+fn go_crypto_elliptic_err_short_rand() -> ptr {
+    return go_errors_new_with_id(__go_elliptic_msg_short_rand(), 900238);
+}
+
+fn go_crypto_elliptic_err_invalid_curve() -> ptr {
+    return go_errors_new_with_id(__go_elliptic_msg_invalid_curve(), 900239);
+}
+
+// ---------- Curve ids ----------
+
+fn go_crypto_elliptic_p224() -> i64 {
+    return 4;
+}
+
+fn go_crypto_elliptic_p256() -> i64 {
+    return 0;
+}
+
+fn go_crypto_elliptic_p384() -> i64 {
+    return 1;
+}
+
+fn go_crypto_elliptic_p521() -> i64 {
+    return 2;
+}
+
+// ---------- Curve table ----------
+
+// Supported curve ids: 0, 1, 2, 4. Id 3 is X25519,
+// which is not an elliptic curve and is rejected.
+fn __go_elliptic_curve_supported(curve: i64) -> bool {
+    if curve == 0 {
+        return true;
+    };
+    if curve == 1 {
+        return true;
+    };
+    if curve == 2 {
+        return true;
+    };
+    if curve == 4 {
+        return true;
+    };
+    return false;
+}
+
+// BitSize of the curve (Go's CurveParams.BitSize).
+// The fallback is unreachable (public fns validate the
+// curve first) and returns the P-256 size, as the
+// ecdsa/ecdh accessors do.
+fn __go_elliptic_bitsize(curve: i64) -> i64 {
+    if curve == 4 {
+        return 224;
+    };
+    if curve == 1 {
+        return 384;
+    };
+    if curve == 2 {
+        return 521;
+    };
+    return 256;
+}
+
+// Key size in bytes: 28 / 32 / 48 / 66. Same fallback
+// convention as __go_elliptic_bitsize.
+fn __go_elliptic_byte_len(curve: i64) -> i64 {
+    if curve == 4 {
+        return 28;
+    };
+    if curve == 1 {
+        return 48;
+    };
+    if curve == 2 {
+        return 66;
+    };
+    return 32;
+}
+
+fn go_crypto_elliptic_curve_bitsize(curve: i64) -> i64 {
+    return __go_elliptic_bitsize(curve);
+}
+
+fn go_crypto_elliptic_curve_byte_len(curve: i64) -> i64 {
+    return __go_elliptic_byte_len(curve);
+}
+
+// Curve name ("P-224" / "P-256" / "P-384" / "P-521").
+// Unknown ids return the empty vector, as ecdsa's
+// curve_name does.
+fn go_crypto_elliptic_curve_name(curve: i64) -> Vec<u8> {
+    if curve == 4 {
+        return __go_elliptic_msg_p224_name();
+    };
+    if curve == 1 {
+        return __go_elliptic_msg_p384_name();
+    };
+    if curve == 2 {
+        return __go_elliptic_msg_p521_name();
+    };
+    if curve == 0 {
+        return __go_elliptic_msg_p256_name();
+    };
+    return Vec::new();
+}
+
+// Curve parameters: name, BitSize, p, n, b, gx, gy.
+fn go_crypto_elliptic_params(curve: i64) -> GosEllipticParams {
+    if !__go_elliptic_curve_supported(curve) {
+        panic(77557);
+    };
+    let name = go_crypto_elliptic_curve_name(curve);
+    let bitsize = __go_elliptic_bitsize(curve);
+    let p = __go_ecdsa_curve_p(curve);
+    let n = __go_ecdsa_curve_n(curve);
+    let b = __go_ecdsa_curve_b(curve);
+    let gx = __go_ecdsa_curve_gx(curve);
+    let gy = __go_ecdsa_curve_gy(curve);
+    return GosEllipticParams { name: name, bitsize: bitsize, p: p, n: n, b: b, gx: gx, gy: gy };
+}
+
+// ---------- Small helpers ----------
+
+// Copy n bytes starting at off out of a byte vector
+// (caller guarantees off + n <= len(bs)).
+fn __go_elliptic_take(bs: &Vec<u8>, off: i64, n: i64) -> Vec<u8> {
+    let out = Vec::new();
+    let i = 0;
+    while i < n {
+        out.push(bs[off + i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+// Top-byte mask for GenerateKey: keep (8 - excess)
+// low bits of the first scalar byte, where excess is
+// byteLen*8 - BitSize (0 for P-224/P-256/P-384, 7 for
+// P-521, so the masks are 0xff and 0x01).
+fn __go_elliptic_top_mask(excess: i64) -> u64 {
+    let keep = 8 - excess;
+    return (1u64 << (keep as u64)) - 1u64;
+}
+
+// Build a GosEcdhPoint from two coordinates (cloned in).
+// (0, 0) is the conventional point at infinity (Go's
+// pointFromAffine maps it to the identity), so it builds
+// inf: true; every other pair builds inf: false.
+fn __go_elliptic_point_from_xy(x: &GosDsaBig, y: &GosDsaBig) -> GosEcdhPoint {
+    if __go_dsa_big_is_zero(x) && __go_dsa_big_is_zero(y) {
+        return __go_ecdh_point_inf();
+    };
+    return GosEcdhPoint { x: __go_dsa_big_clone(x), y: __go_dsa_big_clone(y), inf: false };
+}
+
+// Empty GenerateKey result carrying the given error.
+fn __go_elliptic_empty_key_result(err: ptr) -> GosEllipticKeyResult {
+    let empty = Vec::new();
+    return GosEllipticKeyResult { priv: empty, x: __go_dsa_big_zero(), y: __go_dsa_big_zero(), err: err };
+}
+
+// Failed Unmarshal result carrying the given error.
+fn __go_elliptic_zero_point_result(err: ptr) -> GosEllipticPointResult {
+    return GosEllipticPointResult { x: __go_dsa_big_zero(), y: __go_dsa_big_zero(), ok: false, err: err };
+}
+
+// Go's normalizeScalar: a scalar longer than byteLen
+// is reduced mod n; a shorter one is used as-is.
+fn __go_elliptic_normalize_scalar(scalar: &Vec<u8>, curve: i64) -> GosDsaBig {
+    let size = __go_elliptic_byte_len(curve);
+    let n = __go_ecdsa_curve_n(curve);
+    let k = __go_dsa_big_from_bytes(scalar);
+    if len(scalar) > size {
+        return __go_dsa_big_mod(&k, &n);
+    };
+    return k;
+}
+
+// ---------- Square root mod p (Tonelli-Shanks) ----------
+
+// Square root of y2 mod the odd prime p, or ok = false
+// when y2 is a non-residue (Go's ModSqrt returns nil).
+// Generic Tonelli-Shanks: factor p - 1 = q * 2^s with q
+// odd, find a quadratic non-residue z, then iterate.
+// The p % 4 == 3 fast path covers P-224, P-384 and
+// P-521; P-256 (p % 4 == 1) takes the general loop.
+// Verified against the Python model (elliptic_model.py):
+// the root of Gy^2 recovers Gy on all four curves, and
+// the non-residue x values used by the demos (0 for
+// P-224, 1 for P-256/P-384, 3 for P-521) return ok = false.
+fn __go_elliptic_sqrt_mod(y2: &GosDsaBig, p: &GosDsaBig) -> GosEllipticSqrtResult {
+    let zero = __go_dsa_big_zero();
+    if __go_dsa_big_is_zero(y2) {
+        return GosEllipticSqrtResult { root: __go_dsa_big_zero(), ok: true };
+    };
+    let one = __go_dsa_big_one();
+    let p_minus_1 = __go_dsa_big_sub(p, &one);
+    let half = __go_dsa_big_shr1(&p_minus_1);
+    let leg = __go_dsa_big_exp(y2, &half, p);
+    if __go_dsa_big_cmp(&leg, &one) != 0 {
+        return GosEllipticSqrtResult { root: __go_dsa_big_zero(), ok: false };
+    };
+    let four = __go_dsa_big_from_u64(4u64);
+    let p_mod_4 = __go_dsa_big_mod(p, &four);
+    let three = __go_dsa_big_from_u64(3u64);
+    if __go_dsa_big_cmp(&p_mod_4, &three) == 0 {
+        let p_plus_1 = __go_dsa_big_add(p, &one);
+        let exp = __go_dsa_big_divmod(&p_plus_1, &four);
+        let root = __go_dsa_big_exp(y2, &exp.q, p);
+        return GosEllipticSqrtResult { root: root, ok: true };
+    };
+    // Factor p - 1 = q * 2^s with q odd.
+    let q = __go_dsa_big_clone(&p_minus_1);
+    let s = 0;
+    while __go_dsa_big_bit_at(&q, 0) == 0 {
+        q = __go_dsa_big_shr1(&q);
+        s = s + 1;
+    }
+    // Find a quadratic non-residue z: z^((p-1)/2) == -1.
+    let z = __go_dsa_big_from_u64(2u64);
+    let found_z = false;
+    while !found_z {
+        let lz = __go_dsa_big_exp(&z, &half, p);
+        if __go_dsa_big_cmp(&lz, &p_minus_1) == 0 {
+            found_z = true;
+        } else {
+            z = __go_dsa_big_add(&z, &one);
+        };
+    }
+    let c = __go_dsa_big_exp(&z, &q, p);
+    let q_plus_1 = __go_dsa_big_add(&q, &one);
+    let two = __go_dsa_big_from_u64(2u64);
+    let exp2 = __go_dsa_big_divmod(&q_plus_1, &two);
+    let x = __go_dsa_big_exp(y2, &exp2.q, p);
+    let t = __go_dsa_big_exp(y2, &q, p);
+    let m = s;
+    while __go_dsa_big_cmp(&t, &one) != 0 {
+        // Least i in [1, m) with t^(2^i) == 1.
+        let i = 1;
+        let t2 = __go_ecdh_fe_sqr(&t, p);
+        let found_i = false;
+        while !found_i {
+            if __go_dsa_big_cmp(&t2, &one) == 0 {
+                found_i = true;
+            } else {
+                t2 = __go_ecdh_fe_sqr(&t2, p);
+                i = i + 1;
+            };
+        }
+        // b = c^(2^(m-i-1)).
+        let e = m - i - 1;
+        let b = __go_dsa_big_clone(&c);
+        let k = 0;
+        while k < e {
+            b = __go_ecdh_fe_sqr(&b, p);
+            k = k + 1;
+        }
+        x = __go_ecdh_fe_mul(&x, &b, p);
+        let b2 = __go_ecdh_fe_sqr(&b, p);
+        t = __go_ecdh_fe_mul(&t, &b2, p);
+        c = __go_ecdh_fe_sqr(&b, p);
+        m = i;
+    }
+    return GosEllipticSqrtResult { root: x, ok: true };
+}
+
+// ---------- Curve operations ----------
+
+// IsOnCurve (nistec): (0, 0) is rejected, coordinates
+// with BitLen > BitSize are rejected, then the curve
+// equation y^2 == x^3 - 3x + b (mod p) decides.
+fn go_crypto_elliptic_is_on_curve(curve: i64, x: &GosDsaBig, y: &GosDsaBig) -> bool {
+    if !__go_elliptic_curve_supported(curve) {
+        panic(77557);
+    };
+    if __go_dsa_big_is_zero(x) && __go_dsa_big_is_zero(y) {
+        return false;
+    };
+    let bitsize = __go_elliptic_bitsize(curve);
+    if __go_dsa_big_bitlen(x) > bitsize {
+        return false;
+    };
+    if __go_dsa_big_bitlen(y) > bitsize {
+        return false;
+    };
+    let a = __go_ecdsa_curve_a(curve);
+    let b = __go_ecdsa_curve_b(curve);
+    let p = __go_ecdsa_curve_p(curve);
+    let pt = __go_elliptic_point_from_xy(x, y);
+    return __go_ecdh_point_on_curve(&pt, &a, &b, &p);
+}
+
+// Add (elliptic.go): (x1, y1) + (x2, y2) on the curve.
+// The point at infinity is (0, 0) by convention; callers
+// pass it as the two zero coordinates. The shared
+// __go_ecdh_point_add handles infinity, doubling and the
+// x1 == x2 vertical case.
+fn go_crypto_elliptic_add(curve: i64, x1: &GosDsaBig, y1: &GosDsaBig, x2: &GosDsaBig, y2: &GosDsaBig) -> GosEcdhPoint {
+    if !__go_elliptic_curve_supported(curve) {
+        panic(77557);
+    };
+    let p1 = __go_elliptic_point_from_xy(x1, y1);
+    let p2 = __go_elliptic_point_from_xy(x2, y2);
+    let a = __go_ecdsa_curve_a(curve);
+    let p = __go_ecdsa_curve_p(curve);
+    return __go_ecdh_point_add(&p1, &p2, &a, &p);
+}
+
+// Double (elliptic.go): 2*(x, y) on the curve.
+fn go_crypto_elliptic_double(curve: i64, x: &GosDsaBig, y: &GosDsaBig) -> GosEcdhPoint {
+    if !__go_elliptic_curve_supported(curve) {
+        panic(77557);
+    };
+    let pt = __go_elliptic_point_from_xy(x, y);
+    let a = __go_ecdsa_curve_a(curve);
+    let p = __go_ecdsa_curve_p(curve);
+    return __go_ecdh_point_double(&pt, &a, &p);
+}
+
+// ScalarMult (elliptic.go): scalar*(x, y), with Go's
+// normalizeScalar applied to the scalar bytes first.
+// A zero scalar (including the empty byte vector) gives
+// the point at infinity.
+fn go_crypto_elliptic_scalar_mult(curve: i64, x: &GosDsaBig, y: &GosDsaBig, scalar: &Vec<u8>) -> GosEcdhPoint {
+    if !__go_elliptic_curve_supported(curve) {
+        panic(77557);
+    };
+    let k = __go_elliptic_normalize_scalar(scalar, curve);
+    let pt = __go_elliptic_point_from_xy(x, y);
+    let a = __go_ecdsa_curve_a(curve);
+    let p = __go_ecdsa_curve_p(curve);
+    return __go_ecdh_point_mul(&k, &pt, &a, &p);
+}
+
+// ScalarBaseMult (elliptic.go): scalar*G, with Go's
+// normalizeScalar applied first. k = n gives the point
+// at infinity, k = n+1 gives G.
+fn go_crypto_elliptic_scalar_base_mult(curve: i64, scalar: &Vec<u8>) -> GosEcdhPoint {
+    if !__go_elliptic_curve_supported(curve) {
+        panic(77557);
+    };
+    let k = __go_elliptic_normalize_scalar(scalar, curve);
+    let gen = __go_ecdsa_curve_generator(curve);
+    let a = __go_ecdsa_curve_a(curve);
+    let p = __go_ecdsa_curve_p(curve);
+    return __go_ecdh_point_mul(&k, &gen, &a, &p);
+}
+
+// ---------- Key generation ----------
+
+// GenerateKey (elliptic.go): draw byteLen-sized
+// candidates from the front of rand_bytes; mask the top
+// bits of byte 0 (mask = 2^(BitSize%8) - 1, or 0xff when
+// BitSize%8 == 0) and xor byte 1 with 0x42, exactly as
+// Go does; accept the first candidate with 0 < scalar < n
+// and return scalar*G as (x, y). When the material runs
+// out, or every candidate is invalid, fail with
+// 900238 (Go returns the io error from its reader in
+// that case; the corpus has no reader, so the short
+// random id covers the exhausted-material case).
+fn go_crypto_elliptic_generate_key(curve: i64, rand_bytes: &Vec<u8>) -> GosEllipticKeyResult {
+    if !__go_elliptic_curve_supported(curve) {
+        return __go_elliptic_empty_key_result(go_crypto_elliptic_err_invalid_curve());
+    };
+    let size = __go_elliptic_byte_len(curve);
+    let n = __go_ecdsa_curve_n(curve);
+    let bitsize = __go_elliptic_bitsize(curve);
+    let excess = size * 8 - bitsize;
+    let mask = __go_elliptic_top_mask(excess);
+    let off = 0;
+    while off + size <= len(rand_bytes) {
+        let cand = __go_elliptic_take(rand_bytes, off, size);
+        let b0 = (cand[0] as u64) & mask;
+        cand[0] = b0 as u8;
+        let b1 = (cand[1] as u64) ^ 0x42u64;
+        cand[1] = b1 as u8;
+        let scalar = __go_dsa_big_from_bytes(&cand);
+        if !__go_dsa_big_is_zero(&scalar) && __go_dsa_big_cmp(&scalar, &n) < 0 {
+            let a = __go_ecdsa_curve_a(curve);
+            let p = __go_ecdsa_curve_p(curve);
+            let gen = __go_ecdsa_curve_generator(curve);
+            let qpt = __go_ecdh_point_mul(&scalar, &gen, &a, &p);
+            return GosEllipticKeyResult { priv: cand, x: qpt.x, y: qpt.y, err: go_errors_nil() };
+        };
+        off = off + size;
+    }
+    return __go_elliptic_empty_key_result(go_crypto_elliptic_err_short_rand());
+}
+
+// ---------- Encoding ----------
+
+// Marshal (elliptic.go): 0x04 || X || Y, fixed sizes.
+// Panics on a point that is not on the curve, as Go's
+// panicIfNotOnCurve does; (0, 0) is the conventional
+// point at infinity and encodes as 0x04 followed by
+// zeros.
+fn go_crypto_elliptic_marshal(curve: i64, x: &GosDsaBig, y: &GosDsaBig) -> Vec<u8> {
+    if !__go_elliptic_curve_supported(curve) {
+        panic(77557);
+    };
+    if !(__go_dsa_big_is_zero(x) && __go_dsa_big_is_zero(y)) {
+        if !go_crypto_elliptic_is_on_curve(curve, x, y) {
+            panic(77556);
+        };
+    };
+    let size = __go_elliptic_byte_len(curve);
+    let pt = __go_elliptic_point_from_xy(x, y);
+    return __go_ecdh_point_encode(&pt, size);
+}
+
+// MarshalCompressed (elliptic.go): (2 + y.Bit(0)) || X,
+// fixed size. Same panic rule as Marshal.
+fn go_crypto_elliptic_marshal_compressed(curve: i64, x: &GosDsaBig, y: &GosDsaBig) -> Vec<u8> {
+    if !__go_elliptic_curve_supported(curve) {
+        panic(77557);
+    };
+    if !(__go_dsa_big_is_zero(x) && __go_dsa_big_is_zero(y)) {
+        if !go_crypto_elliptic_is_on_curve(curve, x, y) {
+            panic(77556);
+        };
+    };
+    let size = __go_elliptic_byte_len(curve);
+    let out = Vec::new();
+    let ybit = __go_dsa_big_bit_at(y, 0);
+    let prefix = (ybit as u64) | 2u64;
+    out.push(prefix as u8);
+    let xb = __go_ecdh_fe_to_be_fixed(x, size);
+    let i = 0;
+    while i < len(xb) {
+        out.push(xb[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+// Unmarshal (elliptic.go): the inverse of Marshal.
+// Wrong length -> 900235; prefix != 0x04 -> 900236;
+// x >= p or y >= p -> 900234; not on the curve -> 900234.
+fn go_crypto_elliptic_unmarshal(curve: i64, data: &Vec<u8>) -> GosEllipticPointResult {
+    if !__go_elliptic_curve_supported(curve) {
+        return __go_elliptic_zero_point_result(go_crypto_elliptic_err_invalid_curve());
+    };
+    let size = __go_elliptic_byte_len(curve);
+    if len(data) != 1 + 2 * size {
+        return __go_elliptic_zero_point_result(go_crypto_elliptic_err_invalid_length());
+    };
+    if data[0] != 4u8 {
+        return __go_elliptic_zero_point_result(go_crypto_elliptic_err_invalid_prefix());
+    };
+    let xb = __go_elliptic_take(data, 1, size);
+    let yb = __go_elliptic_take(data, 1 + size, size);
+    let x = __go_dsa_big_from_bytes(&xb);
+    let y = __go_dsa_big_from_bytes(&yb);
+    let p = __go_ecdsa_curve_p(curve);
+    if __go_dsa_big_cmp(&x, &p) >= 0 {
+        return __go_elliptic_zero_point_result(go_crypto_elliptic_err_invalid_point());
+    };
+    if __go_dsa_big_cmp(&y, &p) >= 0 {
+        return __go_elliptic_zero_point_result(go_crypto_elliptic_err_invalid_point());
+    };
+    if !go_crypto_elliptic_is_on_curve(curve, &x, &y) {
+        return __go_elliptic_zero_point_result(go_crypto_elliptic_err_invalid_point());
+    };
+    return GosEllipticPointResult { x: x, y: y, ok: true, err: go_errors_nil() };
+}
+
+// UnmarshalCompressed (elliptic.go): the inverse of
+// MarshalCompressed. Wrong length -> 900235; prefix not
+// 0x02/0x03 -> 900236; x >= p -> 900234; y^2 = x^3 - 3x
+// + b with no square root mod p -> 900237; the recovered
+// y is negated when its parity disagrees with the
+// prefix bit, and the result is checked on the curve
+// (900234 on failure).
+fn go_crypto_elliptic_unmarshal_compressed(curve: i64, data: &Vec<u8>) -> GosEllipticPointResult {
+    if !__go_elliptic_curve_supported(curve) {
+        return __go_elliptic_zero_point_result(go_crypto_elliptic_err_invalid_curve());
+    };
+    let size = __go_elliptic_byte_len(curve);
+    if len(data) != 1 + size {
+        return __go_elliptic_zero_point_result(go_crypto_elliptic_err_invalid_length());
+    };
+    if (data[0] != 2u8) && (data[0] != 3u8) {
+        return __go_elliptic_zero_point_result(go_crypto_elliptic_err_invalid_prefix());
+    };
+    let xb = __go_elliptic_take(data, 1, size);
+    let x = __go_dsa_big_from_bytes(&xb);
+    let p = __go_ecdsa_curve_p(curve);
+    if __go_dsa_big_cmp(&x, &p) >= 0 {
+        return __go_elliptic_zero_point_result(go_crypto_elliptic_err_invalid_point());
+    };
+    let a = __go_ecdsa_curve_a(curve);
+    let b = __go_ecdsa_curve_b(curve);
+    let x2 = __go_ecdh_fe_sqr(&x, &p);
+    let x3 = __go_ecdh_fe_mul(&x2, &x, &p);
+    let three_x = __go_ecdh_fe_mul_small(&x, 3u64, &p);
+    let t = __go_ecdh_fe_sub(&x3, &three_x, &p);
+    let y2 = __go_ecdh_fe_add(&t, &b, &p);
+    let sqrt = __go_elliptic_sqrt_mod(&y2, &p);
+    if !sqrt.ok {
+        return __go_elliptic_zero_point_result(go_crypto_elliptic_err_no_sqrt());
+    };
+    let y = __go_dsa_big_clone(&sqrt.root);
+    let ybit = __go_dsa_big_bit_at(&y, 0);
+    let want = (data[0] as u64) & 1u64;
+    if (ybit as u64) != want {
+        y = __go_ecdh_fe_neg(&y, &p);
+    };
+    if !go_crypto_elliptic_is_on_curve(curve, &x, &y) {
+        return __go_elliptic_zero_point_result(go_crypto_elliptic_err_invalid_point());
+    };
+    return GosEllipticPointResult { x: x, y: y, ok: true, err: go_errors_nil() };
+}
+
+// ---------- Demo helpers ----------
+
+fn __go_elliptic_expect_bytes(got: &Vec<u8>, exp: Vec<u8>) -> bool {
+    return go_bytes_equal(__go_dsa_clone_u8(got), exp);
+}
+
+fn __go_elliptic_expect_big(got: &GosDsaBig, exp: &Vec<u8>) -> bool {
+    let e = __go_dsa_big_from_bytes(exp);
+    return __go_dsa_big_cmp(got, &e) == 0;
+}
+
+fn __go_elliptic_expect_point(pt: &GosEcdhPoint, exp_x: &Vec<u8>, exp_y: &Vec<u8>) -> bool {
+    if pt.inf {
+        return false;
+    };
+    if !__go_elliptic_expect_big(&pt.x, exp_x) {
+        return false;
+    };
+    return __go_elliptic_expect_big(&pt.y, exp_y);
+}
+
+fn __go_elliptic_is_inf(pt: &GosEcdhPoint) -> bool {
+    if !pt.inf {
+        return false;
+    };
+    if !__go_dsa_big_is_zero(&pt.x) {
+        return false;
+    };
+    return __go_dsa_big_is_zero(&pt.y);
+}
+
+// Concatenate two byte vectors (both cloned in).
+fn __go_elliptic_concat(a: &Vec<u8>, b: &Vec<u8>) -> Vec<u8> {
+    let out = __go_dsa_clone_u8(a);
+    let i = 0;
+    while i < len(b) {
+        out.push(b[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+// One-byte vector.
+fn __go_elliptic_one_byte(v: u8) -> Vec<u8> {
+    let out = Vec::new();
+    out.push(v);
+    return out;
+}
+
+// A u64 as a fixed-size big-endian vector (leading zeros;
+// only the low 8 bytes of v can be nonzero).
+fn __go_elliptic_fixed_u64(v: u64, size: i64) -> Vec<u8> {
+    let out = Vec::new();
+    let i = 0;
+    while i < size {
+        let shift = (size - 1 - i) * 8;
+        let byte = 0u64;
+        if shift < 64 {
+            byte = (v >> (shift as u64)) & 0xffu64;
+        };
+        out.push(byte as u8);
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---------- Demo vector dispatch ----------
+// Each fn selects the generated per-curve vector for the
+// given curve id (leaf fns are generated below by
+// gen_elliptic.py from goelliptic-mimic.out).
+
+fn __go_elliptic_vec_p(curve: i64) -> Vec<u8> {
+    let v = __go_elliptic_vec_p_p256();
+    if curve == 4 {
+        v = __go_elliptic_vec_p_p224();
+    };
+    if curve == 1 {
+        v = __go_elliptic_vec_p_p384();
+    };
+    if curve == 2 {
+        v = __go_elliptic_vec_p_p521();
+    };
+    return v;
+}
+
+fn __go_elliptic_vec_n(curve: i64) -> Vec<u8> {
+    let v = __go_elliptic_vec_n_p256();
+    if curve == 4 {
+        v = __go_elliptic_vec_n_p224();
+    };
+    if curve == 1 {
+        v = __go_elliptic_vec_n_p384();
+    };
+    if curve == 2 {
+        v = __go_elliptic_vec_n_p521();
+    };
+    return v;
+}
+
+fn __go_elliptic_vec_b(curve: i64) -> Vec<u8> {
+    let v = __go_elliptic_vec_b_p256();
+    if curve == 4 {
+        v = __go_elliptic_vec_b_p224();
+    };
+    if curve == 1 {
+        v = __go_elliptic_vec_b_p384();
+    };
+    if curve == 2 {
+        v = __go_elliptic_vec_b_p521();
+    };
+    return v;
+}
+
+fn __go_elliptic_vec_gx(curve: i64) -> Vec<u8> {
+    let v = __go_elliptic_vec_gx_p256();
+    if curve == 4 {
+        v = __go_elliptic_vec_gx_p224();
+    };
+    if curve == 1 {
+        v = __go_elliptic_vec_gx_p384();
+    };
+    if curve == 2 {
+        v = __go_elliptic_vec_gx_p521();
+    };
+    return v;
+}
+
+fn __go_elliptic_vec_gy(curve: i64) -> Vec<u8> {
+    let v = __go_elliptic_vec_gy_p256();
+    if curve == 4 {
+        v = __go_elliptic_vec_gy_p224();
+    };
+    if curve == 1 {
+        v = __go_elliptic_vec_gy_p384();
+    };
+    if curve == 2 {
+        v = __go_elliptic_vec_gy_p521();
+    };
+    return v;
+}
+
+fn __go_elliptic_vec_k(curve: i64) -> Vec<u8> {
+    let v = __go_elliptic_vec_k_p256();
+    if curve == 4 {
+        v = __go_elliptic_vec_k_p224();
+    };
+    if curve == 1 {
+        v = __go_elliptic_vec_k_p384();
+    };
+    if curve == 2 {
+        v = __go_elliptic_vec_k_p521();
+    };
+    return v;
+}
+
+fn __go_elliptic_vec_kz(curve: i64) -> Vec<u8> {
+    let v = __go_elliptic_vec_kz_p256();
+    if curve == 4 {
+        v = __go_elliptic_vec_kz_p224();
+    };
+    if curve == 1 {
+        v = __go_elliptic_vec_kz_p384();
+    };
+    if curve == 2 {
+        v = __go_elliptic_vec_kz_p521();
+    };
+    return v;
+}
+
+fn __go_elliptic_vec_scalar_x(curve: i64) -> Vec<u8> {
+    let v = __go_elliptic_vec_scalar_x_p256();
+    if curve == 4 {
+        v = __go_elliptic_vec_scalar_x_p224();
+    };
+    if curve == 1 {
+        v = __go_elliptic_vec_scalar_x_p384();
+    };
+    if curve == 2 {
+        v = __go_elliptic_vec_scalar_x_p521();
+    };
+    return v;
+}
+
+fn __go_elliptic_vec_scalar_y(curve: i64) -> Vec<u8> {
+    let v = __go_elliptic_vec_scalar_y_p256();
+    if curve == 4 {
+        v = __go_elliptic_vec_scalar_y_p224();
+    };
+    if curve == 1 {
+        v = __go_elliptic_vec_scalar_y_p384();
+    };
+    if curve == 2 {
+        v = __go_elliptic_vec_scalar_y_p521();
+    };
+    return v;
+}
+
+fn __go_elliptic_vec_add_x(curve: i64) -> Vec<u8> {
+    let v = __go_elliptic_vec_add_x_p256();
+    if curve == 4 {
+        v = __go_elliptic_vec_add_x_p224();
+    };
+    if curve == 1 {
+        v = __go_elliptic_vec_add_x_p384();
+    };
+    if curve == 2 {
+        v = __go_elliptic_vec_add_x_p521();
+    };
+    return v;
+}
+
+fn __go_elliptic_vec_add_y(curve: i64) -> Vec<u8> {
+    let v = __go_elliptic_vec_add_y_p256();
+    if curve == 4 {
+        v = __go_elliptic_vec_add_y_p224();
+    };
+    if curve == 1 {
+        v = __go_elliptic_vec_add_y_p384();
+    };
+    if curve == 2 {
+        v = __go_elliptic_vec_add_y_p521();
+    };
+    return v;
+}
+
+fn __go_elliptic_vec_genkey_priv(curve: i64) -> Vec<u8> {
+    let v = __go_elliptic_vec_genkey_priv_p256();
+    if curve == 4 {
+        v = __go_elliptic_vec_genkey_priv_p224();
+    };
+    if curve == 1 {
+        v = __go_elliptic_vec_genkey_priv_p384();
+    };
+    if curve == 2 {
+        v = __go_elliptic_vec_genkey_priv_p521();
+    };
+    return v;
+}
+
+fn __go_elliptic_vec_genkey_x(curve: i64) -> Vec<u8> {
+    let v = __go_elliptic_vec_genkey_x_p256();
+    if curve == 4 {
+        v = __go_elliptic_vec_genkey_x_p224();
+    };
+    if curve == 1 {
+        v = __go_elliptic_vec_genkey_x_p384();
+    };
+    if curve == 2 {
+        v = __go_elliptic_vec_genkey_x_p521();
+    };
+    return v;
+}
+
+fn __go_elliptic_vec_genkey_y(curve: i64) -> Vec<u8> {
+    let v = __go_elliptic_vec_genkey_y_p256();
+    if curve == 4 {
+        v = __go_elliptic_vec_genkey_y_p224();
+    };
+    if curve == 1 {
+        v = __go_elliptic_vec_genkey_y_p384();
+    };
+    if curve == 2 {
+        v = __go_elliptic_vec_genkey_y_p521();
+    };
+    return v;
+}
+
+fn __go_elliptic_vec_marshal_g(curve: i64) -> Vec<u8> {
+    let v = __go_elliptic_vec_marshal_g_p256();
+    if curve == 4 {
+        v = __go_elliptic_vec_marshal_g_p224();
+    };
+    if curve == 1 {
+        v = __go_elliptic_vec_marshal_g_p384();
+    };
+    if curve == 2 {
+        v = __go_elliptic_vec_marshal_g_p521();
+    };
+    return v;
+}
+
+fn __go_elliptic_vec_marshal_compressed_g(curve: i64) -> Vec<u8> {
+    let v = __go_elliptic_vec_marshal_compressed_g_p256();
+    if curve == 4 {
+        v = __go_elliptic_vec_marshal_compressed_g_p224();
+    };
+    if curve == 1 {
+        v = __go_elliptic_vec_marshal_compressed_g_p384();
+    };
+    if curve == 2 {
+        v = __go_elliptic_vec_marshal_compressed_g_p521();
+    };
+    return v;
+}
+
+fn __go_elliptic_vec_marshal_00(curve: i64) -> Vec<u8> {
+    let v = __go_elliptic_vec_marshal_00_p256();
+    if curve == 4 {
+        v = __go_elliptic_vec_marshal_00_p224();
+    };
+    if curve == 1 {
+        v = __go_elliptic_vec_marshal_00_p384();
+    };
+    if curve == 2 {
+        v = __go_elliptic_vec_marshal_00_p521();
+    };
+    return v;
+}
+
+fn __go_elliptic_vec_nonresidue_x(curve: i64) -> Vec<u8> {
+    let v = __go_elliptic_vec_nonresidue_x_p256();
+    if curve == 4 {
+        v = __go_elliptic_vec_nonresidue_x_p224();
+    };
+    if curve == 1 {
+        v = __go_elliptic_vec_nonresidue_x_p384();
+    };
+    if curve == 2 {
+        v = __go_elliptic_vec_nonresidue_x_p521();
+    };
+    return v;
+}
+
+// ---------- Demos ----------
+
+// Params demo, one curve: name, BitSize, byteLen, p, n,
+// b, gx, gy against the Go vectors, and the generator
+// is on the curve.
+fn __go_elliptic_demo_params_curve(curve: i64) -> bool {
+    let prm = go_crypto_elliptic_params(curve);
+    let exp_bits = 256;
+    if curve == 4 {
+        exp_bits = 224;
+    };
+    if curve == 1 {
+        exp_bits = 384;
+    };
+    if curve == 2 {
+        exp_bits = 521;
+    };
+    if prm.bitsize != exp_bits {
+        return false;
+    };
+    let exp_size = 32;
+    if curve == 4 {
+        exp_size = 28;
+    };
+    if curve == 1 {
+        exp_size = 48;
+    };
+    if curve == 2 {
+        exp_size = 66;
+    };
+    if go_crypto_elliptic_curve_byte_len(curve) != exp_size {
+        return false;
+    };
+    let name = go_crypto_elliptic_curve_name(curve);
+    let exp_name = __go_elliptic_msg_p256_name();
+    if curve == 4 {
+        exp_name = __go_elliptic_msg_p224_name();
+    };
+    if curve == 1 {
+        exp_name = __go_elliptic_msg_p384_name();
+    };
+    if curve == 2 {
+        exp_name = __go_elliptic_msg_p521_name();
+    };
+    if !__go_elliptic_expect_bytes(&name, exp_name) {
+        return false;
+    };
+    let vp = __go_elliptic_vec_p(curve);
+    let vn = __go_elliptic_vec_n(curve);
+    let vb = __go_elliptic_vec_b(curve);
+    let vgx = __go_elliptic_vec_gx(curve);
+    let vgy = __go_elliptic_vec_gy(curve);
+    if !__go_elliptic_expect_big(&prm.p, &vp) {
+        return false;
+    };
+    if !__go_elliptic_expect_big(&prm.n, &vn) {
+        return false;
+    };
+    if !__go_elliptic_expect_big(&prm.b, &vb) {
+        return false;
+    };
+    if !__go_elliptic_expect_big(&prm.gx, &vgx) {
+        return false;
+    };
+    if !__go_elliptic_expect_big(&prm.gy, &vgy) {
+        return false;
+    };
+    if !go_crypto_elliptic_is_on_curve(curve, &prm.gx, &prm.gy) {
+        return false;
+    };
+    return true;
+}
+
+fn go_crypto_elliptic_demo_params() -> bool {
+    if !__go_elliptic_demo_params_curve(4) {
+        return false;
+    };
+    if !__go_elliptic_demo_params_curve(0) {
+        return false;
+    };
+    if !__go_elliptic_demo_params_curve(1) {
+        return false;
+    };
+    if !__go_elliptic_demo_params_curve(2) {
+        return false;
+    };
+    return true;
+}
+
+// Arithmetic demo, one curve: Add(G,G) == Double(G),
+// ScalarMult(G,K) == ScalarBaseMult(K), the infinity
+// identities (empty scalar, k = n, k = 2n, Add(G, inf),
+// Double(inf)), k = n+1 giving G, and a leading zero
+// byte on the scalar changing nothing. All expected
+// values are the Go vectors.
+fn __go_elliptic_demo_arith_curve(curve: i64) -> bool {
+    let prm = go_crypto_elliptic_params(curve);
+    let vgx = __go_elliptic_vec_gx(curve);
+    let vgy = __go_elliptic_vec_gy(curve);
+    let gx2 = __go_dsa_big_clone(&prm.gx);
+    let gy2 = __go_dsa_big_clone(&prm.gy);
+    let add = go_crypto_elliptic_add(curve, &prm.gx, &prm.gy, &gx2, &gy2);
+    let dbl = go_crypto_elliptic_double(curve, &prm.gx, &prm.gy);
+    let vax = __go_elliptic_vec_add_x(curve);
+    let vay = __go_elliptic_vec_add_y(curve);
+    if !__go_elliptic_expect_point(&add, &vax, &vay) {
+        return false;
+    };
+    if !__go_elliptic_expect_point(&dbl, &vax, &vay) {
+        return false;
+    };
+    let k = __go_elliptic_vec_k(curve);
+    let sm = go_crypto_elliptic_scalar_mult(curve, &prm.gx, &prm.gy, &k);
+    let sbm = go_crypto_elliptic_scalar_base_mult(curve, &k);
+    let vsx = __go_elliptic_vec_scalar_x(curve);
+    let vsy = __go_elliptic_vec_scalar_y(curve);
+    if !__go_elliptic_expect_point(&sm, &vsx, &vsy) {
+        return false;
+    };
+    if !__go_elliptic_expect_point(&sbm, &vsx, &vsy) {
+        return false;
+    };
+    let empty = Vec::new();
+    let inf0 = go_crypto_elliptic_scalar_mult(curve, &prm.gx, &prm.gy, &empty);
+    if !__go_elliptic_is_inf(&inf0) {
+        return false;
+    };
+    let one = __go_dsa_big_one();
+    let np1 = __go_dsa_big_add(&prm.n, &one);
+    let np1b = __go_dsa_big_to_bytes(&np1);
+    let r1 = go_crypto_elliptic_scalar_base_mult(curve, &np1b);
+    if !__go_elliptic_expect_point(&r1, &vgx, &vgy) {
+        return false;
+    };
+    let two = __go_dsa_big_from_u64(2u64);
+    let twon = __go_dsa_big_mul(&prm.n, &two);
+    let twonb = __go_dsa_big_to_bytes(&twon);
+    let r2 = go_crypto_elliptic_scalar_base_mult(curve, &twonb);
+    if !__go_elliptic_is_inf(&r2) {
+        return false;
+    };
+    let nb = __go_dsa_big_to_bytes(&prm.n);
+    let r3 = go_crypto_elliptic_scalar_base_mult(curve, &nb);
+    if !__go_elliptic_is_inf(&r3) {
+        return false;
+    };
+    let zero = __go_dsa_big_zero();
+    let zero2 = __go_dsa_big_zero();
+    let ginf = go_crypto_elliptic_add(curve, &prm.gx, &prm.gy, &zero, &zero2);
+    if !__go_elliptic_expect_point(&ginf, &vgx, &vgy) {
+        return false;
+    };
+    let dinf = go_crypto_elliptic_double(curve, &zero, &zero2);
+    if !__go_elliptic_is_inf(&dinf) {
+        return false;
+    };
+    let kz = __go_elliptic_vec_kz(curve);
+    let lz = go_crypto_elliptic_scalar_mult(curve, &prm.gx, &prm.gy, &kz);
+    if !__go_elliptic_expect_point(&lz, &vsx, &vsy) {
+        return false;
+    };
+    return true;
+}
+
+fn go_crypto_elliptic_demo_arithmetic() -> bool {
+    if !__go_elliptic_demo_arith_curve(4) {
+        return false;
+    };
+    if !__go_elliptic_demo_arith_curve(0) {
+        return false;
+    };
+    if !__go_elliptic_demo_arith_curve(1) {
+        return false;
+    };
+    if !__go_elliptic_demo_arith_curve(2) {
+        return false;
+    };
+    return true;
+}
+
+// Key demo, one curve: GenerateKey on the LCG bytes
+// reproduces Go's priv/x/y exactly (the mimic's
+// GENKEY-* values); short random and all-zero random
+// both fail with 900238.
+fn __go_elliptic_demo_keys_curve(curve: i64) -> bool {
+    let rand = __go_elliptic_vec_k(curve);
+    let key = go_crypto_elliptic_generate_key(curve, &rand);
+    if key.err != go_errors_nil() {
+        return false;
+    };
+    let exp_priv = __go_elliptic_vec_genkey_priv(curve);
+    if !__go_elliptic_expect_bytes(&key.priv, exp_priv) {
+        return false;
+    };
+    let vgx = __go_elliptic_vec_genkey_x(curve);
+    let vgy = __go_elliptic_vec_genkey_y(curve);
+    if !__go_elliptic_expect_big(&key.x, &vgx) {
+        return false;
+    };
+    if !__go_elliptic_expect_big(&key.y, &vgy) {
+        return false;
+    };
+    // The generated public point is on the curve.
+    if !go_crypto_elliptic_is_on_curve(curve, &key.x, &key.y) {
+        return false;
+    };
+    // Short random: one byte short of byteLen.
+    let size = __go_elliptic_byte_len(curve);
+    let short = __go_elliptic_take(&rand, 0, size - 1);
+    let bad1 = go_crypto_elliptic_generate_key(curve, &short);
+    if bad1.err == go_errors_nil() {
+        return false;
+    };
+    if go_errors_target_id(bad1.err) != 900238 {
+        return false;
+    };
+    // All-zero random: every candidate is invalid, so
+    // the material is exhausted the same way.
+    let zeros = __go_elliptic_fixed_u64(0u64, size);
+    let bad2 = go_crypto_elliptic_generate_key(curve, &zeros);
+    if bad2.err == go_errors_nil() {
+        return false;
+    };
+    if go_errors_target_id(bad2.err) != 900238 {
+        return false;
+    };
+    return true;
+}
+
+fn go_crypto_elliptic_demo_keys() -> bool {
+    if !__go_elliptic_demo_keys_curve(4) {
+        return false;
+    };
+    if !__go_elliptic_demo_keys_curve(0) {
+        return false;
+    };
+    if !__go_elliptic_demo_keys_curve(1) {
+        return false;
+    };
+    if !__go_elliptic_demo_keys_curve(2) {
+        return false;
+    };
+    return true;
+}
+
+// Marshal demo, one curve: Marshal(G) and
+// MarshalCompressed(G) match the Go vectors;
+// Marshal(0, 0) is 0x04 followed by zeros;
+// Unmarshal and UnmarshalCompressed round-trip G;
+// the error probes check every rejection with its
+// target id.
+fn __go_elliptic_demo_marshal_curve(curve: i64) -> bool {
+    let prm = go_crypto_elliptic_params(curve);
+    let size = __go_elliptic_byte_len(curve);
+    let enc = go_crypto_elliptic_marshal(curve, &prm.gx, &prm.gy);
+    let exp_enc = __go_elliptic_vec_marshal_g(curve);
+    if !__go_elliptic_expect_bytes(&enc, exp_enc) {
+        return false;
+    };
+    let comp = go_crypto_elliptic_marshal_compressed(curve, &prm.gx, &prm.gy);
+    let exp_comp = __go_elliptic_vec_marshal_compressed_g(curve);
+    if !__go_elliptic_expect_bytes(&comp, exp_comp) {
+        return false;
+    };
+    let zero = __go_dsa_big_zero();
+    let zero2 = __go_dsa_big_zero();
+    let enc00 = go_crypto_elliptic_marshal(curve, &zero, &zero2);
+    let exp00 = __go_elliptic_vec_marshal_00(curve);
+    if !__go_elliptic_expect_bytes(&enc00, exp00) {
+        return false;
+    };
+    let back = go_crypto_elliptic_unmarshal(curve, &enc);
+    if !back.ok {
+        return false;
+    };
+    let vgx = __go_elliptic_vec_gx(curve);
+    let vgy = __go_elliptic_vec_gy(curve);
+    if !__go_elliptic_expect_big(&back.x, &vgx) {
+        return false;
+    };
+    if !__go_elliptic_expect_big(&back.y, &vgy) {
+        return false;
+    };
+    let backc = go_crypto_elliptic_unmarshal_compressed(curve, &comp);
+    if !backc.ok {
+        return false;
+    };
+    if !__go_elliptic_expect_big(&backc.x, &vgx) {
+        return false;
+    };
+    if !__go_elliptic_expect_big(&backc.y, &vgy) {
+        return false;
+    };
+    // Short encoding -> 900235.
+    let short = __go_elliptic_take(&enc, 0, len(enc) - 1);
+    let rshort = go_crypto_elliptic_unmarshal(curve, &short);
+    if rshort.ok {
+        return false;
+    };
+    if go_errors_target_id(rshort.err) != 900235 {
+        return false;
+    };
+    // Bad prefix (0x05) -> 900236.
+    let badprefix = __go_dsa_clone_u8(&enc);
+    badprefix[0] = 5u8;
+    let rprefix = go_crypto_elliptic_unmarshal(curve, &badprefix);
+    if rprefix.ok {
+        return false;
+    };
+    if go_errors_target_id(rprefix.err) != 900236 {
+        return false;
+    };
+    // Off-curve point (1, 1) -> 900234.
+    let one = __go_elliptic_fixed_u64(1u64, size);
+    let one2 = __go_dsa_clone_u8(&one);
+    let four = __go_elliptic_one_byte(4u8);
+    let off = __go_elliptic_concat(&four, &one);
+    let off2 = __go_elliptic_concat(&off, &one2);
+    let roff = go_crypto_elliptic_unmarshal(curve, &off2);
+    if roff.ok {
+        return false;
+    };
+    if go_errors_target_id(roff.err) != 900234 {
+        return false;
+    };
+    // x == p (with y == Gy) -> 900234.
+    let pb = __go_ecdh_fe_to_be_fixed(&prm.p, size);
+    let gyb = __go_ecdh_fe_to_be_fixed(&prm.gy, size);
+    let xp1 = __go_elliptic_concat(&four, &pb);
+    let xp2 = __go_elliptic_concat(&xp1, &gyb);
+    let rxp = go_crypto_elliptic_unmarshal(curve, &xp2);
+    if rxp.ok {
+        return false;
+    };
+    if go_errors_target_id(rxp.err) != 900234 {
+        return false;
+    };
+    // Compressed: short encoding -> 900235.
+    let cshort = __go_elliptic_take(&comp, 0, len(comp) - 1);
+    let rcshort = go_crypto_elliptic_unmarshal_compressed(curve, &cshort);
+    if rcshort.ok {
+        return false;
+    };
+    if go_errors_target_id(rcshort.err) != 900235 {
+        return false;
+    };
+    // Compressed: prefix 0x04 -> 900236.
+    let cbad = __go_dsa_clone_u8(&comp);
+    cbad[0] = 4u8;
+    let rcbad = go_crypto_elliptic_unmarshal_compressed(curve, &cbad);
+    if rcbad.ok {
+        return false;
+    };
+    if go_errors_target_id(rcbad.err) != 900236 {
+        return false;
+    };
+    // Compressed: non-residue x -> 900237.
+    let nrx = __go_elliptic_vec_nonresidue_x(curve);
+    let two = __go_elliptic_one_byte(2u8);
+    let nrenc = __go_elliptic_concat(&two, &nrx);
+    let rnr = go_crypto_elliptic_unmarshal_compressed(curve, &nrenc);
+    if rnr.ok {
+        return false;
+    };
+    if go_errors_target_id(rnr.err) != 900237 {
+        return false;
+    };
+    return true;
+}
+
+fn go_crypto_elliptic_demo_marshal() -> bool {
+    if !__go_elliptic_demo_marshal_curve(4) {
+        return false;
+    };
+    if !__go_elliptic_demo_marshal_curve(0) {
+        return false;
+    };
+    if !__go_elliptic_demo_marshal_curve(1) {
+        return false;
+    };
+    if !__go_elliptic_demo_marshal_curve(2) {
+        return false;
+    };
+    return true;
+}
+
+// Errors demo, one curve: the IsOnCurve probes from
+// the Go mimic (G on, (0,0)/(1,1)/(p,Gy)/(Gx,p)/
+// (p-1,Gy) off), and the unsupported-curve errors
+// (GenerateKey and Unmarshal with curve id 7 -> 900239).
+fn __go_elliptic_demo_errors_curve(curve: i64) -> bool {
+    let prm = go_crypto_elliptic_params(curve);
+    if !go_crypto_elliptic_is_on_curve(curve, &prm.gx, &prm.gy) {
+        return false;
+    };
+    let zero = __go_dsa_big_zero();
+    let zero2 = __go_dsa_big_zero();
+    if go_crypto_elliptic_is_on_curve(curve, &zero, &zero2) {
+        return false;
+    };
+    let one = __go_dsa_big_one();
+    let one2 = __go_dsa_big_one();
+    if go_crypto_elliptic_is_on_curve(curve, &one, &one2) {
+        return false;
+    };
+    if go_crypto_elliptic_is_on_curve(curve, &prm.p, &prm.gy) {
+        return false;
+    };
+    if go_crypto_elliptic_is_on_curve(curve, &prm.gx, &prm.p) {
+        return false;
+    };
+    let pm1 = __go_dsa_big_sub(&prm.p, &one);
+    if go_crypto_elliptic_is_on_curve(curve, &pm1, &prm.gy) {
+        return false;
+    };
+    return true;
+}
+
+fn go_crypto_elliptic_demo_errors() -> bool {
+    if !__go_elliptic_demo_errors_curve(4) {
+        return false;
+    };
+    if !__go_elliptic_demo_errors_curve(0) {
+        return false;
+    };
+    if !__go_elliptic_demo_errors_curve(1) {
+        return false;
+    };
+    if !__go_elliptic_demo_errors_curve(2) {
+        return false;
+    };
+    // Unsupported curve id 7: GenerateKey and Unmarshal
+    // fail with 900239; IsOnCurve and the direct
+    // operations panic (77557) instead, so they are not
+    // exercised here.
+    let rand = __go_elliptic_vec_k(0);
+    let badkey = go_crypto_elliptic_generate_key(7, &rand);
+    if badkey.err == go_errors_nil() {
+        return false;
+    };
+    if go_errors_target_id(badkey.err) != 900239 {
+        return false;
+    };
+    let enc = __go_elliptic_vec_marshal_g(0);
+    let badun = go_crypto_elliptic_unmarshal(7, &enc);
+    if badun.ok {
+        return false;
+    };
+    if go_errors_target_id(badun.err) != 900239 {
+        return false;
+    };
+    return true;
+}
+// ---- Generated by gen_elliptic.py (do not hand-edit) ----
+// Demo vectors from goelliptic-mimic.out (Go 1.27.2):
+// per-curve params, the LCG scalar K, k*G, 2G, the
+// GenerateKey triple, the Marshal/MarshalCompressed
+// encodings of G, the 04||zeros encoding of (0, 0),
+// and the first non-residue x for UnmarshalCompressed.
+
+fn __go_elliptic_vec_p_p224() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8);
+    v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8);
+    v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8);
+    v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x01u8);
+    return v;
+}
+
+fn __go_elliptic_vec_n_p224() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8);
+    v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0x16u8); v.push(0xa2u8);
+    v.push(0xe0u8); v.push(0xb8u8); v.push(0xf0u8); v.push(0x3eu8); v.push(0x13u8); v.push(0xddu8); v.push(0x29u8); v.push(0x45u8);
+    v.push(0x5cu8); v.push(0x5cu8); v.push(0x2au8); v.push(0x3du8);
+    return v;
+}
+
+fn __go_elliptic_vec_b_p224() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0xb4u8); v.push(0x05u8); v.push(0x0au8); v.push(0x85u8); v.push(0x0cu8); v.push(0x04u8); v.push(0xb3u8); v.push(0xabu8);
+    v.push(0xf5u8); v.push(0x41u8); v.push(0x32u8); v.push(0x56u8); v.push(0x50u8); v.push(0x44u8); v.push(0xb0u8); v.push(0xb7u8);
+    v.push(0xd7u8); v.push(0xbfu8); v.push(0xd8u8); v.push(0xbau8); v.push(0x27u8); v.push(0x0bu8); v.push(0x39u8); v.push(0x43u8);
+    v.push(0x23u8); v.push(0x55u8); v.push(0xffu8); v.push(0xb4u8);
+    return v;
+}
+
+fn __go_elliptic_vec_gx_p224() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0xb7u8); v.push(0x0eu8); v.push(0x0cu8); v.push(0xbdu8); v.push(0x6bu8); v.push(0xb4u8); v.push(0xbfu8); v.push(0x7fu8);
+    v.push(0x32u8); v.push(0x13u8); v.push(0x90u8); v.push(0xb9u8); v.push(0x4au8); v.push(0x03u8); v.push(0xc1u8); v.push(0xd3u8);
+    v.push(0x56u8); v.push(0xc2u8); v.push(0x11u8); v.push(0x22u8); v.push(0x34u8); v.push(0x32u8); v.push(0x80u8); v.push(0xd6u8);
+    v.push(0x11u8); v.push(0x5cu8); v.push(0x1du8); v.push(0x21u8);
+    return v;
+}
+
+fn __go_elliptic_vec_gy_p224() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0xbdu8); v.push(0x37u8); v.push(0x63u8); v.push(0x88u8); v.push(0xb5u8); v.push(0xf7u8); v.push(0x23u8); v.push(0xfbu8);
+    v.push(0x4cu8); v.push(0x22u8); v.push(0xdfu8); v.push(0xe6u8); v.push(0xcdu8); v.push(0x43u8); v.push(0x75u8); v.push(0xa0u8);
+    v.push(0x5au8); v.push(0x07u8); v.push(0x47u8); v.push(0x64u8); v.push(0x44u8); v.push(0xd5u8); v.push(0x81u8); v.push(0x99u8);
+    v.push(0x85u8); v.push(0x00u8); v.push(0x7eu8); v.push(0x34u8);
+    return v;
+}
+
+fn __go_elliptic_vec_k_p224() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x2au8); v.push(0x80u8); v.push(0x78u8); v.push(0x94u8); v.push(0x31u8); v.push(0x2fu8); v.push(0x12u8); v.push(0x3fu8);
+    v.push(0x43u8); v.push(0xd4u8); v.push(0xe6u8); v.push(0x87u8); v.push(0x99u8); v.push(0x75u8); v.push(0x07u8); v.push(0x55u8);
+    v.push(0x0au8); v.push(0x63u8); v.push(0xe6u8); v.push(0x9bu8); v.push(0xdfu8); v.push(0xb0u8); v.push(0xb0u8); v.push(0xc9u8);
+    v.push(0xdeu8); v.push(0xdeu8); v.push(0x88u8); v.push(0x4cu8);
+    return v;
+}
+
+fn __go_elliptic_vec_kz_p224() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x00u8); v.push(0x2au8); v.push(0x80u8); v.push(0x78u8); v.push(0x94u8); v.push(0x31u8); v.push(0x2fu8); v.push(0x12u8);
+    v.push(0x3fu8); v.push(0x43u8); v.push(0xd4u8); v.push(0xe6u8); v.push(0x87u8); v.push(0x99u8); v.push(0x75u8); v.push(0x07u8);
+    v.push(0x55u8); v.push(0x0au8); v.push(0x63u8); v.push(0xe6u8); v.push(0x9bu8); v.push(0xdfu8); v.push(0xb0u8); v.push(0xb0u8);
+    v.push(0xc9u8); v.push(0xdeu8); v.push(0xdeu8); v.push(0x88u8); v.push(0x4cu8);
+    return v;
+}
+
+fn __go_elliptic_vec_scalar_x_p224() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x48u8); v.push(0x49u8); v.push(0xcfu8); v.push(0xbeu8); v.push(0xf7u8); v.push(0xb1u8); v.push(0xfcu8); v.push(0xb5u8);
+    v.push(0x85u8); v.push(0xfcu8); v.push(0x6eu8); v.push(0x27u8); v.push(0x97u8); v.push(0x89u8); v.push(0x62u8); v.push(0x0eu8);
+    v.push(0x69u8); v.push(0xabu8); v.push(0x11u8); v.push(0x1au8); v.push(0xf6u8); v.push(0x97u8); v.push(0x7eu8); v.push(0x7cu8);
+    v.push(0x1cu8); v.push(0xe1u8); v.push(0x37u8); v.push(0x94u8);
+    return v;
+}
+
+fn __go_elliptic_vec_scalar_y_p224() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x78u8); v.push(0x07u8); v.push(0xafu8); v.push(0xd4u8); v.push(0x4du8); v.push(0xedu8); v.push(0x0au8); v.push(0xfeu8);
+    v.push(0x22u8); v.push(0x4bu8); v.push(0x6fu8); v.push(0xd5u8); v.push(0x47u8); v.push(0x9eu8); v.push(0x5bu8); v.push(0xccu8);
+    v.push(0xedu8); v.push(0xdau8); v.push(0x48u8); v.push(0x64u8); v.push(0x3bu8); v.push(0x92u8); v.push(0x19u8); v.push(0x65u8);
+    v.push(0xbdu8); v.push(0x3du8); v.push(0xecu8); v.push(0x62u8);
+    return v;
+}
+
+fn __go_elliptic_vec_add_x_p224() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x70u8); v.push(0x6au8); v.push(0x46u8); v.push(0xdcu8); v.push(0x76u8); v.push(0xdcu8); v.push(0xb7u8); v.push(0x67u8);
+    v.push(0x98u8); v.push(0xe6u8); v.push(0x0eu8); v.push(0x6du8); v.push(0x89u8); v.push(0x47u8); v.push(0x47u8); v.push(0x88u8);
+    v.push(0xd1u8); v.push(0x6du8); v.push(0xc1u8); v.push(0x80u8); v.push(0x32u8); v.push(0xd2u8); v.push(0x68u8); v.push(0xfdu8);
+    v.push(0x1au8); v.push(0x70u8); v.push(0x4fu8); v.push(0xa6u8);
+    return v;
+}
+
+fn __go_elliptic_vec_add_y_p224() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x1cu8); v.push(0x2bu8); v.push(0x76u8); v.push(0xa7u8); v.push(0xbcu8); v.push(0x25u8); v.push(0xe7u8); v.push(0x70u8);
+    v.push(0x2au8); v.push(0x70u8); v.push(0x4fu8); v.push(0xa9u8); v.push(0x86u8); v.push(0x89u8); v.push(0x28u8); v.push(0x49u8);
+    v.push(0xfcu8); v.push(0xa6u8); v.push(0x29u8); v.push(0x48u8); v.push(0x7au8); v.push(0xcfu8); v.push(0x37u8); v.push(0x09u8);
+    v.push(0xd2u8); v.push(0xe4u8); v.push(0xe8u8); v.push(0xbbu8);
+    return v;
+}
+
+fn __go_elliptic_vec_genkey_priv_p224() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x2au8); v.push(0xc2u8); v.push(0x78u8); v.push(0x94u8); v.push(0x31u8); v.push(0x2fu8); v.push(0x12u8); v.push(0x3fu8);
+    v.push(0x43u8); v.push(0xd4u8); v.push(0xe6u8); v.push(0x87u8); v.push(0x99u8); v.push(0x75u8); v.push(0x07u8); v.push(0x55u8);
+    v.push(0x0au8); v.push(0x63u8); v.push(0xe6u8); v.push(0x9bu8); v.push(0xdfu8); v.push(0xb0u8); v.push(0xb0u8); v.push(0xc9u8);
+    v.push(0xdeu8); v.push(0xdeu8); v.push(0x88u8); v.push(0x4cu8);
+    return v;
+}
+
+fn __go_elliptic_vec_genkey_x_p224() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x5cu8); v.push(0xd2u8); v.push(0x1fu8); v.push(0x48u8); v.push(0x33u8); v.push(0xfcu8); v.push(0xacu8); v.push(0xb2u8);
+    v.push(0xeeu8); v.push(0xfau8); v.push(0xbau8); v.push(0x4au8); v.push(0xd0u8); v.push(0xbau8); v.push(0xafu8); v.push(0xb8u8);
+    v.push(0x47u8); v.push(0xd8u8); v.push(0x68u8); v.push(0xc8u8); v.push(0x41u8); v.push(0xf9u8); v.push(0xd0u8); v.push(0xd4u8);
+    v.push(0x8au8); v.push(0x5du8); v.push(0x3bu8); v.push(0x06u8);
+    return v;
+}
+
+fn __go_elliptic_vec_genkey_y_p224() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0xddu8); v.push(0x61u8); v.push(0x49u8); v.push(0x2cu8); v.push(0x1du8); v.push(0xe7u8); v.push(0x2bu8); v.push(0x49u8);
+    v.push(0x92u8); v.push(0x19u8); v.push(0x0bu8); v.push(0x5du8); v.push(0x59u8); v.push(0xdbu8); v.push(0xf6u8); v.push(0x2bu8);
+    v.push(0x2fu8); v.push(0x6au8); v.push(0x23u8); v.push(0x6eu8); v.push(0x03u8); v.push(0xa7u8); v.push(0x22u8); v.push(0xf1u8);
+    v.push(0xd7u8); v.push(0x8bu8); v.push(0x38u8); v.push(0x57u8);
+    return v;
+}
+
+fn __go_elliptic_vec_marshal_g_p224() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x04u8); v.push(0xb7u8); v.push(0x0eu8); v.push(0x0cu8); v.push(0xbdu8); v.push(0x6bu8); v.push(0xb4u8); v.push(0xbfu8);
+    v.push(0x7fu8); v.push(0x32u8); v.push(0x13u8); v.push(0x90u8); v.push(0xb9u8); v.push(0x4au8); v.push(0x03u8); v.push(0xc1u8);
+    v.push(0xd3u8); v.push(0x56u8); v.push(0xc2u8); v.push(0x11u8); v.push(0x22u8); v.push(0x34u8); v.push(0x32u8); v.push(0x80u8);
+    v.push(0xd6u8); v.push(0x11u8); v.push(0x5cu8); v.push(0x1du8); v.push(0x21u8); v.push(0xbdu8); v.push(0x37u8); v.push(0x63u8);
+    v.push(0x88u8); v.push(0xb5u8); v.push(0xf7u8); v.push(0x23u8); v.push(0xfbu8); v.push(0x4cu8); v.push(0x22u8); v.push(0xdfu8);
+    v.push(0xe6u8); v.push(0xcdu8); v.push(0x43u8); v.push(0x75u8); v.push(0xa0u8); v.push(0x5au8); v.push(0x07u8); v.push(0x47u8);
+    v.push(0x64u8); v.push(0x44u8); v.push(0xd5u8); v.push(0x81u8); v.push(0x99u8); v.push(0x85u8); v.push(0x00u8); v.push(0x7eu8);
+    v.push(0x34u8);
+    return v;
+}
+
+fn __go_elliptic_vec_marshal_compressed_g_p224() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x02u8); v.push(0xb7u8); v.push(0x0eu8); v.push(0x0cu8); v.push(0xbdu8); v.push(0x6bu8); v.push(0xb4u8); v.push(0xbfu8);
+    v.push(0x7fu8); v.push(0x32u8); v.push(0x13u8); v.push(0x90u8); v.push(0xb9u8); v.push(0x4au8); v.push(0x03u8); v.push(0xc1u8);
+    v.push(0xd3u8); v.push(0x56u8); v.push(0xc2u8); v.push(0x11u8); v.push(0x22u8); v.push(0x34u8); v.push(0x32u8); v.push(0x80u8);
+    v.push(0xd6u8); v.push(0x11u8); v.push(0x5cu8); v.push(0x1du8); v.push(0x21u8);
+    return v;
+}
+
+fn __go_elliptic_vec_marshal_00_p224() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x04u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8);
+    v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8);
+    v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8);
+    v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8);
+    v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8);
+    v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8);
+    v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8);
+    v.push(0x00u8);
+    return v;
+}
+
+fn __go_elliptic_vec_nonresidue_x_p224() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8);
+    v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8);
+    v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8);
+    v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8);
+    return v;
+}
+
+fn __go_elliptic_vec_p_p256() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x01u8);
+    v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8);
+    v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8);
+    v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8);
+    return v;
+}
+
+fn __go_elliptic_vec_n_p256() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8);
+    v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8);
+    v.push(0xbcu8); v.push(0xe6u8); v.push(0xfau8); v.push(0xadu8); v.push(0xa7u8); v.push(0x17u8); v.push(0x9eu8); v.push(0x84u8);
+    v.push(0xf3u8); v.push(0xb9u8); v.push(0xcau8); v.push(0xc2u8); v.push(0xfcu8); v.push(0x63u8); v.push(0x25u8); v.push(0x51u8);
+    return v;
+}
+
+fn __go_elliptic_vec_b_p256() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x5au8); v.push(0xc6u8); v.push(0x35u8); v.push(0xd8u8); v.push(0xaau8); v.push(0x3au8); v.push(0x93u8); v.push(0xe7u8);
+    v.push(0xb3u8); v.push(0xebu8); v.push(0xbdu8); v.push(0x55u8); v.push(0x76u8); v.push(0x98u8); v.push(0x86u8); v.push(0xbcu8);
+    v.push(0x65u8); v.push(0x1du8); v.push(0x06u8); v.push(0xb0u8); v.push(0xccu8); v.push(0x53u8); v.push(0xb0u8); v.push(0xf6u8);
+    v.push(0x3bu8); v.push(0xceu8); v.push(0x3cu8); v.push(0x3eu8); v.push(0x27u8); v.push(0xd2u8); v.push(0x60u8); v.push(0x4bu8);
+    return v;
+}
+
+fn __go_elliptic_vec_gx_p256() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x6bu8); v.push(0x17u8); v.push(0xd1u8); v.push(0xf2u8); v.push(0xe1u8); v.push(0x2cu8); v.push(0x42u8); v.push(0x47u8);
+    v.push(0xf8u8); v.push(0xbcu8); v.push(0xe6u8); v.push(0xe5u8); v.push(0x63u8); v.push(0xa4u8); v.push(0x40u8); v.push(0xf2u8);
+    v.push(0x77u8); v.push(0x03u8); v.push(0x7du8); v.push(0x81u8); v.push(0x2du8); v.push(0xebu8); v.push(0x33u8); v.push(0xa0u8);
+    v.push(0xf4u8); v.push(0xa1u8); v.push(0x39u8); v.push(0x45u8); v.push(0xd8u8); v.push(0x98u8); v.push(0xc2u8); v.push(0x96u8);
+    return v;
+}
+
+fn __go_elliptic_vec_gy_p256() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x4fu8); v.push(0xe3u8); v.push(0x42u8); v.push(0xe2u8); v.push(0xfeu8); v.push(0x1au8); v.push(0x7fu8); v.push(0x9bu8);
+    v.push(0x8eu8); v.push(0xe7u8); v.push(0xebu8); v.push(0x4au8); v.push(0x7cu8); v.push(0x0fu8); v.push(0x9eu8); v.push(0x16u8);
+    v.push(0x2bu8); v.push(0xceu8); v.push(0x33u8); v.push(0x57u8); v.push(0x6bu8); v.push(0x31u8); v.push(0x5eu8); v.push(0xceu8);
+    v.push(0xcbu8); v.push(0xb6u8); v.push(0x40u8); v.push(0x68u8); v.push(0x37u8); v.push(0xbfu8); v.push(0x51u8); v.push(0xf5u8);
+    return v;
+}
+
+fn __go_elliptic_vec_k_p256() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x2au8); v.push(0x80u8); v.push(0x78u8); v.push(0x94u8); v.push(0x31u8); v.push(0x2fu8); v.push(0x12u8); v.push(0x3fu8);
+    v.push(0x43u8); v.push(0xd4u8); v.push(0xe6u8); v.push(0x87u8); v.push(0x99u8); v.push(0x75u8); v.push(0x07u8); v.push(0x55u8);
+    v.push(0x0au8); v.push(0x63u8); v.push(0xe6u8); v.push(0x9bu8); v.push(0xdfu8); v.push(0xb0u8); v.push(0xb0u8); v.push(0xc9u8);
+    v.push(0xdeu8); v.push(0xdeu8); v.push(0x88u8); v.push(0x4cu8); v.push(0xd5u8); v.push(0x44u8); v.push(0x6bu8); v.push(0xb4u8);
+    return v;
+}
+
+fn __go_elliptic_vec_kz_p256() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x00u8); v.push(0x2au8); v.push(0x80u8); v.push(0x78u8); v.push(0x94u8); v.push(0x31u8); v.push(0x2fu8); v.push(0x12u8);
+    v.push(0x3fu8); v.push(0x43u8); v.push(0xd4u8); v.push(0xe6u8); v.push(0x87u8); v.push(0x99u8); v.push(0x75u8); v.push(0x07u8);
+    v.push(0x55u8); v.push(0x0au8); v.push(0x63u8); v.push(0xe6u8); v.push(0x9bu8); v.push(0xdfu8); v.push(0xb0u8); v.push(0xb0u8);
+    v.push(0xc9u8); v.push(0xdeu8); v.push(0xdeu8); v.push(0x88u8); v.push(0x4cu8); v.push(0xd5u8); v.push(0x44u8); v.push(0x6bu8);
+    v.push(0xb4u8);
+    return v;
+}
+
+fn __go_elliptic_vec_scalar_x_p256() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0xdau8); v.push(0x2cu8); v.push(0x3au8); v.push(0xe3u8); v.push(0x01u8); v.push(0x56u8); v.push(0xb0u8); v.push(0xefu8);
+    v.push(0xa4u8); v.push(0xffu8); v.push(0xbeu8); v.push(0x1bu8); v.push(0x05u8); v.push(0x1fu8); v.push(0x3bu8); v.push(0x7bu8);
+    v.push(0x13u8); v.push(0x05u8); v.push(0x29u8); v.push(0x00u8); v.push(0x53u8); v.push(0x6au8); v.push(0xd1u8); v.push(0xceu8);
+    v.push(0x6du8); v.push(0xe6u8); v.push(0xa3u8); v.push(0x4fu8); v.push(0x94u8); v.push(0x74u8); v.push(0x2eu8); v.push(0x29u8);
+    return v;
+}
+
+fn __go_elliptic_vec_scalar_y_p256() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0xe0u8); v.push(0x02u8); v.push(0xd0u8); v.push(0x2du8); v.push(0xf9u8); v.push(0x0bu8); v.push(0x15u8); v.push(0x69u8);
+    v.push(0xddu8); v.push(0x24u8); v.push(0x07u8); v.push(0xe3u8); v.push(0xe0u8); v.push(0x32u8); v.push(0x0eu8); v.push(0xdau8);
+    v.push(0xd6u8); v.push(0x1bu8); v.push(0x58u8); v.push(0x79u8); v.push(0xe1u8); v.push(0xb9u8); v.push(0xebu8); v.push(0x6au8);
+    v.push(0x75u8); v.push(0x68u8); v.push(0x0cu8); v.push(0xc6u8); v.push(0xfcu8); v.push(0xe0u8); v.push(0x4cu8); v.push(0x0cu8);
+    return v;
+}
+
+fn __go_elliptic_vec_add_x_p256() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x7cu8); v.push(0xf2u8); v.push(0x7bu8); v.push(0x18u8); v.push(0x8du8); v.push(0x03u8); v.push(0x4fu8); v.push(0x7eu8);
+    v.push(0x8au8); v.push(0x52u8); v.push(0x38u8); v.push(0x03u8); v.push(0x04u8); v.push(0xb5u8); v.push(0x1au8); v.push(0xc3u8);
+    v.push(0xc0u8); v.push(0x89u8); v.push(0x69u8); v.push(0xe2u8); v.push(0x77u8); v.push(0xf2u8); v.push(0x1bu8); v.push(0x35u8);
+    v.push(0xa6u8); v.push(0x0bu8); v.push(0x48u8); v.push(0xfcu8); v.push(0x47u8); v.push(0x66u8); v.push(0x99u8); v.push(0x78u8);
+    return v;
+}
+
+fn __go_elliptic_vec_add_y_p256() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x07u8); v.push(0x77u8); v.push(0x55u8); v.push(0x10u8); v.push(0xdbu8); v.push(0x8eu8); v.push(0xd0u8); v.push(0x40u8);
+    v.push(0x29u8); v.push(0x3du8); v.push(0x9au8); v.push(0xc6u8); v.push(0x9fu8); v.push(0x74u8); v.push(0x30u8); v.push(0xdbu8);
+    v.push(0xbau8); v.push(0x7du8); v.push(0xadu8); v.push(0xe6u8); v.push(0x3cu8); v.push(0xe9u8); v.push(0x82u8); v.push(0x29u8);
+    v.push(0x9eu8); v.push(0x04u8); v.push(0xb7u8); v.push(0x9du8); v.push(0x22u8); v.push(0x78u8); v.push(0x73u8); v.push(0xd1u8);
+    return v;
+}
+
+fn __go_elliptic_vec_genkey_priv_p256() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x2au8); v.push(0xc2u8); v.push(0x78u8); v.push(0x94u8); v.push(0x31u8); v.push(0x2fu8); v.push(0x12u8); v.push(0x3fu8);
+    v.push(0x43u8); v.push(0xd4u8); v.push(0xe6u8); v.push(0x87u8); v.push(0x99u8); v.push(0x75u8); v.push(0x07u8); v.push(0x55u8);
+    v.push(0x0au8); v.push(0x63u8); v.push(0xe6u8); v.push(0x9bu8); v.push(0xdfu8); v.push(0xb0u8); v.push(0xb0u8); v.push(0xc9u8);
+    v.push(0xdeu8); v.push(0xdeu8); v.push(0x88u8); v.push(0x4cu8); v.push(0xd5u8); v.push(0x44u8); v.push(0x6bu8); v.push(0xb4u8);
+    return v;
+}
+
+fn __go_elliptic_vec_genkey_x_p256() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0xc4u8); v.push(0x2fu8); v.push(0x08u8); v.push(0x6bu8); v.push(0x4du8); v.push(0x9eu8); v.push(0xd4u8); v.push(0xc4u8);
+    v.push(0x7fu8); v.push(0x95u8); v.push(0xabu8); v.push(0xbbu8); v.push(0x04u8); v.push(0xecu8); v.push(0x83u8); v.push(0x25u8);
+    v.push(0x10u8); v.push(0xe2u8); v.push(0x2fu8); v.push(0xa1u8); v.push(0x9du8); v.push(0x28u8); v.push(0xecu8); v.push(0xcbu8);
+    v.push(0x15u8); v.push(0x4au8); v.push(0xa8u8); v.push(0xb2u8); v.push(0xa2u8); v.push(0xacu8); v.push(0xa7u8); v.push(0x26u8);
+    return v;
+}
+
+fn __go_elliptic_vec_genkey_y_p256() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x75u8); v.push(0x24u8); v.push(0xd2u8); v.push(0x35u8); v.push(0xb0u8); v.push(0x96u8); v.push(0xf1u8); v.push(0xd7u8);
+    v.push(0xabu8); v.push(0x83u8); v.push(0x6fu8); v.push(0x9bu8); v.push(0x69u8); v.push(0xc2u8); v.push(0xe7u8); v.push(0xf8u8);
+    v.push(0xc0u8); v.push(0xf5u8); v.push(0x1bu8); v.push(0xdeu8); v.push(0x03u8); v.push(0x15u8); v.push(0x39u8); v.push(0xa5u8);
+    v.push(0x65u8); v.push(0xf4u8); v.push(0x99u8); v.push(0x50u8); v.push(0x7fu8); v.push(0x87u8); v.push(0x54u8); v.push(0x94u8);
+    return v;
+}
+
+fn __go_elliptic_vec_marshal_g_p256() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x04u8); v.push(0x6bu8); v.push(0x17u8); v.push(0xd1u8); v.push(0xf2u8); v.push(0xe1u8); v.push(0x2cu8); v.push(0x42u8);
+    v.push(0x47u8); v.push(0xf8u8); v.push(0xbcu8); v.push(0xe6u8); v.push(0xe5u8); v.push(0x63u8); v.push(0xa4u8); v.push(0x40u8);
+    v.push(0xf2u8); v.push(0x77u8); v.push(0x03u8); v.push(0x7du8); v.push(0x81u8); v.push(0x2du8); v.push(0xebu8); v.push(0x33u8);
+    v.push(0xa0u8); v.push(0xf4u8); v.push(0xa1u8); v.push(0x39u8); v.push(0x45u8); v.push(0xd8u8); v.push(0x98u8); v.push(0xc2u8);
+    v.push(0x96u8); v.push(0x4fu8); v.push(0xe3u8); v.push(0x42u8); v.push(0xe2u8); v.push(0xfeu8); v.push(0x1au8); v.push(0x7fu8);
+    v.push(0x9bu8); v.push(0x8eu8); v.push(0xe7u8); v.push(0xebu8); v.push(0x4au8); v.push(0x7cu8); v.push(0x0fu8); v.push(0x9eu8);
+    v.push(0x16u8); v.push(0x2bu8); v.push(0xceu8); v.push(0x33u8); v.push(0x57u8); v.push(0x6bu8); v.push(0x31u8); v.push(0x5eu8);
+    v.push(0xceu8); v.push(0xcbu8); v.push(0xb6u8); v.push(0x40u8); v.push(0x68u8); v.push(0x37u8); v.push(0xbfu8); v.push(0x51u8);
+    v.push(0xf5u8);
+    return v;
+}
+
+fn __go_elliptic_vec_marshal_compressed_g_p256() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x03u8); v.push(0x6bu8); v.push(0x17u8); v.push(0xd1u8); v.push(0xf2u8); v.push(0xe1u8); v.push(0x2cu8); v.push(0x42u8);
+    v.push(0x47u8); v.push(0xf8u8); v.push(0xbcu8); v.push(0xe6u8); v.push(0xe5u8); v.push(0x63u8); v.push(0xa4u8); v.push(0x40u8);
+    v.push(0xf2u8); v.push(0x77u8); v.push(0x03u8); v.push(0x7du8); v.push(0x81u8); v.push(0x2du8); v.push(0xebu8); v.push(0x33u8);
+    v.push(0xa0u8); v.push(0xf4u8); v.push(0xa1u8); v.push(0x39u8); v.push(0x45u8); v.push(0xd8u8); v.push(0x98u8); v.push(0xc2u8);
+    v.push(0x96u8);
+    return v;
+}
+
+fn __go_elliptic_vec_marshal_00_p256() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x04u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8);
+    v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8);
+    v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8);
+    v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8);
+    v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8);
+    v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8);
+    v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8);
+    v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8);
+    v.push(0x00u8);
+    return v;
+}
+
+fn __go_elliptic_vec_nonresidue_x_p256() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8);
+    v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8);
+    v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8);
+    v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x01u8);
+    return v;
+}
+
+fn __go_elliptic_vec_p_p384() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8);
+    v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8);
+    v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8);
+    v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xfeu8);
+    v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8);
+    v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8);
+    return v;
+}
+
+fn __go_elliptic_vec_n_p384() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8);
+    v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8);
+    v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8);
+    v.push(0xc7u8); v.push(0x63u8); v.push(0x4du8); v.push(0x81u8); v.push(0xf4u8); v.push(0x37u8); v.push(0x2du8); v.push(0xdfu8);
+    v.push(0x58u8); v.push(0x1au8); v.push(0x0du8); v.push(0xb2u8); v.push(0x48u8); v.push(0xb0u8); v.push(0xa7u8); v.push(0x7au8);
+    v.push(0xecu8); v.push(0xecu8); v.push(0x19u8); v.push(0x6au8); v.push(0xccu8); v.push(0xc5u8); v.push(0x29u8); v.push(0x73u8);
+    return v;
+}
+
+fn __go_elliptic_vec_b_p384() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0xb3u8); v.push(0x31u8); v.push(0x2fu8); v.push(0xa7u8); v.push(0xe2u8); v.push(0x3eu8); v.push(0xe7u8); v.push(0xe4u8);
+    v.push(0x98u8); v.push(0x8eu8); v.push(0x05u8); v.push(0x6bu8); v.push(0xe3u8); v.push(0xf8u8); v.push(0x2du8); v.push(0x19u8);
+    v.push(0x18u8); v.push(0x1du8); v.push(0x9cu8); v.push(0x6eu8); v.push(0xfeu8); v.push(0x81u8); v.push(0x41u8); v.push(0x12u8);
+    v.push(0x03u8); v.push(0x14u8); v.push(0x08u8); v.push(0x8fu8); v.push(0x50u8); v.push(0x13u8); v.push(0x87u8); v.push(0x5au8);
+    v.push(0xc6u8); v.push(0x56u8); v.push(0x39u8); v.push(0x8du8); v.push(0x8au8); v.push(0x2eu8); v.push(0xd1u8); v.push(0x9du8);
+    v.push(0x2au8); v.push(0x85u8); v.push(0xc8u8); v.push(0xedu8); v.push(0xd3u8); v.push(0xecu8); v.push(0x2au8); v.push(0xefu8);
+    return v;
+}
+
+fn __go_elliptic_vec_gx_p384() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0xaau8); v.push(0x87u8); v.push(0xcau8); v.push(0x22u8); v.push(0xbeu8); v.push(0x8bu8); v.push(0x05u8); v.push(0x37u8);
+    v.push(0x8eu8); v.push(0xb1u8); v.push(0xc7u8); v.push(0x1eu8); v.push(0xf3u8); v.push(0x20u8); v.push(0xadu8); v.push(0x74u8);
+    v.push(0x6eu8); v.push(0x1du8); v.push(0x3bu8); v.push(0x62u8); v.push(0x8bu8); v.push(0xa7u8); v.push(0x9bu8); v.push(0x98u8);
+    v.push(0x59u8); v.push(0xf7u8); v.push(0x41u8); v.push(0xe0u8); v.push(0x82u8); v.push(0x54u8); v.push(0x2au8); v.push(0x38u8);
+    v.push(0x55u8); v.push(0x02u8); v.push(0xf2u8); v.push(0x5du8); v.push(0xbfu8); v.push(0x55u8); v.push(0x29u8); v.push(0x6cu8);
+    v.push(0x3au8); v.push(0x54u8); v.push(0x5eu8); v.push(0x38u8); v.push(0x72u8); v.push(0x76u8); v.push(0x0au8); v.push(0xb7u8);
+    return v;
+}
+
+fn __go_elliptic_vec_gy_p384() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x36u8); v.push(0x17u8); v.push(0xdeu8); v.push(0x4au8); v.push(0x96u8); v.push(0x26u8); v.push(0x2cu8); v.push(0x6fu8);
+    v.push(0x5du8); v.push(0x9eu8); v.push(0x98u8); v.push(0xbfu8); v.push(0x92u8); v.push(0x92u8); v.push(0xdcu8); v.push(0x29u8);
+    v.push(0xf8u8); v.push(0xf4u8); v.push(0x1du8); v.push(0xbdu8); v.push(0x28u8); v.push(0x9au8); v.push(0x14u8); v.push(0x7cu8);
+    v.push(0xe9u8); v.push(0xdau8); v.push(0x31u8); v.push(0x13u8); v.push(0xb5u8); v.push(0xf0u8); v.push(0xb8u8); v.push(0xc0u8);
+    v.push(0x0au8); v.push(0x60u8); v.push(0xb1u8); v.push(0xceu8); v.push(0x1du8); v.push(0x7eu8); v.push(0x81u8); v.push(0x9du8);
+    v.push(0x7au8); v.push(0x43u8); v.push(0x1du8); v.push(0x7cu8); v.push(0x90u8); v.push(0xeau8); v.push(0x0eu8); v.push(0x5fu8);
+    return v;
+}
+
+fn __go_elliptic_vec_k_p384() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x2au8); v.push(0x80u8); v.push(0x78u8); v.push(0x94u8); v.push(0x31u8); v.push(0x2fu8); v.push(0x12u8); v.push(0x3fu8);
+    v.push(0x43u8); v.push(0xd4u8); v.push(0xe6u8); v.push(0x87u8); v.push(0x99u8); v.push(0x75u8); v.push(0x07u8); v.push(0x55u8);
+    v.push(0x0au8); v.push(0x63u8); v.push(0xe6u8); v.push(0x9bu8); v.push(0xdfu8); v.push(0xb0u8); v.push(0xb0u8); v.push(0xc9u8);
+    v.push(0xdeu8); v.push(0xdeu8); v.push(0x88u8); v.push(0x4cu8); v.push(0xd5u8); v.push(0x44u8); v.push(0x6bu8); v.push(0xb4u8);
+    v.push(0x16u8); v.push(0xdeu8); v.push(0xf3u8); v.push(0x58u8); v.push(0xc5u8); v.push(0x7au8); v.push(0x55u8); v.push(0x8eu8);
+    v.push(0xe2u8); v.push(0x77u8); v.push(0x3du8); v.push(0xbbu8); v.push(0x5eu8); v.push(0x87u8); v.push(0x6fu8); v.push(0xe1u8);
+    return v;
+}
+
+fn __go_elliptic_vec_kz_p384() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x00u8); v.push(0x2au8); v.push(0x80u8); v.push(0x78u8); v.push(0x94u8); v.push(0x31u8); v.push(0x2fu8); v.push(0x12u8);
+    v.push(0x3fu8); v.push(0x43u8); v.push(0xd4u8); v.push(0xe6u8); v.push(0x87u8); v.push(0x99u8); v.push(0x75u8); v.push(0x07u8);
+    v.push(0x55u8); v.push(0x0au8); v.push(0x63u8); v.push(0xe6u8); v.push(0x9bu8); v.push(0xdfu8); v.push(0xb0u8); v.push(0xb0u8);
+    v.push(0xc9u8); v.push(0xdeu8); v.push(0xdeu8); v.push(0x88u8); v.push(0x4cu8); v.push(0xd5u8); v.push(0x44u8); v.push(0x6bu8);
+    v.push(0xb4u8); v.push(0x16u8); v.push(0xdeu8); v.push(0xf3u8); v.push(0x58u8); v.push(0xc5u8); v.push(0x7au8); v.push(0x55u8);
+    v.push(0x8eu8); v.push(0xe2u8); v.push(0x77u8); v.push(0x3du8); v.push(0xbbu8); v.push(0x5eu8); v.push(0x87u8); v.push(0x6fu8);
+    v.push(0xe1u8);
+    return v;
+}
+
+fn __go_elliptic_vec_scalar_x_p384() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0xfau8); v.push(0x2fu8); v.push(0xdcu8); v.push(0x78u8); v.push(0x3bu8); v.push(0x5au8); v.push(0x13u8); v.push(0xa3u8);
+    v.push(0xefu8); v.push(0x77u8); v.push(0x1eu8); v.push(0x3fu8); v.push(0xdbu8); v.push(0x84u8); v.push(0x7cu8); v.push(0xbdu8);
+    v.push(0x7cu8); v.push(0x16u8); v.push(0x44u8); v.push(0xe5u8); v.push(0x03u8); v.push(0xbbu8); v.push(0xb5u8); v.push(0xc0u8);
+    v.push(0x44u8); v.push(0x35u8); v.push(0x0eu8); v.push(0x3cu8); v.push(0x1bu8); v.push(0x4eu8); v.push(0x4bu8); v.push(0x18u8);
+    v.push(0x33u8); v.push(0xb2u8); v.push(0x05u8); v.push(0x21u8); v.push(0xe5u8); v.push(0xa7u8); v.push(0x3au8); v.push(0xceu8);
+    v.push(0xe6u8); v.push(0xd2u8); v.push(0x07u8); v.push(0x9au8); v.push(0x29u8); v.push(0x8bu8); v.push(0x6bu8); v.push(0x75u8);
+    return v;
+}
+
+fn __go_elliptic_vec_scalar_y_p384() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x61u8); v.push(0x5bu8); v.push(0x88u8); v.push(0xa4u8); v.push(0x86u8); v.push(0x99u8); v.push(0x12u8); v.push(0x97u8);
+    v.push(0x26u8); v.push(0xa8u8); v.push(0x13u8); v.push(0x93u8); v.push(0x62u8); v.push(0x24u8); v.push(0x98u8); v.push(0x4eu8);
+    v.push(0xefu8); v.push(0xe4u8); v.push(0xf4u8); v.push(0x55u8); v.push(0xbdu8); v.push(0x80u8); v.push(0x52u8); v.push(0x57u8);
+    v.push(0x57u8); v.push(0x76u8); v.push(0xa8u8); v.push(0x45u8); v.push(0x3cu8); v.push(0x00u8); v.push(0x59u8); v.push(0x5au8);
+    v.push(0x1fu8); v.push(0x80u8); v.push(0x87u8); v.push(0x1au8); v.push(0x23u8); v.push(0x2eu8); v.push(0x06u8); v.push(0xcbu8);
+    v.push(0x41u8); v.push(0xd2u8); v.push(0xe4u8); v.push(0x9fu8); v.push(0x24u8); v.push(0xd2u8); v.push(0x1au8); v.push(0x80u8);
+    return v;
+}
+
+fn __go_elliptic_vec_add_x_p384() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x08u8); v.push(0xd9u8); v.push(0x99u8); v.push(0x05u8); v.push(0x7bu8); v.push(0xa3u8); v.push(0xd2u8); v.push(0xd9u8);
+    v.push(0x69u8); v.push(0x26u8); v.push(0x00u8); v.push(0x45u8); v.push(0xc5u8); v.push(0x5bu8); v.push(0x97u8); v.push(0xf0u8);
+    v.push(0x89u8); v.push(0x02u8); v.push(0x59u8); v.push(0x59u8); v.push(0xa6u8); v.push(0xf4u8); v.push(0x34u8); v.push(0xd6u8);
+    v.push(0x51u8); v.push(0xd2u8); v.push(0x07u8); v.push(0xd1u8); v.push(0x9fu8); v.push(0xb9u8); v.push(0x6eu8); v.push(0x9eu8);
+    v.push(0x4fu8); v.push(0xe0u8); v.push(0xe8u8); v.push(0x6eu8); v.push(0xbeu8); v.push(0x0eu8); v.push(0x64u8); v.push(0xf8u8);
+    v.push(0x5bu8); v.push(0x96u8); v.push(0xa9u8); v.push(0xc7u8); v.push(0x52u8); v.push(0x95u8); v.push(0xdfu8); v.push(0x61u8);
+    return v;
+}
+
+fn __go_elliptic_vec_add_y_p384() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x8eu8); v.push(0x80u8); v.push(0xf1u8); v.push(0xfau8); v.push(0x5bu8); v.push(0x1bu8); v.push(0x3cu8); v.push(0xedu8);
+    v.push(0xb7u8); v.push(0xbfu8); v.push(0xe8u8); v.push(0xdfu8); v.push(0xfdu8); v.push(0x6du8); v.push(0xbau8); v.push(0x74u8);
+    v.push(0xb2u8); v.push(0x75u8); v.push(0xd8u8); v.push(0x75u8); v.push(0xbcu8); v.push(0x6cu8); v.push(0xc4u8); v.push(0x3eu8);
+    v.push(0x90u8); v.push(0x4eu8); v.push(0x50u8); v.push(0x5fu8); v.push(0x25u8); v.push(0x6au8); v.push(0xb4u8); v.push(0x25u8);
+    v.push(0x5fu8); v.push(0xfdu8); v.push(0x43u8); v.push(0xe9u8); v.push(0x4du8); v.push(0x39u8); v.push(0xe2u8); v.push(0x2du8);
+    v.push(0x61u8); v.push(0x50u8); v.push(0x1eu8); v.push(0x70u8); v.push(0x0au8); v.push(0x94u8); v.push(0x0eu8); v.push(0x80u8);
+    return v;
+}
+
+fn __go_elliptic_vec_genkey_priv_p384() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x2au8); v.push(0xc2u8); v.push(0x78u8); v.push(0x94u8); v.push(0x31u8); v.push(0x2fu8); v.push(0x12u8); v.push(0x3fu8);
+    v.push(0x43u8); v.push(0xd4u8); v.push(0xe6u8); v.push(0x87u8); v.push(0x99u8); v.push(0x75u8); v.push(0x07u8); v.push(0x55u8);
+    v.push(0x0au8); v.push(0x63u8); v.push(0xe6u8); v.push(0x9bu8); v.push(0xdfu8); v.push(0xb0u8); v.push(0xb0u8); v.push(0xc9u8);
+    v.push(0xdeu8); v.push(0xdeu8); v.push(0x88u8); v.push(0x4cu8); v.push(0xd5u8); v.push(0x44u8); v.push(0x6bu8); v.push(0xb4u8);
+    v.push(0x16u8); v.push(0xdeu8); v.push(0xf3u8); v.push(0x58u8); v.push(0xc5u8); v.push(0x7au8); v.push(0x55u8); v.push(0x8eu8);
+    v.push(0xe2u8); v.push(0x77u8); v.push(0x3du8); v.push(0xbbu8); v.push(0x5eu8); v.push(0x87u8); v.push(0x6fu8); v.push(0xe1u8);
+    return v;
+}
+
+fn __go_elliptic_vec_genkey_x_p384() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x53u8); v.push(0x81u8); v.push(0xe4u8); v.push(0xdeu8); v.push(0xa5u8); v.push(0xd0u8); v.push(0x0eu8); v.push(0xb5u8);
+    v.push(0xd7u8); v.push(0x52u8); v.push(0x74u8); v.push(0x25u8); v.push(0x17u8); v.push(0x36u8); v.push(0x12u8); v.push(0x72u8);
+    v.push(0x6du8); v.push(0x12u8); v.push(0x1du8); v.push(0xf2u8); v.push(0xdbu8); v.push(0x8bu8); v.push(0x26u8); v.push(0x31u8);
+    v.push(0x6du8); v.push(0x1au8); v.push(0xaau8); v.push(0x10u8); v.push(0xa2u8); v.push(0x97u8); v.push(0xe9u8); v.push(0xf8u8);
+    v.push(0xb0u8); v.push(0xb9u8); v.push(0xa5u8); v.push(0xe9u8); v.push(0xb0u8); v.push(0x63u8); v.push(0xbbu8); v.push(0x8fu8);
+    v.push(0xb5u8); v.push(0x48u8); v.push(0xa2u8); v.push(0x5eu8); v.push(0xd9u8); v.push(0x00u8); v.push(0x4fu8); v.push(0xfbu8);
+    return v;
+}
+
+fn __go_elliptic_vec_genkey_y_p384() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0xf9u8); v.push(0xe4u8); v.push(0xedu8); v.push(0x85u8); v.push(0xe3u8); v.push(0xb0u8); v.push(0x1fu8); v.push(0xdbu8);
+    v.push(0x07u8); v.push(0x7bu8); v.push(0x9au8); v.push(0xe3u8); v.push(0x98u8); v.push(0xc1u8); v.push(0xccu8); v.push(0x82u8);
+    v.push(0xb0u8); v.push(0x25u8); v.push(0xb1u8); v.push(0x6fu8); v.push(0x80u8); v.push(0xbeu8); v.push(0x22u8); v.push(0x92u8);
+    v.push(0xdcu8); v.push(0x9fu8); v.push(0xebu8); v.push(0x8du8); v.push(0x57u8); v.push(0xb3u8); v.push(0x17u8); v.push(0xf3u8);
+    v.push(0xa3u8); v.push(0xa5u8); v.push(0xc5u8); v.push(0x93u8); v.push(0x9cu8); v.push(0x54u8); v.push(0xa3u8); v.push(0x5cu8);
+    v.push(0xc2u8); v.push(0x1cu8); v.push(0x96u8); v.push(0x97u8); v.push(0xb4u8); v.push(0x88u8); v.push(0xd5u8); v.push(0xecu8);
+    return v;
+}
+
+fn __go_elliptic_vec_marshal_g_p384() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x04u8); v.push(0xaau8); v.push(0x87u8); v.push(0xcau8); v.push(0x22u8); v.push(0xbeu8); v.push(0x8bu8); v.push(0x05u8);
+    v.push(0x37u8); v.push(0x8eu8); v.push(0xb1u8); v.push(0xc7u8); v.push(0x1eu8); v.push(0xf3u8); v.push(0x20u8); v.push(0xadu8);
+    v.push(0x74u8); v.push(0x6eu8); v.push(0x1du8); v.push(0x3bu8); v.push(0x62u8); v.push(0x8bu8); v.push(0xa7u8); v.push(0x9bu8);
+    v.push(0x98u8); v.push(0x59u8); v.push(0xf7u8); v.push(0x41u8); v.push(0xe0u8); v.push(0x82u8); v.push(0x54u8); v.push(0x2au8);
+    v.push(0x38u8); v.push(0x55u8); v.push(0x02u8); v.push(0xf2u8); v.push(0x5du8); v.push(0xbfu8); v.push(0x55u8); v.push(0x29u8);
+    v.push(0x6cu8); v.push(0x3au8); v.push(0x54u8); v.push(0x5eu8); v.push(0x38u8); v.push(0x72u8); v.push(0x76u8); v.push(0x0au8);
+    v.push(0xb7u8); v.push(0x36u8); v.push(0x17u8); v.push(0xdeu8); v.push(0x4au8); v.push(0x96u8); v.push(0x26u8); v.push(0x2cu8);
+    v.push(0x6fu8); v.push(0x5du8); v.push(0x9eu8); v.push(0x98u8); v.push(0xbfu8); v.push(0x92u8); v.push(0x92u8); v.push(0xdcu8);
+    v.push(0x29u8); v.push(0xf8u8); v.push(0xf4u8); v.push(0x1du8); v.push(0xbdu8); v.push(0x28u8); v.push(0x9au8); v.push(0x14u8);
+    v.push(0x7cu8); v.push(0xe9u8); v.push(0xdau8); v.push(0x31u8); v.push(0x13u8); v.push(0xb5u8); v.push(0xf0u8); v.push(0xb8u8);
+    v.push(0xc0u8); v.push(0x0au8); v.push(0x60u8); v.push(0xb1u8); v.push(0xceu8); v.push(0x1du8); v.push(0x7eu8); v.push(0x81u8);
+    v.push(0x9du8); v.push(0x7au8); v.push(0x43u8); v.push(0x1du8); v.push(0x7cu8); v.push(0x90u8); v.push(0xeau8); v.push(0x0eu8);
+    v.push(0x5fu8);
+    return v;
+}
+
+fn __go_elliptic_vec_marshal_compressed_g_p384() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x03u8); v.push(0xaau8); v.push(0x87u8); v.push(0xcau8); v.push(0x22u8); v.push(0xbeu8); v.push(0x8bu8); v.push(0x05u8);
+    v.push(0x37u8); v.push(0x8eu8); v.push(0xb1u8); v.push(0xc7u8); v.push(0x1eu8); v.push(0xf3u8); v.push(0x20u8); v.push(0xadu8);
+    v.push(0x74u8); v.push(0x6eu8); v.push(0x1du8); v.push(0x3bu8); v.push(0x62u8); v.push(0x8bu8); v.push(0xa7u8); v.push(0x9bu8);
+    v.push(0x98u8); v.push(0x59u8); v.push(0xf7u8); v.push(0x41u8); v.push(0xe0u8); v.push(0x82u8); v.push(0x54u8); v.push(0x2au8);
+    v.push(0x38u8); v.push(0x55u8); v.push(0x02u8); v.push(0xf2u8); v.push(0x5du8); v.push(0xbfu8); v.push(0x55u8); v.push(0x29u8);
+    v.push(0x6cu8); v.push(0x3au8); v.push(0x54u8); v.push(0x5eu8); v.push(0x38u8); v.push(0x72u8); v.push(0x76u8); v.push(0x0au8);
+    v.push(0xb7u8);
+    return v;
+}
+
+fn __go_elliptic_vec_marshal_00_p384() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x04u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8);
+    v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8);
+    v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8);
+    v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8);
+    v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8);
+    v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8);
+    v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8);
+    v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8);
+    v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8);
+    v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8);
+    v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8);
+    v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8);
+    v.push(0x00u8);
+    return v;
+}
+
+fn __go_elliptic_vec_nonresidue_x_p384() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8);
+    v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8);
+    v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8);
+    v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8);
+    v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8);
+    v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x01u8);
+    return v;
+}
+
+fn __go_elliptic_vec_p_p521() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x01u8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8);
+    v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8);
+    v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8);
+    v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8);
+    v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8);
+    v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8);
+    v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8);
+    v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8);
+    v.push(0xffu8); v.push(0xffu8);
+    return v;
+}
+
+fn __go_elliptic_vec_n_p521() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x01u8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8);
+    v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8);
+    v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8);
+    v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8); v.push(0xffu8);
+    v.push(0xffu8); v.push(0xfau8); v.push(0x51u8); v.push(0x86u8); v.push(0x87u8); v.push(0x83u8); v.push(0xbfu8); v.push(0x2fu8);
+    v.push(0x96u8); v.push(0x6bu8); v.push(0x7fu8); v.push(0xccu8); v.push(0x01u8); v.push(0x48u8); v.push(0xf7u8); v.push(0x09u8);
+    v.push(0xa5u8); v.push(0xd0u8); v.push(0x3bu8); v.push(0xb5u8); v.push(0xc9u8); v.push(0xb8u8); v.push(0x89u8); v.push(0x9cu8);
+    v.push(0x47u8); v.push(0xaeu8); v.push(0xbbu8); v.push(0x6fu8); v.push(0xb7u8); v.push(0x1eu8); v.push(0x91u8); v.push(0x38u8);
+    v.push(0x64u8); v.push(0x09u8);
+    return v;
+}
+
+fn __go_elliptic_vec_b_p521() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x00u8); v.push(0x51u8); v.push(0x95u8); v.push(0x3eu8); v.push(0xb9u8); v.push(0x61u8); v.push(0x8eu8); v.push(0x1cu8);
+    v.push(0x9au8); v.push(0x1fu8); v.push(0x92u8); v.push(0x9au8); v.push(0x21u8); v.push(0xa0u8); v.push(0xb6u8); v.push(0x85u8);
+    v.push(0x40u8); v.push(0xeeu8); v.push(0xa2u8); v.push(0xdau8); v.push(0x72u8); v.push(0x5bu8); v.push(0x99u8); v.push(0xb3u8);
+    v.push(0x15u8); v.push(0xf3u8); v.push(0xb8u8); v.push(0xb4u8); v.push(0x89u8); v.push(0x91u8); v.push(0x8eu8); v.push(0xf1u8);
+    v.push(0x09u8); v.push(0xe1u8); v.push(0x56u8); v.push(0x19u8); v.push(0x39u8); v.push(0x51u8); v.push(0xecu8); v.push(0x7eu8);
+    v.push(0x93u8); v.push(0x7bu8); v.push(0x16u8); v.push(0x52u8); v.push(0xc0u8); v.push(0xbdu8); v.push(0x3bu8); v.push(0xb1u8);
+    v.push(0xbfu8); v.push(0x07u8); v.push(0x35u8); v.push(0x73u8); v.push(0xdfu8); v.push(0x88u8); v.push(0x3du8); v.push(0x2cu8);
+    v.push(0x34u8); v.push(0xf1u8); v.push(0xefu8); v.push(0x45u8); v.push(0x1fu8); v.push(0xd4u8); v.push(0x6bu8); v.push(0x50u8);
+    v.push(0x3fu8); v.push(0x00u8);
+    return v;
+}
+
+fn __go_elliptic_vec_gx_p521() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x00u8); v.push(0xc6u8); v.push(0x85u8); v.push(0x8eu8); v.push(0x06u8); v.push(0xb7u8); v.push(0x04u8); v.push(0x04u8);
+    v.push(0xe9u8); v.push(0xcdu8); v.push(0x9eu8); v.push(0x3eu8); v.push(0xcbu8); v.push(0x66u8); v.push(0x23u8); v.push(0x95u8);
+    v.push(0xb4u8); v.push(0x42u8); v.push(0x9cu8); v.push(0x64u8); v.push(0x81u8); v.push(0x39u8); v.push(0x05u8); v.push(0x3fu8);
+    v.push(0xb5u8); v.push(0x21u8); v.push(0xf8u8); v.push(0x28u8); v.push(0xafu8); v.push(0x60u8); v.push(0x6bu8); v.push(0x4du8);
+    v.push(0x3du8); v.push(0xbau8); v.push(0xa1u8); v.push(0x4bu8); v.push(0x5eu8); v.push(0x77u8); v.push(0xefu8); v.push(0xe7u8);
+    v.push(0x59u8); v.push(0x28u8); v.push(0xfeu8); v.push(0x1du8); v.push(0xc1u8); v.push(0x27u8); v.push(0xa2u8); v.push(0xffu8);
+    v.push(0xa8u8); v.push(0xdeu8); v.push(0x33u8); v.push(0x48u8); v.push(0xb3u8); v.push(0xc1u8); v.push(0x85u8); v.push(0x6au8);
+    v.push(0x42u8); v.push(0x9bu8); v.push(0xf9u8); v.push(0x7eu8); v.push(0x7eu8); v.push(0x31u8); v.push(0xc2u8); v.push(0xe5u8);
+    v.push(0xbdu8); v.push(0x66u8);
+    return v;
+}
+
+fn __go_elliptic_vec_gy_p521() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x01u8); v.push(0x18u8); v.push(0x39u8); v.push(0x29u8); v.push(0x6au8); v.push(0x78u8); v.push(0x9au8); v.push(0x3bu8);
+    v.push(0xc0u8); v.push(0x04u8); v.push(0x5cu8); v.push(0x8au8); v.push(0x5fu8); v.push(0xb4u8); v.push(0x2cu8); v.push(0x7du8);
+    v.push(0x1bu8); v.push(0xd9u8); v.push(0x98u8); v.push(0xf5u8); v.push(0x44u8); v.push(0x49u8); v.push(0x57u8); v.push(0x9bu8);
+    v.push(0x44u8); v.push(0x68u8); v.push(0x17u8); v.push(0xafu8); v.push(0xbdu8); v.push(0x17u8); v.push(0x27u8); v.push(0x3eu8);
+    v.push(0x66u8); v.push(0x2cu8); v.push(0x97u8); v.push(0xeeu8); v.push(0x72u8); v.push(0x99u8); v.push(0x5eu8); v.push(0xf4u8);
+    v.push(0x26u8); v.push(0x40u8); v.push(0xc5u8); v.push(0x50u8); v.push(0xb9u8); v.push(0x01u8); v.push(0x3fu8); v.push(0xadu8);
+    v.push(0x07u8); v.push(0x61u8); v.push(0x35u8); v.push(0x3cu8); v.push(0x70u8); v.push(0x86u8); v.push(0xa2u8); v.push(0x72u8);
+    v.push(0xc2u8); v.push(0x40u8); v.push(0x88u8); v.push(0xbeu8); v.push(0x94u8); v.push(0x76u8); v.push(0x9fu8); v.push(0xd1u8);
+    v.push(0x66u8); v.push(0x50u8);
+    return v;
+}
+
+fn __go_elliptic_vec_k_p521() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x2au8); v.push(0x80u8); v.push(0x78u8); v.push(0x94u8); v.push(0x31u8); v.push(0x2fu8); v.push(0x12u8); v.push(0x3fu8);
+    v.push(0x43u8); v.push(0xd4u8); v.push(0xe6u8); v.push(0x87u8); v.push(0x99u8); v.push(0x75u8); v.push(0x07u8); v.push(0x55u8);
+    v.push(0x0au8); v.push(0x63u8); v.push(0xe6u8); v.push(0x9bu8); v.push(0xdfu8); v.push(0xb0u8); v.push(0xb0u8); v.push(0xc9u8);
+    v.push(0xdeu8); v.push(0xdeu8); v.push(0x88u8); v.push(0x4cu8); v.push(0xd5u8); v.push(0x44u8); v.push(0x6bu8); v.push(0xb4u8);
+    v.push(0x16u8); v.push(0xdeu8); v.push(0xf3u8); v.push(0x58u8); v.push(0xc5u8); v.push(0x7au8); v.push(0x55u8); v.push(0x8eu8);
+    v.push(0xe2u8); v.push(0x77u8); v.push(0x3du8); v.push(0xbbu8); v.push(0x5eu8); v.push(0x87u8); v.push(0x6fu8); v.push(0xe1u8);
+    v.push(0xc4u8); v.push(0x2bu8); v.push(0x53u8); v.push(0x7bu8); v.push(0x2du8); v.push(0xddu8); v.push(0xc9u8); v.push(0xb4u8);
+    v.push(0x92u8); v.push(0x1du8); v.push(0xf3u8); v.push(0x4eu8); v.push(0xafu8); v.push(0xceu8); v.push(0xc9u8); v.push(0xdau8);
+    v.push(0x0du8); v.push(0xa1u8);
+    return v;
+}
+
+fn __go_elliptic_vec_kz_p521() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x00u8); v.push(0x2au8); v.push(0x80u8); v.push(0x78u8); v.push(0x94u8); v.push(0x31u8); v.push(0x2fu8); v.push(0x12u8);
+    v.push(0x3fu8); v.push(0x43u8); v.push(0xd4u8); v.push(0xe6u8); v.push(0x87u8); v.push(0x99u8); v.push(0x75u8); v.push(0x07u8);
+    v.push(0x55u8); v.push(0x0au8); v.push(0x63u8); v.push(0xe6u8); v.push(0x9bu8); v.push(0xdfu8); v.push(0xb0u8); v.push(0xb0u8);
+    v.push(0xc9u8); v.push(0xdeu8); v.push(0xdeu8); v.push(0x88u8); v.push(0x4cu8); v.push(0xd5u8); v.push(0x44u8); v.push(0x6bu8);
+    v.push(0xb4u8); v.push(0x16u8); v.push(0xdeu8); v.push(0xf3u8); v.push(0x58u8); v.push(0xc5u8); v.push(0x7au8); v.push(0x55u8);
+    v.push(0x8eu8); v.push(0xe2u8); v.push(0x77u8); v.push(0x3du8); v.push(0xbbu8); v.push(0x5eu8); v.push(0x87u8); v.push(0x6fu8);
+    v.push(0xe1u8); v.push(0xc4u8); v.push(0x2bu8); v.push(0x53u8); v.push(0x7bu8); v.push(0x2du8); v.push(0xddu8); v.push(0xc9u8);
+    v.push(0xb4u8); v.push(0x92u8); v.push(0x1du8); v.push(0xf3u8); v.push(0x4eu8); v.push(0xafu8); v.push(0xceu8); v.push(0xc9u8);
+    v.push(0xdau8); v.push(0x0du8); v.push(0xa1u8);
+    return v;
+}
+
+fn __go_elliptic_vec_scalar_x_p521() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x00u8); v.push(0x37u8); v.push(0x73u8); v.push(0x33u8); v.push(0x12u8); v.push(0xbdu8); v.push(0x27u8); v.push(0xd9u8);
+    v.push(0x64u8); v.push(0xd1u8); v.push(0x72u8); v.push(0x11u8); v.push(0x44u8); v.push(0x60u8); v.push(0x5bu8); v.push(0xfbu8);
+    v.push(0xaeu8); v.push(0x8eu8); v.push(0x44u8); v.push(0x42u8); v.push(0x43u8); v.push(0x49u8); v.push(0x58u8); v.push(0x8eu8);
+    v.push(0x88u8); v.push(0xa6u8); v.push(0x94u8); v.push(0xa2u8); v.push(0xfdu8); v.push(0x62u8); v.push(0x4fu8); v.push(0x08u8);
+    v.push(0x20u8); v.push(0x51u8); v.push(0xa1u8); v.push(0xe2u8); v.push(0xc6u8); v.push(0x3eu8); v.push(0xf0u8); v.push(0x67u8);
+    v.push(0xf4u8); v.push(0x28u8); v.push(0xbbu8); v.push(0x9du8); v.push(0x91u8); v.push(0x0cu8); v.push(0xe3u8); v.push(0x76u8);
+    v.push(0x6eu8); v.push(0x12u8); v.push(0x19u8); v.push(0x76u8); v.push(0x9du8); v.push(0xa4u8); v.push(0xd8u8); v.push(0x6fu8);
+    v.push(0x0bu8); v.push(0x21u8); v.push(0x5bu8); v.push(0x5du8); v.push(0xc9u8); v.push(0x9cu8); v.push(0xf8u8); v.push(0x54u8);
+    v.push(0x26u8); v.push(0x57u8);
+    return v;
+}
+
+fn __go_elliptic_vec_scalar_y_p521() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x01u8); v.push(0xd8u8); v.push(0xafu8); v.push(0x49u8); v.push(0xbdu8); v.push(0x3du8); v.push(0x2eu8); v.push(0x6au8);
+    v.push(0x81u8); v.push(0x7cu8); v.push(0xd6u8); v.push(0xc3u8); v.push(0x40u8); v.push(0x30u8); v.push(0x0fu8); v.push(0xfcu8);
+    v.push(0xd3u8); v.push(0x43u8); v.push(0x93u8); v.push(0x20u8); v.push(0x5du8); v.push(0xcfu8); v.push(0xb5u8); v.push(0xd2u8);
+    v.push(0x43u8); v.push(0x90u8); v.push(0xc9u8); v.push(0xd7u8); v.push(0xe1u8); v.push(0xdbu8); v.push(0xf9u8); v.push(0x4fu8);
+    v.push(0x53u8); v.push(0x02u8); v.push(0x5bu8); v.push(0xc4u8); v.push(0x66u8); v.push(0x25u8); v.push(0x3bu8); v.push(0xe0u8);
+    v.push(0x30u8); v.push(0x07u8); v.push(0xbeu8); v.push(0x21u8); v.push(0x30u8); v.push(0xd2u8); v.push(0x09u8); v.push(0x66u8);
+    v.push(0xc7u8); v.push(0xc0u8); v.push(0xe6u8); v.push(0x0du8); v.push(0x62u8); v.push(0x4au8); v.push(0x36u8); v.push(0xa7u8);
+    v.push(0x44u8); v.push(0x84u8); v.push(0xb0u8); v.push(0x58u8); v.push(0xfau8); v.push(0x72u8); v.push(0x88u8); v.push(0xc2u8);
+    v.push(0x60u8); v.push(0xb3u8);
+    return v;
+}
+
+fn __go_elliptic_vec_add_x_p521() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x00u8); v.push(0x43u8); v.push(0x3cu8); v.push(0x21u8); v.push(0x90u8); v.push(0x24u8); v.push(0x27u8); v.push(0x7eu8);
+    v.push(0x7eu8); v.push(0x68u8); v.push(0x2fu8); v.push(0xcbu8); v.push(0x28u8); v.push(0x81u8); v.push(0x48u8); v.push(0xc2u8);
+    v.push(0x82u8); v.push(0x74u8); v.push(0x74u8); v.push(0x03u8); v.push(0x27u8); v.push(0x9bu8); v.push(0x1cu8); v.push(0xccu8);
+    v.push(0x06u8); v.push(0x35u8); v.push(0x2cu8); v.push(0x6eu8); v.push(0x55u8); v.push(0x05u8); v.push(0xd7u8); v.push(0x69u8);
+    v.push(0xbeu8); v.push(0x97u8); v.push(0xb3u8); v.push(0xb2u8); v.push(0x04u8); v.push(0xdau8); v.push(0x6eu8); v.push(0xf5u8);
+    v.push(0x55u8); v.push(0x07u8); v.push(0xaau8); v.push(0x10u8); v.push(0x4au8); v.push(0x3au8); v.push(0x35u8); v.push(0xc5u8);
+    v.push(0xafu8); v.push(0x41u8); v.push(0xcfu8); v.push(0x2fu8); v.push(0xa3u8); v.push(0x64u8); v.push(0xd6u8); v.push(0x0fu8);
+    v.push(0xd9u8); v.push(0x67u8); v.push(0xf4u8); v.push(0x3eu8); v.push(0x39u8); v.push(0x33u8); v.push(0xbau8); v.push(0x6du8);
+    v.push(0x78u8); v.push(0x3du8);
+    return v;
+}
+
+fn __go_elliptic_vec_add_y_p521() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x00u8); v.push(0xf4u8); v.push(0xbbu8); v.push(0x8cu8); v.push(0xc7u8); v.push(0xf8u8); v.push(0x6du8); v.push(0xb2u8);
+    v.push(0x67u8); v.push(0x00u8); v.push(0xa7u8); v.push(0xf3u8); v.push(0xecu8); v.push(0xeeu8); v.push(0xeeu8); v.push(0xd3u8);
+    v.push(0xf0u8); v.push(0xb5u8); v.push(0xc6u8); v.push(0xb5u8); v.push(0x10u8); v.push(0x7cu8); v.push(0x4du8); v.push(0xa9u8);
+    v.push(0x77u8); v.push(0x40u8); v.push(0xabu8); v.push(0x21u8); v.push(0xa2u8); v.push(0x99u8); v.push(0x06u8); v.push(0xc4u8);
+    v.push(0x2du8); v.push(0xbbu8); v.push(0xb3u8); v.push(0xe3u8); v.push(0x77u8); v.push(0xdeu8); v.push(0x9fu8); v.push(0x25u8);
+    v.push(0x1fu8); v.push(0x6bu8); v.push(0x93u8); v.push(0x93u8); v.push(0x7fu8); v.push(0xa9u8); v.push(0x9au8); v.push(0x32u8);
+    v.push(0x48u8); v.push(0xf4u8); v.push(0xeau8); v.push(0xfcu8); v.push(0xbeu8); v.push(0x95u8); v.push(0xedu8); v.push(0xc0u8);
+    v.push(0xf4u8); v.push(0xf7u8); v.push(0x1bu8); v.push(0xe3u8); v.push(0x56u8); v.push(0xd6u8); v.push(0x61u8); v.push(0xf4u8);
+    v.push(0x1bu8); v.push(0x02u8);
+    return v;
+}
+
+fn __go_elliptic_vec_genkey_priv_p521() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x00u8); v.push(0xc2u8); v.push(0x78u8); v.push(0x94u8); v.push(0x31u8); v.push(0x2fu8); v.push(0x12u8); v.push(0x3fu8);
+    v.push(0x43u8); v.push(0xd4u8); v.push(0xe6u8); v.push(0x87u8); v.push(0x99u8); v.push(0x75u8); v.push(0x07u8); v.push(0x55u8);
+    v.push(0x0au8); v.push(0x63u8); v.push(0xe6u8); v.push(0x9bu8); v.push(0xdfu8); v.push(0xb0u8); v.push(0xb0u8); v.push(0xc9u8);
+    v.push(0xdeu8); v.push(0xdeu8); v.push(0x88u8); v.push(0x4cu8); v.push(0xd5u8); v.push(0x44u8); v.push(0x6bu8); v.push(0xb4u8);
+    v.push(0x16u8); v.push(0xdeu8); v.push(0xf3u8); v.push(0x58u8); v.push(0xc5u8); v.push(0x7au8); v.push(0x55u8); v.push(0x8eu8);
+    v.push(0xe2u8); v.push(0x77u8); v.push(0x3du8); v.push(0xbbu8); v.push(0x5eu8); v.push(0x87u8); v.push(0x6fu8); v.push(0xe1u8);
+    v.push(0xc4u8); v.push(0x2bu8); v.push(0x53u8); v.push(0x7bu8); v.push(0x2du8); v.push(0xddu8); v.push(0xc9u8); v.push(0xb4u8);
+    v.push(0x92u8); v.push(0x1du8); v.push(0xf3u8); v.push(0x4eu8); v.push(0xafu8); v.push(0xceu8); v.push(0xc9u8); v.push(0xdau8);
+    v.push(0x0du8); v.push(0xa1u8);
+    return v;
+}
+
+fn __go_elliptic_vec_genkey_x_p521() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x01u8); v.push(0x0au8); v.push(0x42u8); v.push(0xc3u8); v.push(0xa1u8); v.push(0xb5u8); v.push(0xf8u8); v.push(0xf5u8);
+    v.push(0x0bu8); v.push(0x48u8); v.push(0x02u8); v.push(0x33u8); v.push(0x49u8); v.push(0x25u8); v.push(0xbdu8); v.push(0x10u8);
+    v.push(0x14u8); v.push(0xd0u8); v.push(0x1cu8); v.push(0x0au8); v.push(0xceu8); v.push(0xe4u8); v.push(0x2fu8); v.push(0x35u8);
+    v.push(0x0bu8); v.push(0xf2u8); v.push(0x7fu8); v.push(0x57u8); v.push(0x40u8); v.push(0xb1u8); v.push(0x8bu8); v.push(0xf4u8);
+    v.push(0xfau8); v.push(0x1fu8); v.push(0x50u8); v.push(0x1fu8); v.push(0x3fu8); v.push(0x75u8); v.push(0x6du8); v.push(0x55u8);
+    v.push(0x8eu8); v.push(0x1du8); v.push(0xe2u8); v.push(0x5fu8); v.push(0x08u8); v.push(0xc8u8); v.push(0xe2u8); v.push(0x2bu8);
+    v.push(0xa1u8); v.push(0x1au8); v.push(0xcau8); v.push(0xcau8); v.push(0x53u8); v.push(0xa4u8); v.push(0x20u8); v.push(0xd1u8);
+    v.push(0x92u8); v.push(0xe4u8); v.push(0xbau8); v.push(0xe3u8); v.push(0xc7u8); v.push(0x16u8); v.push(0xffu8); v.push(0xc7u8);
+    v.push(0x6fu8); v.push(0x2cu8);
+    return v;
+}
+
+fn __go_elliptic_vec_genkey_y_p521() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x00u8); v.push(0x68u8); v.push(0x4bu8); v.push(0x11u8); v.push(0x37u8); v.push(0x72u8); v.push(0xe1u8); v.push(0x39u8);
+    v.push(0x00u8); v.push(0x5du8); v.push(0x29u8); v.push(0x25u8); v.push(0x80u8); v.push(0xa9u8); v.push(0xa3u8); v.push(0xa4u8);
+    v.push(0x53u8); v.push(0x62u8); v.push(0xe5u8); v.push(0xa5u8); v.push(0x09u8); v.push(0x04u8); v.push(0xa5u8); v.push(0x24u8);
+    v.push(0xaau8); v.push(0xa8u8); v.push(0x78u8); v.push(0x0fu8); v.push(0xd5u8); v.push(0xfbu8); v.push(0x95u8); v.push(0x54u8);
+    v.push(0x7fu8); v.push(0x89u8); v.push(0xb4u8); v.push(0xebu8); v.push(0xf9u8); v.push(0x15u8); v.push(0x32u8); v.push(0xfbu8);
+    v.push(0x20u8); v.push(0x0eu8); v.push(0x90u8); v.push(0x68u8); v.push(0xf7u8); v.push(0x4du8); v.push(0xcdu8); v.push(0xafu8);
+    v.push(0xf4u8); v.push(0xd4u8); v.push(0x52u8); v.push(0xddu8); v.push(0xf5u8); v.push(0xdau8); v.push(0xb3u8); v.push(0xcdu8);
+    v.push(0xaeu8); v.push(0xfau8); v.push(0x78u8); v.push(0xc9u8); v.push(0x11u8); v.push(0x55u8); v.push(0x60u8); v.push(0x33u8);
+    v.push(0x49u8); v.push(0xf5u8);
+    return v;
+}
+
+fn __go_elliptic_vec_marshal_g_p521() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x04u8); v.push(0x00u8); v.push(0xc6u8); v.push(0x85u8); v.push(0x8eu8); v.push(0x06u8); v.push(0xb7u8); v.push(0x04u8);
+    v.push(0x04u8); v.push(0xe9u8); v.push(0xcdu8); v.push(0x9eu8); v.push(0x3eu8); v.push(0xcbu8); v.push(0x66u8); v.push(0x23u8);
+    v.push(0x95u8); v.push(0xb4u8); v.push(0x42u8); v.push(0x9cu8); v.push(0x64u8); v.push(0x81u8); v.push(0x39u8); v.push(0x05u8);
+    v.push(0x3fu8); v.push(0xb5u8); v.push(0x21u8); v.push(0xf8u8); v.push(0x28u8); v.push(0xafu8); v.push(0x60u8); v.push(0x6bu8);
+    v.push(0x4du8); v.push(0x3du8); v.push(0xbau8); v.push(0xa1u8); v.push(0x4bu8); v.push(0x5eu8); v.push(0x77u8); v.push(0xefu8);
+    v.push(0xe7u8); v.push(0x59u8); v.push(0x28u8); v.push(0xfeu8); v.push(0x1du8); v.push(0xc1u8); v.push(0x27u8); v.push(0xa2u8);
+    v.push(0xffu8); v.push(0xa8u8); v.push(0xdeu8); v.push(0x33u8); v.push(0x48u8); v.push(0xb3u8); v.push(0xc1u8); v.push(0x85u8);
+    v.push(0x6au8); v.push(0x42u8); v.push(0x9bu8); v.push(0xf9u8); v.push(0x7eu8); v.push(0x7eu8); v.push(0x31u8); v.push(0xc2u8);
+    v.push(0xe5u8); v.push(0xbdu8); v.push(0x66u8); v.push(0x01u8); v.push(0x18u8); v.push(0x39u8); v.push(0x29u8); v.push(0x6au8);
+    v.push(0x78u8); v.push(0x9au8); v.push(0x3bu8); v.push(0xc0u8); v.push(0x04u8); v.push(0x5cu8); v.push(0x8au8); v.push(0x5fu8);
+    v.push(0xb4u8); v.push(0x2cu8); v.push(0x7du8); v.push(0x1bu8); v.push(0xd9u8); v.push(0x98u8); v.push(0xf5u8); v.push(0x44u8);
+    v.push(0x49u8); v.push(0x57u8); v.push(0x9bu8); v.push(0x44u8); v.push(0x68u8); v.push(0x17u8); v.push(0xafu8); v.push(0xbdu8);
+    v.push(0x17u8); v.push(0x27u8); v.push(0x3eu8); v.push(0x66u8); v.push(0x2cu8); v.push(0x97u8); v.push(0xeeu8); v.push(0x72u8);
+    v.push(0x99u8); v.push(0x5eu8); v.push(0xf4u8); v.push(0x26u8); v.push(0x40u8); v.push(0xc5u8); v.push(0x50u8); v.push(0xb9u8);
+    v.push(0x01u8); v.push(0x3fu8); v.push(0xadu8); v.push(0x07u8); v.push(0x61u8); v.push(0x35u8); v.push(0x3cu8); v.push(0x70u8);
+    v.push(0x86u8); v.push(0xa2u8); v.push(0x72u8); v.push(0xc2u8); v.push(0x40u8); v.push(0x88u8); v.push(0xbeu8); v.push(0x94u8);
+    v.push(0x76u8); v.push(0x9fu8); v.push(0xd1u8); v.push(0x66u8); v.push(0x50u8);
+    return v;
+}
+
+fn __go_elliptic_vec_marshal_compressed_g_p521() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x02u8); v.push(0x00u8); v.push(0xc6u8); v.push(0x85u8); v.push(0x8eu8); v.push(0x06u8); v.push(0xb7u8); v.push(0x04u8);
+    v.push(0x04u8); v.push(0xe9u8); v.push(0xcdu8); v.push(0x9eu8); v.push(0x3eu8); v.push(0xcbu8); v.push(0x66u8); v.push(0x23u8);
+    v.push(0x95u8); v.push(0xb4u8); v.push(0x42u8); v.push(0x9cu8); v.push(0x64u8); v.push(0x81u8); v.push(0x39u8); v.push(0x05u8);
+    v.push(0x3fu8); v.push(0xb5u8); v.push(0x21u8); v.push(0xf8u8); v.push(0x28u8); v.push(0xafu8); v.push(0x60u8); v.push(0x6bu8);
+    v.push(0x4du8); v.push(0x3du8); v.push(0xbau8); v.push(0xa1u8); v.push(0x4bu8); v.push(0x5eu8); v.push(0x77u8); v.push(0xefu8);
+    v.push(0xe7u8); v.push(0x59u8); v.push(0x28u8); v.push(0xfeu8); v.push(0x1du8); v.push(0xc1u8); v.push(0x27u8); v.push(0xa2u8);
+    v.push(0xffu8); v.push(0xa8u8); v.push(0xdeu8); v.push(0x33u8); v.push(0x48u8); v.push(0xb3u8); v.push(0xc1u8); v.push(0x85u8);
+    v.push(0x6au8); v.push(0x42u8); v.push(0x9bu8); v.push(0xf9u8); v.push(0x7eu8); v.push(0x7eu8); v.push(0x31u8); v.push(0xc2u8);
+    v.push(0xe5u8); v.push(0xbdu8); v.push(0x66u8);
+    return v;
+}
+
+fn __go_elliptic_vec_marshal_00_p521() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x04u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8);
+    v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8);
+    v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8);
+    v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8);
+    v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8);
+    v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8);
+    v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8);
+    v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8);
+    v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8);
+    v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8);
+    v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8);
+    v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8);
+    v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8);
+    v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8);
+    v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8);
+    v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8);
+    v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8);
+    return v;
+}
+
+fn __go_elliptic_vec_nonresidue_x_p521() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8);
+    v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8);
+    v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8);
+    v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8);
+    v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8);
+    v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8);
+    v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8);
+    v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8);
+    v.push(0x00u8); v.push(0x03u8);
+    return v;
+}
