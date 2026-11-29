@@ -63,6 +63,8 @@ cd1c0bb2dfe0006155274efd624877152f4201e24af3e5bd18d2ec7ac6ea454f  gostd/crypto_h
 28ba25762e0143dc3c25459c510c691e3789989b2e5231bc13f1ca623670efde  gostd/crypto_md5.sla
 ac4417d1a5ff41508b21953ee45d01a58587801de6c5f80bf3d822c69354a326  gostd/crypto_mldsa.sla
 5b63d5409185601a72e6c050cc149dbd1f5451d3f9b5eb2f3f64fd30f6c1e18a  gostd/MANIFEST-crypto_mldsa.md
+1d963aabbf65d64feb0b3acd454544b1ef14d756850bf0032dfb4094bcee1fe4  gostd/crypto_mlkem.sla
+ad4d809704f19c92539ac5b5a95294aabca48ec135c5c7742d07a2cbf4df6b46  gostd/MANIFEST-crypto_mlkem.md
 dddf98d94218afdb368b9fef32d1ac56dbd00596184ede6164f120d7a4e98f0a  gostd/MANIFEST-crypto_md5.md
 258faeaed576543a3a611a28d20b316639e55071bb55711472c9b39209a02890  gostd/MANIFEST-crypto_hpke.md
 04fa46117546374f8d72d0775ed020980082873badc66a656f3b0c21a619c8a8  gostd/MANIFEST-crypto_hmac.md
@@ -136,3 +138,4 @@ Updated 2026-11-29 ~11:06 CST per Muse relay 22590 (crypto/hmac batch, same term
 Updated 2026-11-29 ~13:53 CST per Muse relay 22816 (crypto/hpke batch, same terms as crypto/hmac): added the 2 crypto/hpke files landing with this batch; the other 79 lines unchanged. Total 81 files. Pushed to gosa main in the same commit as the crypto/hpke files.
 Updated 2026-11-29 ~14:0x CST per Muse relay 22816 (crypto/md5 batch, same terms as crypto/hpke): added the 2 crypto/md5 files landing with this batch; the other 81 lines unchanged. Total 83 files. Pushed to gosa main in the same commit as the crypto/md5 files.
 Updated 2026-11-29 ~14:13 CST per Muse relay 22835 (crypto/mldsa batch, same terms as crypto/hpke): added the 2 crypto/mldsa files landing with this batch; the other 83 lines unchanged. Total 85 files. Pushed to gosa main in the same commit as the crypto/mldsa files.
+Updated 2026-11-29 ~20:19 CST per Muse relay 23053 (crypto/mlkem batch, same terms as crypto/mldsa): added the 2 crypto/mlkem files landing with this batch; the other 85 lines unchanged. Total 87 files. Pushed to gosa main in the same commit as the crypto/mlkem files.
