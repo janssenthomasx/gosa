@@ -83,6 +83,8 @@ bca196f32aa7fc7014554831047a4ec564ed0acadaeda0b7678cab43777f2041  gostd/MANIFEST
 341a63d1ac1d43d665ef5470087af670f50d2bb9566f4de8d6a85bf3b227407d  gostd/MANIFEST-crypto_subtle.md
 8d851c9e1e5ac34d36da0ccb036907db8b3617e3c855a271ad80be2524e798d5  gostd/debug_dwarf.sla
 cc9acf3b443b0a4c1e7fa4708eda5847b0639539ca16c0aeff39159f3395921a  gostd/MANIFEST-debug_dwarf.md
+95b2afdf2761769673ba5422c576c05b656c68a5ae052579f0a4938d0160c525  gostd/debug_elf.sla
+2258657b4610ff5a23a9b31cd97dc57ae487649ade81f35264304f1907cd3564  gostd/MANIFEST-debug_elf.md
 dddf98d94218afdb368b9fef32d1ac56dbd00596184ede6164f120d7a4e98f0a  gostd/MANIFEST-crypto_md5.md
 258faeaed576543a3a611a28d20b316639e55071bb55711472c9b39209a02890  gostd/MANIFEST-crypto_hpke.md
 04fa46117546374f8d72d0775ed020980082873badc66a656f3b0c21a619c8a8  gostd/MANIFEST-crypto_hmac.md
@@ -166,3 +168,4 @@ Updated 2026-11-29 ~20:20 CST per Muse relay 23053 (crypto/sha3 batch, same term
 Updated 2026-11-29 ~20:20 CST per Muse relay 23053 (crypto/sha512 batch, same terms as crypto/sha3): added the 2 crypto/sha512 files landing with this batch; the other 99 lines unchanged. Total 101 files. Pushed to gosa main in the same commit as the crypto/sha512 files.
 Updated 2026-11-29 ~20:20 CST per Muse relay 23053 (crypto/subtle batch, same terms as crypto/sha512): added the 2 crypto/subtle files landing with this batch; the other 101 lines unchanged. Total 103 files. Pushed to gosa main in the same commit as the crypto/subtle files.
 Updated 2026-11-29 ~23:16 CST per Muse relay 23214 (debug/dwarf batch, same terms as crypto/subtle): added the 2 debug/dwarf files landing with this batch; the other 103 lines unchanged. Total 105 files. Pushed to gosa main in the same commit as the debug/dwarf files.
+Updated 2026-11-29 ~23:27 CST per Muse relay 23214 (debug/elf batch, same terms as debug/dwarf; standing rule: push directly on completion, no release wait): added the 2 debug/elf files landing with this batch; the other 105 lines unchanged. Total 107 files. Pushed to gosa main in the same commit as the debug/elf files.
