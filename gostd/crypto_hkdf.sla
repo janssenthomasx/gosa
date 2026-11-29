@@ -1,0 +1,972 @@
+// crypto/hkdf (Go 1.27.2 crypto/hkdf, hkdf.go, 84 lines):
+// HMAC-based Extract-and-Expand Key Derivation Function
+// (RFC 5869). Extract(salt, IKM) -> PRK, Expand(PRK, info,
+// L) -> OKM, Key(hash, secret, salt, info, L) -> OKM.
+// The Go package delegates to crypto/internal/fips140/hkdf;
+// this file re-implements the RFC 5869 algorithm directly
+// (hkdf.go is a thin wrapper: 84 lines, 3 public fns).
+//
+// Hash selection: the hash is a Go crypto.Hash id (crypto.sla
+// consts GO_CRYPTO_SHA1 = 3, GO_CRYPTO_SHA256 = 5,
+// GO_CRYPTO_SHA512 = 7, matching Go's crypto.Hash values).
+// Supported: SHA-1, SHA-256, SHA-512. SHA-256 runs through
+// the landed ecdsa SHA-256 (__go_ecdsa_sha256), SHA-512
+// through the landed ed25519 SHA-512 (__go_ed25519_sha512),
+// SHA-1 is implemented in-file below (__go_hkdf_sha1, FIPS
+// 180-4, 32-bit limbs via u64 + masks, in the ecdsa SHA-256
+// style). An unsupported hash id returns error 900245;
+// Go's HKDF has no such error (it takes a hash constructor),
+// so this is a corpus-side admission error, not a Go error.
+//
+// Limits (Go's hkdf.go): a request longer than
+// 255 * HashLen returns error 900244 ("hkdf: requested key
+// length too large", Go's exact text); a zero length is
+// legal and returns an empty slice. Expand with a PRK of
+// the wrong length is NOT rejected here (Go's hkdf.go
+// expands without checking); Extract with an empty or
+// absent salt uses HashLen zero bytes, exactly as Go does.
+// Negative key length: Go PANICS ("makeslice: cap out of
+// range", confirmed by the oracle probe); the corpus
+// returns error 900246 instead (deliberate deviation).
+//
+// Codes: panics 77560-77563 reserved (none live);
+// error target ids 900244 (too large), 900245 (unsupported
+// hash), 900246 (negative key length) live; 900247-900250
+// reserved. No test doubles in the KDF path: every public
+// fn runs the real RFC 5869 algorithm. The SHA-1 in-file
+// implementation is checked against hashlib.sha1 on 12
+// vectors (hkdf_model.py: SHA1-PY-OK), and every demo
+// vector is a Go oracle value (gohkdf-mimic.out).
+
+// ---------- Codes ----------
+
+const GO_HKDF_ERR_TOO_LARGE: i64 = 900244;
+const GO_HKDF_ERR_UNSUPPORTED_HASH: i64 = 900245;
+const GO_HKDF_ERR_NEGATIVE_LENGTH: i64 = 900246;
+
+// ---------- Result ----------
+
+struct GosHkdfBytesResult {
+    out: Vec<u8>,
+    err: ptr,
+}
+
+// ---------- Error messages (Go's exact texts) ----------
+
+fn __go_hkdf_msg_too_large() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x68u8); v.push(0x6bu8); v.push(0x64u8); v.push(0x66u8); v.push(0x3au8); v.push(0x20u8); v.push(0x72u8); v.push(0x65u8);
+    v.push(0x71u8); v.push(0x75u8); v.push(0x65u8); v.push(0x73u8); v.push(0x74u8); v.push(0x65u8); v.push(0x64u8); v.push(0x20u8);
+    v.push(0x6bu8); v.push(0x65u8); v.push(0x79u8); v.push(0x20u8); v.push(0x6cu8); v.push(0x65u8); v.push(0x6eu8); v.push(0x67u8);
+    v.push(0x74u8); v.push(0x68u8); v.push(0x20u8); v.push(0x74u8); v.push(0x6fu8); v.push(0x6fu8); v.push(0x20u8); v.push(0x6cu8);
+    v.push(0x61u8); v.push(0x72u8); v.push(0x67u8); v.push(0x65u8);
+    return v;
+}
+
+fn __go_hkdf_msg_unsupported_hash() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x68u8); v.push(0x6bu8); v.push(0x64u8); v.push(0x66u8); v.push(0x3au8); v.push(0x20u8); v.push(0x75u8); v.push(0x6eu8);
+    v.push(0x73u8); v.push(0x75u8); v.push(0x70u8); v.push(0x70u8); v.push(0x6fu8); v.push(0x72u8); v.push(0x74u8); v.push(0x65u8);
+    v.push(0x64u8); v.push(0x20u8); v.push(0x68u8); v.push(0x61u8); v.push(0x73u8); v.push(0x68u8);
+    return v;
+}
+
+fn __go_hkdf_msg_negative_length() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x68u8); v.push(0x6bu8); v.push(0x64u8); v.push(0x66u8); v.push(0x3au8); v.push(0x20u8); v.push(0x6eu8); v.push(0x65u8);
+    v.push(0x67u8); v.push(0x61u8); v.push(0x74u8); v.push(0x69u8); v.push(0x76u8); v.push(0x65u8); v.push(0x20u8); v.push(0x6bu8);
+    v.push(0x65u8); v.push(0x79u8); v.push(0x20u8); v.push(0x6cu8); v.push(0x65u8); v.push(0x6eu8); v.push(0x67u8); v.push(0x74u8);
+    v.push(0x68u8);
+    return v;
+}
+
+fn __go_hkdf_err_too_large() -> ptr {
+    return go_errors_new_with_id(__go_hkdf_msg_too_large(), GO_HKDF_ERR_TOO_LARGE);
+}
+
+fn __go_hkdf_err_unsupported_hash() -> ptr {
+    return go_errors_new_with_id(__go_hkdf_msg_unsupported_hash(), GO_HKDF_ERR_UNSUPPORTED_HASH);
+}
+
+fn __go_hkdf_err_negative_length() -> ptr {
+    return go_errors_new_with_id(__go_hkdf_msg_negative_length(), GO_HKDF_ERR_NEGATIVE_LENGTH);
+}
+
+// ---------- SHA-1 (FIPS 180-4) ----------
+// In-file because no landed package provides SHA-1 yet
+// (crypto/sha1 is a later census package). 32-bit limbs
+// via u64 + masks, in the ecdsa SHA-256 style; checked
+// against hashlib.sha1 on 12 vectors including the
+// 55/56/64/65/119/120/127/128 block boundaries
+// (hkdf_model.py: SHA1-PY-OK).
+
+fn __go_hkdf_sha1_rotl(x: u64, n: i64) -> u64 {
+    return ((x << (n as u64)) | (x >> ((32 - n) as u64))) & 0xffffffffu64;
+}
+
+fn __go_hkdf_sha1(msg: &Vec<u8>) -> Vec<u8> {
+    let mlen = len(msg);
+    // Padding: 0x80, zeros to length 56 (mod 64), then
+    // the 8-byte big-endian bit length.
+    let padded = __go_dsa_clone_u8(msg);
+    padded.push(0x80u8);
+    while len(padded) % 64 != 56 {
+        padded.push(0u8);
+    }
+    let bitlen = (mlen as u64) * 8u64;
+    let bi = 7;
+    while bi >= 0 {
+        padded.push(((bitlen >> ((bi * 8) as u64)) & 0xffu64) as u8);
+        bi = bi - 1;
+    }
+    // Initial hash values (FIPS 180-4 section 5.3.1).
+    let h0 = 0x67452301u64;
+    let h1 = 0xefcdab89u64;
+    let h2 = 0x98badcfeu64;
+    let h3 = 0x10325476u64;
+    let h4 = 0xc3d2e1f0u64;
+    let nblocks = len(padded) / 64;
+    let blk = 0;
+    while blk < nblocks {
+        // Message schedule.
+        let w = Vec::new();
+        let j = 0;
+        while j < 16 {
+            let o = blk * 64 + j * 4;
+            let wj = ((padded[o] as u64) << 24u64)
+                | ((padded[o + 1] as u64) << 16u64)
+                | ((padded[o + 2] as u64) << 8u64)
+                | (padded[o + 3] as u64);
+            w.push(wj);
+            j = j + 1;
+        }
+        let i = 16;
+        while i < 80 {
+            let x = w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16];
+            w.push(__go_hkdf_sha1_rotl(x, 1));
+            i = i + 1;
+        }
+        // Compression.
+        let a = h0;
+        let b = h1;
+        let c = h2;
+        let d = h3;
+        let e = h4;
+        let r = 0;
+        while r < 80 {
+            let f = 0u64;
+            let k = 0u64;
+            if r < 20 {
+                f = (b & c) ^ ((0xffffffffu64 ^ b) & d);
+                k = 0x5a827999u64;
+            } else {
+                if r < 40 {
+                    f = b ^ c ^ d;
+                    k = 0x6ed9eba1u64;
+                } else {
+                    if r < 60 {
+                        f = (b & c) ^ (b & d) ^ (c & d);
+                        k = 0x8f1bbcdcu64;
+                    } else {
+                        f = b ^ c ^ d;
+                        k = 0xca62c1d6u64;
+                    };
+                };
+            };
+            let temp = (__go_hkdf_sha1_rotl(a, 5) + f + e + k + w[r]) & 0xffffffffu64;
+            e = d;
+            d = c;
+            c = __go_hkdf_sha1_rotl(b, 30);
+            b = a;
+            a = temp;
+            r = r + 1;
+        }
+        h0 = (h0 + a) & 0xffffffffu64;
+        h1 = (h1 + b) & 0xffffffffu64;
+        h2 = (h2 + c) & 0xffffffffu64;
+        h3 = (h3 + d) & 0xffffffffu64;
+        h4 = (h4 + e) & 0xffffffffu64;
+        blk = blk + 1;
+    }
+    // Output: the five words, big-endian.
+    let out = Vec::new();
+    out.push(((h0 >> 24u64) & 0xffu64) as u8);
+    out.push(((h0 >> 16u64) & 0xffu64) as u8);
+    out.push(((h0 >> 8u64) & 0xffu64) as u8);
+    out.push((h0 & 0xffu64) as u8);
+    out.push(((h1 >> 24u64) & 0xffu64) as u8);
+    out.push(((h1 >> 16u64) & 0xffu64) as u8);
+    out.push(((h1 >> 8u64) & 0xffu64) as u8);
+    out.push((h1 & 0xffu64) as u8);
+    out.push(((h2 >> 24u64) & 0xffu64) as u8);
+    out.push(((h2 >> 16u64) & 0xffu64) as u8);
+    out.push(((h2 >> 8u64) & 0xffu64) as u8);
+    out.push((h2 & 0xffu64) as u8);
+    out.push(((h3 >> 24u64) & 0xffu64) as u8);
+    out.push(((h3 >> 16u64) & 0xffu64) as u8);
+    out.push(((h3 >> 8u64) & 0xffu64) as u8);
+    out.push((h3 & 0xffu64) as u8);
+    out.push(((h4 >> 24u64) & 0xffu64) as u8);
+    out.push(((h4 >> 16u64) & 0xffu64) as u8);
+    out.push(((h4 >> 8u64) & 0xffu64) as u8);
+    out.push((h4 & 0xffu64) as u8);
+    return out;
+}
+
+// ---------- Hash layer ----------
+// The hash is selected by Go crypto.Hash id (crypto.sla
+// consts). Only SHA-1 / SHA-256 / SHA-512 are supported;
+// every other id is rejected by the public fns before
+// this layer is reached, so __go_hkdf_hash's fall-through
+// is the SHA-512 case by construction.
+
+fn __go_hkdf_supported(hash_id: i64) -> bool {
+    if hash_id == GO_CRYPTO_SHA1 {
+        return true;
+    };
+    if hash_id == GO_CRYPTO_SHA256 {
+        return true;
+    };
+    if hash_id == GO_CRYPTO_SHA512 {
+        return true;
+    };
+    return false;
+}
+
+fn __go_hkdf_hash_size(hash_id: i64) -> i64 {
+    if hash_id == GO_CRYPTO_SHA1 {
+        return 20;
+    };
+    if hash_id == GO_CRYPTO_SHA256 {
+        return 32;
+    };
+    if hash_id == GO_CRYPTO_SHA512 {
+        return 64;
+    };
+    return -1;
+}
+
+fn __go_hkdf_block_size(hash_id: i64) -> i64 {
+    if hash_id == GO_CRYPTO_SHA512 {
+        return 128;
+    };
+    return 64;
+}
+
+fn __go_hkdf_hash(hash_id: i64, msg: &Vec<u8>) -> Vec<u8> {
+    let out = Vec::new();
+    if hash_id == GO_CRYPTO_SHA1 {
+        out = __go_hkdf_sha1(msg);
+    } else {
+        if hash_id == GO_CRYPTO_SHA256 {
+            out = __go_ecdsa_sha256(msg);
+        } else {
+            out = __go_ed25519_sha512(msg);
+        };
+    };
+    return out;
+}
+
+// ---------- HMAC (RFC 2104) ----------
+// Generic over the hash layer, in the ecdsa HMAC-SHA-256
+// shape: long keys are hashed first, the pads are built
+// from the key bytes xored with 0x36 / 0x5c.
+
+fn __go_hkdf_hmac(hash_id: i64, key: &Vec<u8>, msg: &Vec<u8>) -> Vec<u8> {
+    let block = __go_hkdf_block_size(hash_id);
+    let kk = __go_dsa_clone_u8(key);
+    if len(kk) > block {
+        let hashed = __go_hkdf_hash(hash_id, &kk);
+        kk = hashed;
+    };
+    let ipad = Vec::new();
+    let opad = Vec::new();
+    let i = 0;
+    while i < block {
+        let kb = 0u64;
+        if i < len(kk) {
+            kb = kk[i] as u64;
+        };
+        ipad.push(((kb ^ 0x36u64) & 0xffu64) as u8);
+        opad.push(((kb ^ 0x5cu64) & 0xffu64) as u8);
+        i = i + 1;
+    }
+    let inner_in = Vec::new();
+    let j = 0;
+    while j < len(ipad) {
+        inner_in.push(ipad[j]);
+        j = j + 1;
+    }
+    let m = 0;
+    while m < len(msg) {
+        inner_in.push(msg[m]);
+        m = m + 1;
+    }
+    let inner = __go_hkdf_hash(hash_id, &inner_in);
+    let outer_in = Vec::new();
+    let q = 0;
+    while q < len(opad) {
+        outer_in.push(opad[q]);
+        q = q + 1;
+    }
+    let t = 0;
+    while t < len(inner) {
+        outer_in.push(inner[t]);
+        t = t + 1;
+    }
+    return __go_hkdf_hash(hash_id, &outer_in);
+}
+
+// ---------- Extract / Expand (RFC 5869 section 2) ----------
+
+fn __go_hkdf_extract_raw(hash_id: i64, secret: &Vec<u8>, salt: &Vec<u8>) -> Vec<u8> {
+    let size = __go_hkdf_hash_size(hash_id);
+    let eff_salt = __go_dsa_clone_u8(salt);
+    if len(eff_salt) == 0 {
+        let z = 0;
+        while z < size {
+            eff_salt.push(0u8);
+            z = z + 1;
+        }
+    };
+    return __go_hkdf_hmac(hash_id, &eff_salt, secret);
+}
+
+fn __go_hkdf_expand_raw(hash_id: i64, prk: &Vec<u8>, info: &Vec<u8>, key_len: i64) -> Vec<u8> {
+    let out = Vec::new();
+    let prev = Vec::new();
+    let counter = 1;
+    while len(out) < key_len {
+        let block_in = Vec::new();
+        let i = 0;
+        while i < len(prev) {
+            block_in.push(prev[i]);
+            i = i + 1;
+        }
+        let j = 0;
+        while j < len(info) {
+            block_in.push(info[j]);
+            j = j + 1;
+        }
+        block_in.push(counter as u8);
+        let t = __go_hkdf_hmac(hash_id, prk, &block_in);
+        prev = t;
+        let remain = key_len - len(out);
+        let take = len(prev);
+        if take > remain {
+            take = remain;
+        };
+        let k = 0;
+        while k < take {
+            out.push(prev[k]);
+            k = k + 1;
+        }
+        counter = counter + 1;
+    }
+    return out;
+}
+
+// ---------- Public API (Go crypto/hkdf) ----------
+
+// Extract (hkdf.go): PRK = HMAC-Hash(salt, IKM). An
+// empty salt means HashLen zero bytes, exactly as Go
+// does (hkdf.go: salt == nil -> zeros).
+
+fn go_crypto_hkdf_extract(hash_id: i64, secret: &Vec<u8>, salt: &Vec<u8>) -> GosHkdfBytesResult {
+    if !__go_hkdf_supported(hash_id) {
+        return GosHkdfBytesResult { out: Vec::new(), err: __go_hkdf_err_unsupported_hash() };
+    };
+    let prk = __go_hkdf_extract_raw(hash_id, secret, salt);
+    return GosHkdfBytesResult { out: prk, err: go_errors_nil() };
+}
+
+// Expand (hkdf.go): OKM = T(1) || T(2) || ... truncated
+// to key_len bytes, T(i) = HMAC-Hash(PRK, T(i-1) || info
+// || i). A key_len longer than 255 * HashLen returns
+// error 900244; a negative key_len returns error 900246
+// (Go panics there instead). A zero key_len returns an
+// empty slice with no error.
+
+fn go_crypto_hkdf_expand(hash_id: i64, prk: &Vec<u8>, info: &Vec<u8>, key_len: i64) -> GosHkdfBytesResult {
+    if !__go_hkdf_supported(hash_id) {
+        return GosHkdfBytesResult { out: Vec::new(), err: __go_hkdf_err_unsupported_hash() };
+    };
+    if key_len < 0 {
+        return GosHkdfBytesResult { out: Vec::new(), err: __go_hkdf_err_negative_length() };
+    };
+    let size = __go_hkdf_hash_size(hash_id);
+    if key_len > size * 255 {
+        return GosHkdfBytesResult { out: Vec::new(), err: __go_hkdf_err_too_large() };
+    };
+    let out = __go_hkdf_expand_raw(hash_id, prk, info, key_len);
+    return GosHkdfBytesResult { out: out, err: go_errors_nil() };
+}
+
+// Key (hkdf.go): Extract then Expand in one call.
+
+fn go_crypto_hkdf_key(hash_id: i64, secret: &Vec<u8>, salt: &Vec<u8>, info: &Vec<u8>, key_len: i64) -> GosHkdfBytesResult {
+    if !__go_hkdf_supported(hash_id) {
+        return GosHkdfBytesResult { out: Vec::new(), err: __go_hkdf_err_unsupported_hash() };
+    };
+    if key_len < 0 {
+        return GosHkdfBytesResult { out: Vec::new(), err: __go_hkdf_err_negative_length() };
+    };
+    let size = __go_hkdf_hash_size(hash_id);
+    if key_len > size * 255 {
+        return GosHkdfBytesResult { out: Vec::new(), err: __go_hkdf_err_too_large() };
+    };
+    let prk = __go_hkdf_extract_raw(hash_id, secret, salt);
+    let out = __go_hkdf_expand_raw(hash_id, &prk, info, key_len);
+    return GosHkdfBytesResult { out: out, err: go_errors_nil() };
+}
+
+// ---------- Demos (Go oracle values, gohkdf-mimic.out) ----------
+
+fn __go_hkdf_demo_key_eq(hash_id: i64, secret: &Vec<u8>, salt: &Vec<u8>, info: &Vec<u8>, key_len: i64, expected: &Vec<u8>) -> bool {
+    let res = go_crypto_hkdf_key(hash_id, secret, salt, info, key_len);
+    if res.err != go_errors_nil() {
+        return false;
+    };
+    let got = __go_dsa_clone_u8(&res.out);
+    let exp = __go_dsa_clone_u8(expected);
+    return go_bytes_equal(got, exp);
+}
+
+fn __go_hkdf_demo_extract_eq(hash_id: i64, secret: &Vec<u8>, salt: &Vec<u8>, expected: &Vec<u8>) -> bool {
+    let res = go_crypto_hkdf_extract(hash_id, secret, salt);
+    if res.err != go_errors_nil() {
+        return false;
+    };
+    let got = __go_dsa_clone_u8(&res.out);
+    let exp = __go_dsa_clone_u8(expected);
+    return go_bytes_equal(got, exp);
+}
+
+fn __go_hkdf_demo_expand_eq(hash_id: i64, prk: &Vec<u8>, info: &Vec<u8>, key_len: i64, expected: &Vec<u8>) -> bool {
+    let res = go_crypto_hkdf_expand(hash_id, prk, info, key_len);
+    if res.err != go_errors_nil() {
+        return false;
+    };
+    let got = __go_dsa_clone_u8(&res.out);
+    let exp = __go_dsa_clone_u8(expected);
+    return go_bytes_equal(got, exp);
+}
+
+// RFC 5869 test cases 1-3 (SHA-256): case 1 via all
+// three fns (Extract PRK, Expand OKM, Key OKM), case 2
+// via Key (82 bytes), case 3 via Extract + Key with
+// empty salt and empty info.
+
+fn go_crypto_hkdf_demo_rfc256() -> bool {
+    let ikm1 = __go_hkdf_vec_ikm1();
+    let salt1 = __go_hkdf_vec_salt1();
+    let info1 = __go_hkdf_vec_info1();
+    let prk1 = __go_hkdf_vec_prk1_sha256();
+    let out1 = __go_hkdf_vec_out1_sha256();
+    if !__go_hkdf_demo_extract_eq(GO_CRYPTO_SHA256, &ikm1, &salt1, &prk1) {
+        return false;
+    };
+    if !__go_hkdf_demo_expand_eq(GO_CRYPTO_SHA256, &prk1, &info1, 42, &out1) {
+        return false;
+    };
+    if !__go_hkdf_demo_key_eq(GO_CRYPTO_SHA256, &ikm1, &salt1, &info1, 42, &out1) {
+        return false;
+    };
+    let ikm2 = __go_hkdf_vec_ikm2();
+    let salt2 = __go_hkdf_vec_salt2();
+    let info2 = __go_hkdf_vec_info2();
+    let prk2 = __go_hkdf_vec_prk2_sha256();
+    let out2 = __go_hkdf_vec_out2_sha256();
+    if !__go_hkdf_demo_extract_eq(GO_CRYPTO_SHA256, &ikm2, &salt2, &prk2) {
+        return false;
+    };
+    if !__go_hkdf_demo_expand_eq(GO_CRYPTO_SHA256, &prk2, &info2, 82, &out2) {
+        return false;
+    };
+    if !__go_hkdf_demo_key_eq(GO_CRYPTO_SHA256, &ikm2, &salt2, &info2, 82, &out2) {
+        return false;
+    };
+    let empty = Vec::new();
+    let empty2 = Vec::new();
+    let prk3 = __go_hkdf_vec_prk3_sha256();
+    let out3 = __go_hkdf_vec_out3_sha256();
+    if !__go_hkdf_demo_extract_eq(GO_CRYPTO_SHA256, &ikm1, &empty, &prk3) {
+        return false;
+    };
+    if !__go_hkdf_demo_key_eq(GO_CRYPTO_SHA256, &ikm1, &empty, &empty2, 42, &out3) {
+        return false;
+    };
+    return true;
+}
+
+// RFC 5869 test cases 4-7 (SHA-1): case 4 via Key
+// (42 bytes), case 5 via Key (82 bytes), case 6 via Key
+// with empty salt and info, case 7 via Key with empty
+// salt and info (Go's nil salt and nil info behave
+// exactly like empty ones, confirmed by the mimic).
+
+fn go_crypto_hkdf_demo_rfc1() -> bool {
+    let ikm4 = __go_hkdf_vec_ikm4();
+    let salt1 = __go_hkdf_vec_salt1();
+    let info1 = __go_hkdf_vec_info1();
+    let prk4 = __go_hkdf_vec_prk4_sha1();
+    let out4 = __go_hkdf_vec_out4_sha1();
+    if !__go_hkdf_demo_extract_eq(GO_CRYPTO_SHA1, &ikm4, &salt1, &prk4) {
+        return false;
+    };
+    if !__go_hkdf_demo_key_eq(GO_CRYPTO_SHA1, &ikm4, &salt1, &info1, 42, &out4) {
+        return false;
+    };
+    let ikm2 = __go_hkdf_vec_ikm2();
+    let salt2 = __go_hkdf_vec_salt2();
+    let info2 = __go_hkdf_vec_info2();
+    let prk5 = __go_hkdf_vec_prk5_sha1();
+    let out5 = __go_hkdf_vec_out5_sha1();
+    if !__go_hkdf_demo_extract_eq(GO_CRYPTO_SHA1, &ikm2, &salt2, &prk5) {
+        return false;
+    };
+    if !__go_hkdf_demo_key_eq(GO_CRYPTO_SHA1, &ikm2, &salt2, &info2, 82, &out5) {
+        return false;
+    };
+    let ikm1 = __go_hkdf_vec_ikm1();
+    let empty = Vec::new();
+    let empty2 = Vec::new();
+    let prk6 = __go_hkdf_vec_prk6_sha1();
+    let out6 = __go_hkdf_vec_out6_sha1();
+    if !__go_hkdf_demo_extract_eq(GO_CRYPTO_SHA1, &ikm1, &empty, &prk6) {
+        return false;
+    };
+    if !__go_hkdf_demo_key_eq(GO_CRYPTO_SHA1, &ikm1, &empty, &empty2, 42, &out6) {
+        return false;
+    };
+    let ikm7 = __go_hkdf_vec_ikm7();
+    let prk7 = __go_hkdf_vec_prk7_sha1();
+    let out7 = __go_hkdf_vec_out7_sha1();
+    if !__go_hkdf_demo_extract_eq(GO_CRYPTO_SHA1, &ikm7, &empty, &prk7) {
+        return false;
+    };
+    if !__go_hkdf_demo_key_eq(GO_CRYPTO_SHA1, &ikm7, &empty, &empty2, 42, &out7) {
+        return false;
+    };
+    return true;
+}
+
+// SHA-512 X-vectors (not in RFC 5869; the mimic
+// computed them from Go's hkdf_test.go X-cases): Key
+// with 42 and 82 output bytes.
+
+fn go_crypto_hkdf_demo_sha512() -> bool {
+    let ikm1 = __go_hkdf_vec_ikm1();
+    let salt1 = __go_hkdf_vec_salt1();
+    let info1 = __go_hkdf_vec_info1();
+    let prk512 = __go_hkdf_vec_prk_sha512();
+    let out512 = __go_hkdf_vec_out_sha512();
+    if !__go_hkdf_demo_extract_eq(GO_CRYPTO_SHA512, &ikm1, &salt1, &prk512) {
+        return false;
+    };
+    if !__go_hkdf_demo_key_eq(GO_CRYPTO_SHA512, &ikm1, &salt1, &info1, 42, &out512) {
+        return false;
+    };
+    let ikm2 = __go_hkdf_vec_ikm2();
+    let salt2 = __go_hkdf_vec_salt2();
+    let info2 = __go_hkdf_vec_info2();
+    let prk51282 = __go_hkdf_vec_prk_sha512_82();
+    let out51282 = __go_hkdf_vec_out_sha512_82();
+    if !__go_hkdf_demo_extract_eq(GO_CRYPTO_SHA512, &ikm2, &salt2, &prk51282) {
+        return false;
+    };
+    if !__go_hkdf_demo_key_eq(GO_CRYPTO_SHA512, &ikm2, &salt2, &info2, 82, &out51282) {
+        return false;
+    };
+    return true;
+}
+
+// Limits (Go's hkdf.go): 255 * HashLen is the largest
+// legal request (SHA-1 5100, SHA-256 8160); one byte more
+// errors 900244. A zero length is legal on both Key and
+// Expand. Extract with an empty secret gives the recorded
+// PRK (Go's hkdf_test.go empty-secret case).
+
+fn go_crypto_hkdf_demo_limits() -> bool {
+    let ikm2 = __go_hkdf_vec_ikm2();
+    let salt2 = __go_hkdf_vec_salt2();
+    let info2 = __go_hkdf_vec_info2();
+    let ok1 = go_crypto_hkdf_key(GO_CRYPTO_SHA1, &ikm2, &salt2, &info2, 5100);
+    if ok1.err != go_errors_nil() {
+        return false;
+    };
+    let got1 = __go_dsa_clone_u8(&ok1.out);
+    if len(got1) != 5100 {
+        return false;
+    };
+    let bad1 = go_crypto_hkdf_key(GO_CRYPTO_SHA1, &ikm2, &salt2, &info2, 5101);
+    if go_errors_target_id(bad1.err) != GO_HKDF_ERR_TOO_LARGE {
+        return false;
+    };
+    let ok2 = go_crypto_hkdf_key(GO_CRYPTO_SHA256, &ikm2, &salt2, &info2, 8160);
+    if ok2.err != go_errors_nil() {
+        return false;
+    };
+    let got2 = __go_dsa_clone_u8(&ok2.out);
+    if len(got2) != 8160 {
+        return false;
+    };
+    let bad2 = go_crypto_hkdf_key(GO_CRYPTO_SHA256, &ikm2, &salt2, &info2, 8161);
+    if go_errors_target_id(bad2.err) != GO_HKDF_ERR_TOO_LARGE {
+        return false;
+    };
+    let ikm1 = __go_hkdf_vec_ikm1();
+    let salt1 = __go_hkdf_vec_salt1();
+    let info1 = __go_hkdf_vec_info1();
+    let zero = go_crypto_hkdf_key(GO_CRYPTO_SHA256, &ikm1, &salt1, &info1, 0);
+    if zero.err != go_errors_nil() {
+        return false;
+    };
+    let gotz = __go_dsa_clone_u8(&zero.out);
+    if len(gotz) != 0 {
+        return false;
+    };
+    let prk1 = __go_hkdf_vec_prk1_sha256();
+    let zeroe = go_crypto_hkdf_expand(GO_CRYPTO_SHA256, &prk1, &info1, 0);
+    if zeroe.err != go_errors_nil() {
+        return false;
+    };
+    let gotze = __go_dsa_clone_u8(&zeroe.out);
+    if len(gotze) != 0 {
+        return false;
+    };
+    let empty = Vec::new();
+    let empty2 = Vec::new();
+    let prke = __go_hkdf_vec_prk_empty_secret();
+    if !__go_hkdf_demo_extract_eq(GO_CRYPTO_SHA256, &empty, &empty2, &prke) {
+        return false;
+    };
+    return true;
+}
+
+// Errors: an unsupported hash id (999) errors 900245
+// on all three public fns; a negative key length errors
+// 900246 on Expand and on Key (Go panics there instead).
+
+fn go_crypto_hkdf_demo_errors() -> bool {
+    let ikm1 = __go_hkdf_vec_ikm1();
+    let salt1 = __go_hkdf_vec_salt1();
+    let info1 = __go_hkdf_vec_info1();
+    let prk1 = __go_hkdf_vec_prk1_sha256();
+    let badhash = 999;
+    let e1 = go_crypto_hkdf_extract(badhash, &ikm1, &salt1);
+    if go_errors_target_id(e1.err) != GO_HKDF_ERR_UNSUPPORTED_HASH {
+        return false;
+    };
+    let e2 = go_crypto_hkdf_expand(badhash, &prk1, &info1, 42);
+    if go_errors_target_id(e2.err) != GO_HKDF_ERR_UNSUPPORTED_HASH {
+        return false;
+    };
+    let e3 = go_crypto_hkdf_key(badhash, &ikm1, &salt1, &info1, 42);
+    if go_errors_target_id(e3.err) != GO_HKDF_ERR_UNSUPPORTED_HASH {
+        return false;
+    };
+    let n1 = go_crypto_hkdf_expand(GO_CRYPTO_SHA256, &prk1, &info1, -1);
+    if go_errors_target_id(n1.err) != GO_HKDF_ERR_NEGATIVE_LENGTH {
+        return false;
+    };
+    let n2 = go_crypto_hkdf_key(GO_CRYPTO_SHA256, &ikm1, &salt1, &info1, -1);
+    if go_errors_target_id(n2.err) != GO_HKDF_ERR_NEGATIVE_LENGTH {
+        return false;
+    };
+    return true;
+}
+// ---- Generated by hkdf_model.py (do not hand-edit) ----
+// Demo vectors from gohkdf-mimic.out (Go 1.27.2):
+// RFC 5869 test cases 1-7 (SHA-256 x3, SHA-1 x4), the
+// SHA-512 X-vectors, and the empty-secret PRK.
+
+fn __go_hkdf_vec_ikm1() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x0bu8); v.push(0x0bu8); v.push(0x0bu8); v.push(0x0bu8); v.push(0x0bu8); v.push(0x0bu8); v.push(0x0bu8); v.push(0x0bu8);
+    v.push(0x0bu8); v.push(0x0bu8); v.push(0x0bu8); v.push(0x0bu8); v.push(0x0bu8); v.push(0x0bu8); v.push(0x0bu8); v.push(0x0bu8);
+    v.push(0x0bu8); v.push(0x0bu8); v.push(0x0bu8); v.push(0x0bu8); v.push(0x0bu8); v.push(0x0bu8);
+    return v;
+}
+
+fn __go_hkdf_vec_salt1() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x00u8); v.push(0x01u8); v.push(0x02u8); v.push(0x03u8); v.push(0x04u8); v.push(0x05u8); v.push(0x06u8); v.push(0x07u8);
+    v.push(0x08u8); v.push(0x09u8); v.push(0x0au8); v.push(0x0bu8); v.push(0x0cu8);
+    return v;
+}
+
+fn __go_hkdf_vec_info1() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0xf0u8); v.push(0xf1u8); v.push(0xf2u8); v.push(0xf3u8); v.push(0xf4u8); v.push(0xf5u8); v.push(0xf6u8); v.push(0xf7u8);
+    v.push(0xf8u8); v.push(0xf9u8);
+    return v;
+}
+
+fn __go_hkdf_vec_prk1_sha256() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x07u8); v.push(0x77u8); v.push(0x09u8); v.push(0x36u8); v.push(0x2cu8); v.push(0x2eu8); v.push(0x32u8); v.push(0xdfu8);
+    v.push(0x0du8); v.push(0xdcu8); v.push(0x3fu8); v.push(0x0du8); v.push(0xc4u8); v.push(0x7bu8); v.push(0xbau8); v.push(0x63u8);
+    v.push(0x90u8); v.push(0xb6u8); v.push(0xc7u8); v.push(0x3bu8); v.push(0xb5u8); v.push(0x0fu8); v.push(0x9cu8); v.push(0x31u8);
+    v.push(0x22u8); v.push(0xecu8); v.push(0x84u8); v.push(0x4au8); v.push(0xd7u8); v.push(0xc2u8); v.push(0xb3u8); v.push(0xe5u8);
+    return v;
+}
+
+fn __go_hkdf_vec_out1_sha256() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x3cu8); v.push(0xb2u8); v.push(0x5fu8); v.push(0x25u8); v.push(0xfau8); v.push(0xacu8); v.push(0xd5u8); v.push(0x7au8);
+    v.push(0x90u8); v.push(0x43u8); v.push(0x4fu8); v.push(0x64u8); v.push(0xd0u8); v.push(0x36u8); v.push(0x2fu8); v.push(0x2au8);
+    v.push(0x2du8); v.push(0x2du8); v.push(0x0au8); v.push(0x90u8); v.push(0xcfu8); v.push(0x1au8); v.push(0x5au8); v.push(0x4cu8);
+    v.push(0x5du8); v.push(0xb0u8); v.push(0x2du8); v.push(0x56u8); v.push(0xecu8); v.push(0xc4u8); v.push(0xc5u8); v.push(0xbfu8);
+    v.push(0x34u8); v.push(0x00u8); v.push(0x72u8); v.push(0x08u8); v.push(0xd5u8); v.push(0xb8u8); v.push(0x87u8); v.push(0x18u8);
+    v.push(0x58u8); v.push(0x65u8);
+    return v;
+}
+
+fn __go_hkdf_vec_ikm2() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x00u8); v.push(0x01u8); v.push(0x02u8); v.push(0x03u8); v.push(0x04u8); v.push(0x05u8); v.push(0x06u8); v.push(0x07u8);
+    v.push(0x08u8); v.push(0x09u8); v.push(0x0au8); v.push(0x0bu8); v.push(0x0cu8); v.push(0x0du8); v.push(0x0eu8); v.push(0x0fu8);
+    v.push(0x10u8); v.push(0x11u8); v.push(0x12u8); v.push(0x13u8); v.push(0x14u8); v.push(0x15u8); v.push(0x16u8); v.push(0x17u8);
+    v.push(0x18u8); v.push(0x19u8); v.push(0x1au8); v.push(0x1bu8); v.push(0x1cu8); v.push(0x1du8); v.push(0x1eu8); v.push(0x1fu8);
+    v.push(0x20u8); v.push(0x21u8); v.push(0x22u8); v.push(0x23u8); v.push(0x24u8); v.push(0x25u8); v.push(0x26u8); v.push(0x27u8);
+    v.push(0x28u8); v.push(0x29u8); v.push(0x2au8); v.push(0x2bu8); v.push(0x2cu8); v.push(0x2du8); v.push(0x2eu8); v.push(0x2fu8);
+    v.push(0x30u8); v.push(0x31u8); v.push(0x32u8); v.push(0x33u8); v.push(0x34u8); v.push(0x35u8); v.push(0x36u8); v.push(0x37u8);
+    v.push(0x38u8); v.push(0x39u8); v.push(0x3au8); v.push(0x3bu8); v.push(0x3cu8); v.push(0x3du8); v.push(0x3eu8); v.push(0x3fu8);
+    v.push(0x40u8); v.push(0x41u8); v.push(0x42u8); v.push(0x43u8); v.push(0x44u8); v.push(0x45u8); v.push(0x46u8); v.push(0x47u8);
+    v.push(0x48u8); v.push(0x49u8); v.push(0x4au8); v.push(0x4bu8); v.push(0x4cu8); v.push(0x4du8); v.push(0x4eu8); v.push(0x4fu8);
+    return v;
+}
+
+fn __go_hkdf_vec_salt2() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x60u8); v.push(0x61u8); v.push(0x62u8); v.push(0x63u8); v.push(0x64u8); v.push(0x65u8); v.push(0x66u8); v.push(0x67u8);
+    v.push(0x68u8); v.push(0x69u8); v.push(0x6au8); v.push(0x6bu8); v.push(0x6cu8); v.push(0x6du8); v.push(0x6eu8); v.push(0x6fu8);
+    v.push(0x70u8); v.push(0x71u8); v.push(0x72u8); v.push(0x73u8); v.push(0x74u8); v.push(0x75u8); v.push(0x76u8); v.push(0x77u8);
+    v.push(0x78u8); v.push(0x79u8); v.push(0x7au8); v.push(0x7bu8); v.push(0x7cu8); v.push(0x7du8); v.push(0x7eu8); v.push(0x7fu8);
+    v.push(0x80u8); v.push(0x81u8); v.push(0x82u8); v.push(0x83u8); v.push(0x84u8); v.push(0x85u8); v.push(0x86u8); v.push(0x87u8);
+    v.push(0x88u8); v.push(0x89u8); v.push(0x8au8); v.push(0x8bu8); v.push(0x8cu8); v.push(0x8du8); v.push(0x8eu8); v.push(0x8fu8);
+    v.push(0x90u8); v.push(0x91u8); v.push(0x92u8); v.push(0x93u8); v.push(0x94u8); v.push(0x95u8); v.push(0x96u8); v.push(0x97u8);
+    v.push(0x98u8); v.push(0x99u8); v.push(0x9au8); v.push(0x9bu8); v.push(0x9cu8); v.push(0x9du8); v.push(0x9eu8); v.push(0x9fu8);
+    v.push(0xa0u8); v.push(0xa1u8); v.push(0xa2u8); v.push(0xa3u8); v.push(0xa4u8); v.push(0xa5u8); v.push(0xa6u8); v.push(0xa7u8);
+    v.push(0xa8u8); v.push(0xa9u8); v.push(0xaau8); v.push(0xabu8); v.push(0xacu8); v.push(0xadu8); v.push(0xaeu8); v.push(0xafu8);
+    return v;
+}
+
+fn __go_hkdf_vec_info2() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0xb0u8); v.push(0xb1u8); v.push(0xb2u8); v.push(0xb3u8); v.push(0xb4u8); v.push(0xb5u8); v.push(0xb6u8); v.push(0xb7u8);
+    v.push(0xb8u8); v.push(0xb9u8); v.push(0xbau8); v.push(0xbbu8); v.push(0xbcu8); v.push(0xbdu8); v.push(0xbeu8); v.push(0xbfu8);
+    v.push(0xc0u8); v.push(0xc1u8); v.push(0xc2u8); v.push(0xc3u8); v.push(0xc4u8); v.push(0xc5u8); v.push(0xc6u8); v.push(0xc7u8);
+    v.push(0xc8u8); v.push(0xc9u8); v.push(0xcau8); v.push(0xcbu8); v.push(0xccu8); v.push(0xcdu8); v.push(0xceu8); v.push(0xcfu8);
+    v.push(0xd0u8); v.push(0xd1u8); v.push(0xd2u8); v.push(0xd3u8); v.push(0xd4u8); v.push(0xd5u8); v.push(0xd6u8); v.push(0xd7u8);
+    v.push(0xd8u8); v.push(0xd9u8); v.push(0xdau8); v.push(0xdbu8); v.push(0xdcu8); v.push(0xddu8); v.push(0xdeu8); v.push(0xdfu8);
+    v.push(0xe0u8); v.push(0xe1u8); v.push(0xe2u8); v.push(0xe3u8); v.push(0xe4u8); v.push(0xe5u8); v.push(0xe6u8); v.push(0xe7u8);
+    v.push(0xe8u8); v.push(0xe9u8); v.push(0xeau8); v.push(0xebu8); v.push(0xecu8); v.push(0xedu8); v.push(0xeeu8); v.push(0xefu8);
+    v.push(0xf0u8); v.push(0xf1u8); v.push(0xf2u8); v.push(0xf3u8); v.push(0xf4u8); v.push(0xf5u8); v.push(0xf6u8); v.push(0xf7u8);
+    v.push(0xf8u8); v.push(0xf9u8); v.push(0xfau8); v.push(0xfbu8); v.push(0xfcu8); v.push(0xfdu8); v.push(0xfeu8); v.push(0xffu8);
+    return v;
+}
+
+fn __go_hkdf_vec_prk2_sha256() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x06u8); v.push(0xa6u8); v.push(0xb8u8); v.push(0x8cu8); v.push(0x58u8); v.push(0x53u8); v.push(0x36u8); v.push(0x1au8);
+    v.push(0x06u8); v.push(0x10u8); v.push(0x4cu8); v.push(0x9cu8); v.push(0xebu8); v.push(0x35u8); v.push(0xb4u8); v.push(0x5cu8);
+    v.push(0xefu8); v.push(0x76u8); v.push(0x00u8); v.push(0x14u8); v.push(0x90u8); v.push(0x46u8); v.push(0x71u8); v.push(0x01u8);
+    v.push(0x4au8); v.push(0x19u8); v.push(0x3fu8); v.push(0x40u8); v.push(0xc1u8); v.push(0x5fu8); v.push(0xc2u8); v.push(0x44u8);
+    return v;
+}
+
+fn __go_hkdf_vec_out2_sha256() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0xb1u8); v.push(0x1eu8); v.push(0x39u8); v.push(0x8du8); v.push(0xc8u8); v.push(0x03u8); v.push(0x27u8); v.push(0xa1u8);
+    v.push(0xc8u8); v.push(0xe7u8); v.push(0xf7u8); v.push(0x8cu8); v.push(0x59u8); v.push(0x6au8); v.push(0x49u8); v.push(0x34u8);
+    v.push(0x4fu8); v.push(0x01u8); v.push(0x2eu8); v.push(0xdau8); v.push(0x2du8); v.push(0x4eu8); v.push(0xfau8); v.push(0xd8u8);
+    v.push(0xa0u8); v.push(0x50u8); v.push(0xccu8); v.push(0x4cu8); v.push(0x19u8); v.push(0xafu8); v.push(0xa9u8); v.push(0x7cu8);
+    v.push(0x59u8); v.push(0x04u8); v.push(0x5au8); v.push(0x99u8); v.push(0xcau8); v.push(0xc7u8); v.push(0x82u8); v.push(0x72u8);
+    v.push(0x71u8); v.push(0xcbu8); v.push(0x41u8); v.push(0xc6u8); v.push(0x5eu8); v.push(0x59u8); v.push(0x0eu8); v.push(0x09u8);
+    v.push(0xdau8); v.push(0x32u8); v.push(0x75u8); v.push(0x60u8); v.push(0x0cu8); v.push(0x2fu8); v.push(0x09u8); v.push(0xb8u8);
+    v.push(0x36u8); v.push(0x77u8); v.push(0x93u8); v.push(0xa9u8); v.push(0xacu8); v.push(0xa3u8); v.push(0xdbu8); v.push(0x71u8);
+    v.push(0xccu8); v.push(0x30u8); v.push(0xc5u8); v.push(0x81u8); v.push(0x79u8); v.push(0xecu8); v.push(0x3eu8); v.push(0x87u8);
+    v.push(0xc1u8); v.push(0x4cu8); v.push(0x01u8); v.push(0xd5u8); v.push(0xc1u8); v.push(0xf3u8); v.push(0x43u8); v.push(0x4fu8);
+    v.push(0x1du8); v.push(0x87u8);
+    return v;
+}
+
+fn __go_hkdf_vec_prk3_sha256() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x19u8); v.push(0xefu8); v.push(0x24u8); v.push(0xa3u8); v.push(0x2cu8); v.push(0x71u8); v.push(0x7bu8); v.push(0x16u8);
+    v.push(0x7fu8); v.push(0x33u8); v.push(0xa9u8); v.push(0x1du8); v.push(0x6fu8); v.push(0x64u8); v.push(0x8bu8); v.push(0xdfu8);
+    v.push(0x96u8); v.push(0x59u8); v.push(0x67u8); v.push(0x76u8); v.push(0xafu8); v.push(0xdbu8); v.push(0x63u8); v.push(0x77u8);
+    v.push(0xacu8); v.push(0x43u8); v.push(0x4cu8); v.push(0x1cu8); v.push(0x29u8); v.push(0x3cu8); v.push(0xcbu8); v.push(0x04u8);
+    return v;
+}
+
+fn __go_hkdf_vec_out3_sha256() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x8du8); v.push(0xa4u8); v.push(0xe7u8); v.push(0x75u8); v.push(0xa5u8); v.push(0x63u8); v.push(0xc1u8); v.push(0x8fu8);
+    v.push(0x71u8); v.push(0x5fu8); v.push(0x80u8); v.push(0x2au8); v.push(0x06u8); v.push(0x3cu8); v.push(0x5au8); v.push(0x31u8);
+    v.push(0xb8u8); v.push(0xa1u8); v.push(0x1fu8); v.push(0x5cu8); v.push(0x5eu8); v.push(0xe1u8); v.push(0x87u8); v.push(0x9eu8);
+    v.push(0xc3u8); v.push(0x45u8); v.push(0x4eu8); v.push(0x5fu8); v.push(0x3cu8); v.push(0x73u8); v.push(0x8du8); v.push(0x2du8);
+    v.push(0x9du8); v.push(0x20u8); v.push(0x13u8); v.push(0x95u8); v.push(0xfau8); v.push(0xa4u8); v.push(0xb6u8); v.push(0x1au8);
+    v.push(0x96u8); v.push(0xc8u8);
+    return v;
+}
+
+fn __go_hkdf_vec_ikm4() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x0bu8); v.push(0x0bu8); v.push(0x0bu8); v.push(0x0bu8); v.push(0x0bu8); v.push(0x0bu8); v.push(0x0bu8); v.push(0x0bu8);
+    v.push(0x0bu8); v.push(0x0bu8); v.push(0x0bu8);
+    return v;
+}
+
+fn __go_hkdf_vec_prk4_sha1() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x9bu8); v.push(0x6cu8); v.push(0x18u8); v.push(0xc4u8); v.push(0x32u8); v.push(0xa7u8); v.push(0xbfu8); v.push(0x8fu8);
+    v.push(0x0eu8); v.push(0x71u8); v.push(0xc8u8); v.push(0xebu8); v.push(0x88u8); v.push(0xf4u8); v.push(0xb3u8); v.push(0x0bu8);
+    v.push(0xaau8); v.push(0x2bu8); v.push(0xa2u8); v.push(0x43u8);
+    return v;
+}
+
+fn __go_hkdf_vec_out4_sha1() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x08u8); v.push(0x5au8); v.push(0x01u8); v.push(0xeau8); v.push(0x1bu8); v.push(0x10u8); v.push(0xf3u8); v.push(0x69u8);
+    v.push(0x33u8); v.push(0x06u8); v.push(0x8bu8); v.push(0x56u8); v.push(0xefu8); v.push(0xa5u8); v.push(0xadu8); v.push(0x81u8);
+    v.push(0xa4u8); v.push(0xf1u8); v.push(0x4bu8); v.push(0x82u8); v.push(0x2fu8); v.push(0x5bu8); v.push(0x09u8); v.push(0x15u8);
+    v.push(0x68u8); v.push(0xa9u8); v.push(0xcdu8); v.push(0xd4u8); v.push(0xf1u8); v.push(0x55u8); v.push(0xfdu8); v.push(0xa2u8);
+    v.push(0xc2u8); v.push(0x2eu8); v.push(0x42u8); v.push(0x24u8); v.push(0x78u8); v.push(0xd3u8); v.push(0x05u8); v.push(0xf3u8);
+    v.push(0xf8u8); v.push(0x96u8);
+    return v;
+}
+
+fn __go_hkdf_vec_prk5_sha1() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x8au8); v.push(0xdau8); v.push(0xe0u8); v.push(0x9au8); v.push(0x2au8); v.push(0x30u8); v.push(0x70u8); v.push(0x59u8);
+    v.push(0x47u8); v.push(0x8du8); v.push(0x30u8); v.push(0x9bu8); v.push(0x26u8); v.push(0xc4u8); v.push(0x11u8); v.push(0x5au8);
+    v.push(0x22u8); v.push(0x4cu8); v.push(0xfau8); v.push(0xf6u8);
+    return v;
+}
+
+fn __go_hkdf_vec_out5_sha1() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x0bu8); v.push(0xd7u8); v.push(0x70u8); v.push(0xa7u8); v.push(0x4du8); v.push(0x11u8); v.push(0x60u8); v.push(0xf7u8);
+    v.push(0xc9u8); v.push(0xf1u8); v.push(0x2cu8); v.push(0xd5u8); v.push(0x91u8); v.push(0x2au8); v.push(0x06u8); v.push(0xebu8);
+    v.push(0xffu8); v.push(0x6au8); v.push(0xdcu8); v.push(0xaeu8); v.push(0x89u8); v.push(0x9du8); v.push(0x92u8); v.push(0x19u8);
+    v.push(0x1fu8); v.push(0xe4u8); v.push(0x30u8); v.push(0x56u8); v.push(0x73u8); v.push(0xbau8); v.push(0x2fu8); v.push(0xfeu8);
+    v.push(0x8fu8); v.push(0xa3u8); v.push(0xf1u8); v.push(0xa4u8); v.push(0xe5u8); v.push(0xadu8); v.push(0x79u8); v.push(0xf3u8);
+    v.push(0xf3u8); v.push(0x34u8); v.push(0xb3u8); v.push(0xb2u8); v.push(0x02u8); v.push(0xb2u8); v.push(0x17u8); v.push(0x3cu8);
+    v.push(0x48u8); v.push(0x6eu8); v.push(0xa3u8); v.push(0x7cu8); v.push(0xe3u8); v.push(0xd3u8); v.push(0x97u8); v.push(0xedu8);
+    v.push(0x03u8); v.push(0x4cu8); v.push(0x7fu8); v.push(0x9du8); v.push(0xfeu8); v.push(0xb1u8); v.push(0x5cu8); v.push(0x5eu8);
+    v.push(0x92u8); v.push(0x73u8); v.push(0x36u8); v.push(0xd0u8); v.push(0x44u8); v.push(0x1fu8); v.push(0x4cu8); v.push(0x43u8);
+    v.push(0x00u8); v.push(0xe2u8); v.push(0xcfu8); v.push(0xf0u8); v.push(0xd0u8); v.push(0x90u8); v.push(0x0bu8); v.push(0x52u8);
+    v.push(0xd3u8); v.push(0xb4u8);
+    return v;
+}
+
+fn __go_hkdf_vec_prk6_sha1() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0xdau8); v.push(0x8cu8); v.push(0x8au8); v.push(0x73u8); v.push(0xc7u8); v.push(0xfau8); v.push(0x77u8); v.push(0x28u8);
+    v.push(0x8eu8); v.push(0xc6u8); v.push(0xf5u8); v.push(0xe7u8); v.push(0xc2u8); v.push(0x97u8); v.push(0x78u8); v.push(0x6au8);
+    v.push(0xa0u8); v.push(0xd3u8); v.push(0x2du8); v.push(0x01u8);
+    return v;
+}
+
+fn __go_hkdf_vec_out6_sha1() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x0au8); v.push(0xc1u8); v.push(0xafu8); v.push(0x70u8); v.push(0x02u8); v.push(0xb3u8); v.push(0xd7u8); v.push(0x61u8);
+    v.push(0xd1u8); v.push(0xe5u8); v.push(0x52u8); v.push(0x98u8); v.push(0xdau8); v.push(0x9du8); v.push(0x05u8); v.push(0x06u8);
+    v.push(0xb9u8); v.push(0xaeu8); v.push(0x52u8); v.push(0x05u8); v.push(0x72u8); v.push(0x20u8); v.push(0xa3u8); v.push(0x06u8);
+    v.push(0xe0u8); v.push(0x7bu8); v.push(0x6bu8); v.push(0x87u8); v.push(0xe8u8); v.push(0xdfu8); v.push(0x21u8); v.push(0xd0u8);
+    v.push(0xeau8); v.push(0x00u8); v.push(0x03u8); v.push(0x3du8); v.push(0xe0u8); v.push(0x39u8); v.push(0x84u8); v.push(0xd3u8);
+    v.push(0x49u8); v.push(0x18u8);
+    return v;
+}
+
+fn __go_hkdf_vec_ikm7() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x0cu8); v.push(0x0cu8); v.push(0x0cu8); v.push(0x0cu8); v.push(0x0cu8); v.push(0x0cu8); v.push(0x0cu8); v.push(0x0cu8);
+    v.push(0x0cu8); v.push(0x0cu8); v.push(0x0cu8); v.push(0x0cu8); v.push(0x0cu8); v.push(0x0cu8); v.push(0x0cu8); v.push(0x0cu8);
+    v.push(0x0cu8); v.push(0x0cu8); v.push(0x0cu8); v.push(0x0cu8); v.push(0x0cu8); v.push(0x0cu8);
+    return v;
+}
+
+fn __go_hkdf_vec_prk7_sha1() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x2au8); v.push(0xdcu8); v.push(0xcau8); v.push(0xdau8); v.push(0x18u8); v.push(0x77u8); v.push(0x9eu8); v.push(0x7cu8);
+    v.push(0x20u8); v.push(0x77u8); v.push(0xadu8); v.push(0x2eu8); v.push(0xb1u8); v.push(0x9du8); v.push(0x3fu8); v.push(0x3eu8);
+    v.push(0x73u8); v.push(0x13u8); v.push(0x85u8); v.push(0xddu8);
+    return v;
+}
+
+fn __go_hkdf_vec_out7_sha1() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x2cu8); v.push(0x91u8); v.push(0x11u8); v.push(0x72u8); v.push(0x04u8); v.push(0xd7u8); v.push(0x45u8); v.push(0xf3u8);
+    v.push(0x50u8); v.push(0x0du8); v.push(0x63u8); v.push(0x6au8); v.push(0x62u8); v.push(0xf6u8); v.push(0x4fu8); v.push(0x0au8);
+    v.push(0xb3u8); v.push(0xbau8); v.push(0xe5u8); v.push(0x48u8); v.push(0xaau8); v.push(0x53u8); v.push(0xd4u8); v.push(0x23u8);
+    v.push(0xb0u8); v.push(0xd1u8); v.push(0xf2u8); v.push(0x7eu8); v.push(0xbbu8); v.push(0xa6u8); v.push(0xf5u8); v.push(0xe5u8);
+    v.push(0x67u8); v.push(0x3au8); v.push(0x08u8); v.push(0x1du8); v.push(0x70u8); v.push(0xccu8); v.push(0xe7u8); v.push(0xacu8);
+    v.push(0xfcu8); v.push(0x48u8);
+    return v;
+}
+
+fn __go_hkdf_vec_prk_sha512() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x66u8); v.push(0x57u8); v.push(0x99u8); v.push(0x82u8); v.push(0x37u8); v.push(0x37u8); v.push(0xdeu8); v.push(0xd0u8);
+    v.push(0x4au8); v.push(0x88u8); v.push(0xe4u8); v.push(0x7eu8); v.push(0x54u8); v.push(0xa5u8); v.push(0x89u8); v.push(0x0bu8);
+    v.push(0xb2u8); v.push(0xc3u8); v.push(0xd2u8); v.push(0x47u8); v.push(0xc7u8); v.push(0xa4u8); v.push(0x25u8); v.push(0x4au8);
+    v.push(0x8eu8); v.push(0x61u8); v.push(0x35u8); v.push(0x07u8); v.push(0x23u8); v.push(0x59u8); v.push(0x0au8); v.push(0x26u8);
+    v.push(0xc3u8); v.push(0x62u8); v.push(0x38u8); v.push(0x12u8); v.push(0x7du8); v.push(0x86u8); v.push(0x61u8); v.push(0xb8u8);
+    v.push(0x8cu8); v.push(0xf8u8); v.push(0x0eu8); v.push(0xf8u8); v.push(0x02u8); v.push(0xd5u8); v.push(0x7eu8); v.push(0x2fu8);
+    v.push(0x7cu8); v.push(0xebu8); v.push(0xcfu8); v.push(0x1eu8); v.push(0x00u8); v.push(0xe0u8); v.push(0x83u8); v.push(0x84u8);
+    v.push(0x8bu8); v.push(0xe1u8); v.push(0x99u8); v.push(0x29u8); v.push(0xc6u8); v.push(0x1bu8); v.push(0x42u8); v.push(0x37u8);
+    return v;
+}
+
+fn __go_hkdf_vec_out_sha512() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x83u8); v.push(0x23u8); v.push(0x90u8); v.push(0x08u8); v.push(0x6cu8); v.push(0xdau8); v.push(0x71u8); v.push(0xfbu8);
+    v.push(0x47u8); v.push(0x62u8); v.push(0x5bu8); v.push(0xb5u8); v.push(0xceu8); v.push(0xb1u8); v.push(0x68u8); v.push(0xe4u8);
+    v.push(0xc8u8); v.push(0xe2u8); v.push(0x6au8); v.push(0x1au8); v.push(0x16u8); v.push(0xedu8); v.push(0x34u8); v.push(0xd9u8);
+    v.push(0xfcu8); v.push(0x7fu8); v.push(0xe9u8); v.push(0x2cu8); v.push(0x14u8); v.push(0x81u8); v.push(0x57u8); v.push(0x93u8);
+    v.push(0x38u8); v.push(0xdau8); v.push(0x36u8); v.push(0x2cu8); v.push(0xb8u8); v.push(0xd9u8); v.push(0xf9u8); v.push(0x25u8);
+    v.push(0xd7u8); v.push(0xcbu8);
+    return v;
+}
+
+fn __go_hkdf_vec_prk_sha512_82() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x35u8); v.push(0x67u8); v.push(0x25u8); v.push(0x42u8); v.push(0x90u8); v.push(0x7du8); v.push(0x4eu8); v.push(0x14u8);
+    v.push(0x2cu8); v.push(0x00u8); v.push(0xe8u8); v.push(0x44u8); v.push(0x99u8); v.push(0xe7u8); v.push(0x4eu8); v.push(0x1du8);
+    v.push(0xe0u8); v.push(0x8bu8); v.push(0xe8u8); v.push(0x65u8); v.push(0x35u8); v.push(0xf9u8); v.push(0x24u8); v.push(0xe0u8);
+    v.push(0x22u8); v.push(0x80u8); v.push(0x4au8); v.push(0xd7u8); v.push(0x75u8); v.push(0xddu8); v.push(0xe2u8); v.push(0x7eu8);
+    v.push(0xc8u8); v.push(0x6cu8); v.push(0xd1u8); v.push(0xe5u8); v.push(0xb7u8); v.push(0xd1u8); v.push(0x78u8); v.push(0xc7u8);
+    v.push(0x44u8); v.push(0x89u8); v.push(0xbdu8); v.push(0xbeu8); v.push(0xb3u8); v.push(0x07u8); v.push(0x12u8); v.push(0xbeu8);
+    v.push(0xb8u8); v.push(0x2du8); v.push(0x4fu8); v.push(0x97u8); v.push(0x41u8); v.push(0x6cu8); v.push(0x5au8); v.push(0x94u8);
+    v.push(0xeau8); v.push(0x81u8); v.push(0xebu8); v.push(0xdfu8); v.push(0x3eu8); v.push(0x62u8); v.push(0x9eu8); v.push(0x4au8);
+    return v;
+}
+
+fn __go_hkdf_vec_out_sha512_82() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0xceu8); v.push(0x6cu8); v.push(0x97u8); v.push(0x19u8); v.push(0x28u8); v.push(0x05u8); v.push(0xb3u8); v.push(0x46u8);
+    v.push(0xe6u8); v.push(0x16u8); v.push(0x1eu8); v.push(0x82u8); v.push(0x1eu8); v.push(0xd1u8); v.push(0x65u8); v.push(0x67u8);
+    v.push(0x3bu8); v.push(0x84u8); v.push(0xf4u8); v.push(0x00u8); v.push(0xa2u8); v.push(0xb5u8); v.push(0x14u8); v.push(0xb2u8);
+    v.push(0xfeu8); v.push(0x23u8); v.push(0xd8u8); v.push(0x4cu8); v.push(0xd1u8); v.push(0x89u8); v.push(0xddu8); v.push(0xf1u8);
+    v.push(0xb6u8); v.push(0x95u8); v.push(0xb4u8); v.push(0x8cu8); v.push(0xbdu8); v.push(0x1cu8); v.push(0x83u8); v.push(0x88u8);
+    v.push(0x44u8); v.push(0x11u8); v.push(0x37u8); v.push(0xb3u8); v.push(0xceu8); v.push(0x28u8); v.push(0xf1u8); v.push(0x6au8);
+    v.push(0xa6u8); v.push(0x4bu8); v.push(0xa3u8); v.push(0x3bu8); v.push(0xa4u8); v.push(0x66u8); v.push(0xb2u8); v.push(0x4du8);
+    v.push(0xf6u8); v.push(0xcfu8); v.push(0xcbu8); v.push(0x02u8); v.push(0x1eu8); v.push(0xcfu8); v.push(0xf2u8); v.push(0x35u8);
+    v.push(0xf6u8); v.push(0xa2u8); v.push(0x05u8); v.push(0x6cu8); v.push(0xe3u8); v.push(0xafu8); v.push(0x1du8); v.push(0xe4u8);
+    v.push(0x4du8); v.push(0x57u8); v.push(0x20u8); v.push(0x97u8); v.push(0xa8u8); v.push(0x50u8); v.push(0x5du8); v.push(0x9eu8);
+    v.push(0x7au8); v.push(0x93u8);
+    return v;
+}
+
+fn __go_hkdf_vec_prk_empty_secret() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0xb6u8); v.push(0x13u8); v.push(0x67u8); v.push(0x9au8); v.push(0x08u8); v.push(0x14u8); v.push(0xd9u8); v.push(0xecu8);
+    v.push(0x77u8); v.push(0x2fu8); v.push(0x95u8); v.push(0xd7u8); v.push(0x78u8); v.push(0xc3u8); v.push(0x5fu8); v.push(0xc5u8);
+    v.push(0xffu8); v.push(0x16u8); v.push(0x97u8); v.push(0xc4u8); v.push(0x93u8); v.push(0x71u8); v.push(0x56u8); v.push(0x53u8);
+    v.push(0xc6u8); v.push(0xc7u8); v.push(0x12u8); v.push(0x14u8); v.push(0x42u8); v.push(0x92u8); v.push(0xc5u8); v.push(0xadu8);
+    return v;
+}
