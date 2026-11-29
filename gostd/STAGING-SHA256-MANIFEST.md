@@ -91,6 +91,8 @@ e1274c0f788f19f022bc317589e0d4555cf5926a226e648150f87c149122f4b2  gostd/debug_ma
 956bdc49f65abef23f03b5616d0bfb25e409e5d87403730a777b40c5b75458aa  gostd/MANIFEST-debug_macho.md
 73f3239f8af959956b7368a27fa31a8734ab17b15e12c8afc0195abbb8d900d7  gostd/debug_pe.sla
 c9465223298c95618a8962049169931fa9f4f89bac61ad9a8fb04855c52b593c  gostd/MANIFEST-debug_pe.md
+b91cd8503cb0d45d2ed2d87d6b1834223978826b4c4ccf6e605d8cc88916144f  gostd/debug_plan9obj.sla
+0652c8cf5689f99203778f40a261697ba06628d105ee246420ab9f3a610fdf4a  gostd/MANIFEST-debug_plan9obj.md
 4616690ab58de4053dfc51b93265e31be7c1035ce845d5bca48289e916c72c8a  gostd/MANIFEST-crypto_md5.md
 258faeaed576543a3a611a28d20b316639e55071bb55711472c9b39209a02890  gostd/MANIFEST-crypto_hpke.md
 04fa46117546374f8d72d0775ed020980082873badc66a656f3b0c21a619c8a8  gostd/MANIFEST-crypto_hmac.md
@@ -179,3 +181,4 @@ Updated 2026-11-29 ~23:5x CST per Muse relay 23243 (crypto/md5 landed-defect fix
 Updated 2026-11-30 ~01:28 CST per Muse relay 23214 (debug/gosym batch, same terms as debug/elf; standing rule: push directly on completion, no release wait): added the 2 debug/gosym files landing with this batch; the other 107 lines unchanged. Total 109 files. Pushed to gosa main in the same commit as the debug/gosym files.
 Updated 2026-11-30 ~03:30 CST per Muse relay 23214 (debug/macho batch, same terms as debug/gosym; standing rule: push directly on completion, no release wait): added the 2 debug/macho files landing with this batch; the other 109 lines unchanged. Total 111 files. Pushed to gosa main in the same commit as the debug/macho files.
 Updated 2026-11-30 ~04:53 CST per Muse relay 23214 (debug/pe batch, same terms as debug/macho; standing rule: push directly on completion, no release wait): added the 2 debug/pe files landing with this batch; the other 111 lines unchanged. Total 113 files. Pushed to gosa main in the same commit as the debug/pe files.
+Updated 2026-11-30 ~06:25 CST per Muse relay 23214 (debug/plan9obj batch, same terms as debug/pe; standing rule: push directly on completion, no release wait): added the 2 debug/plan9obj files landing with this batch; the other 113 lines unchanged. Total 115 files. Pushed to gosa main in the same commit as the debug/plan9obj files.

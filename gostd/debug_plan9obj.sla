@@ -1,0 +1,1675 @@
+// debug_plan9obj_body.sla — Go debug/plan9obj (Plan 9 a.out object file access), task 170
+// wave 2, splice 67.
+// Oracle: Go 1.27.2 debug/plan9obj — file.go, plan9obj.go, mirrored under
+// wave2-oracle/debug_plan9obj/ and sha-verified identical to the box Go
+// tree (/usr/local/go/src/, box 25027) on 2026-11-30. The pure-Python
+// first-principles model in plan9obj_model.py reproduces Go on synthetic
+// fixtures (MODEL-ALL-OK, 223 keys) and the Go mimic
+// (goplan9obj-mimic_test.go) runs on the box; model vs mimic cross-check
+// XCHECK; plus Plan 9 goldens from the Go tree testdata (386-plan9-exec
+// 1063 syms, amd64-plan9-exec 751 syms).
+//
+// Shape: the public API of Go's debug/plan9obj, ported faithfully.
+//   - A File is a value struct (GosPlan9objFile) holding the whole file
+//     bytes plus the parsed FileHeader and the five sections (text, data,
+//     syms, spsz, pcsz) with BE u32 sizes and running offsets, exactly
+//     as Go's NewFile builds them.
+//   - NewFile parses eagerly exactly as Go does, in Go's order:
+//     ReadAt magic (short file is io.EOF) -> parseMagic (bad magic is
+//     a formatError with the raw magic bytes as %v) -> binary.Read BE
+//     prog (32 bytes; short is unexpected EOF) -> the 8-byte extended
+//     entry iff Magic64 (short is unexpected EOF) -> section table.
+//   - Section.Data slices the file bytes; size 0 is empty, a short
+//     read is io.EOF (Go's saferio.ReadDataAt shape).
+//   - Symbols runs newTable: walksymtab twice (count, then fill).
+//     walksymtab ports Go line for line, including the nnul carry
+//     across the z-branch pair scan and the trailing <4 bytes silently
+//     dropped. z-name resolution joins fname entries with "/" and
+//     STOPS at the first unresolvable code, keeping the accumulated
+//     prefix — because Go's walksymtab IGNORES the callback's return
+//     value, the "bad filename code" formatError never surfaces (this
+//     was verified first-hand against real Go 1.27.2 on the box; the
+//     model first said error, the mimic said nil, and a verbatim
+//     walksymtab probe plus a re-read of newTable settled it).
+//   - Errors are ptr with target ids; format errors are 900396 and the
+//     message carries Go's exact text ("bad magic number '[222 173
+//     190 239]' in record at byte 0x0", "unexpected EOF in record at
+//     byte 0x4"); io errors are the landed go_io_eof /
+//     go_io_err_unexpected_eof sentinels; ErrNoSymbols is 900397,
+//     "cannot load symbol section" is 900398, Open is the admission
+//     error 900399 (no file IO surface in the corpus).
+//   - Go's File.Close closes the underlying os.File for Open() files;
+//     the corpus has no file handle, so Close returns nil.
+//
+// Deliberate deviations, stated plainly:
+// - Go's Section embeds io.ReaderAt (seekable); the corpus returns the
+//   same bytes from Data without a seek position, and Section.Open is
+//   not ported (no seekable reader surface in the corpus).
+// - Go's FileHeader.Magic/Bss are uint32; the corpus stores Magic as
+//   i64 and Bss as u64 — same values, same comparisons.
+// - Go's prog/entry u32 values are stored as u64 (entry is u64 in Go
+//   already for the 64-bit path).
+// - Go's fname map is a Vec of (code, name) pairs with linear lookup
+//   (same observable content; the corpus has no map type).
+//
+// Codes claimed (collision-checked against the landed corpus +
+// CENSUS-170.md before assigning):
+// panics LIVE: none. Reserved: 77636-77639.
+// Error target ids LIVE: 900396 (all plan9obj format errors), 900397
+// (ErrNoSymbols), 900398 ("cannot load symbol section"), 900399
+// (Open: no file IO surface in corpus). Reserved: 900400.
+//
+// Plan 9 a.out is read-only in Go (no marshal/write surface), so the
+// 23243 executed round-trip rule is explicitly N/A here — as for
+// macho/pe. The executed coverage is model + Go mimic + XCHECK.
+
+const GO_PLAN9OBJ_MAGIC_64: i64 = 32768;
+const GO_PLAN9OBJ_MAGIC_386: i64 = 491;
+const GO_PLAN9OBJ_MAGIC_AMD64: i64 = 35479;
+const GO_PLAN9OBJ_MAGIC_ARM: i64 = 1607;
+const GO_PLAN9OBJ_ERR_FORMAT: i64 = 900396;
+const GO_PLAN9OBJ_ERR_NO_SYMS: i64 = 900397;
+const GO_PLAN9OBJ_ERR_LOAD_SYMS: i64 = 900398;
+const GO_PLAN9OBJ_ERR_NO_FILE_IO: i64 = 900399;
+
+struct GosPlan9objFileHeader {
+    magic: i64,
+    bss: u64,
+    entry: u64,
+    ptr_size: i64,
+    load_address: u64,
+    hdr_size: u64,
+}
+
+struct GosPlan9objSectionHeader {
+    name: Vec<u8>,
+    size: u64,
+    offset: u64,
+}
+
+struct GosPlan9objSection {
+    header: GosPlan9objSectionHeader,
+}
+
+struct GosPlan9objSym {
+    value: u64,
+    typ: i64,
+    name: Vec<u8>,
+}
+
+struct GosPlan9objFile {
+    data: Vec<u8>,
+    header: GosPlan9objFileHeader,
+    sections: Vec<GosPlan9objSection>,
+}
+
+struct GosPlan9objFnameEnt {
+    code: u64,
+    name: Vec<u8>,
+}
+
+struct GosPlan9objFnameResult {
+    name: Vec<u8>,
+    found: bool,
+}
+
+struct GosPlan9objFileResult {
+    file: GosPlan9objFile,
+    err: ptr,
+}
+
+struct GosPlan9objSymsResult {
+    syms: Vec<GosPlan9objSym>,
+    err: ptr,
+}
+
+struct GosPlan9objRawsResult {
+    raws: Vec<GosPlan9objSym>,
+    err: ptr,
+}
+
+struct GosPlan9objBytesResult {
+    data: Vec<u8>,
+    err: ptr,
+}
+
+struct GosPlan9objSectionResult {
+    sect: GosPlan9objSection,
+    found: bool,
+    err: ptr,
+}
+
+struct GosPlan9objDemoResult {
+    n: i64,
+    s: Vec<u8>,
+    err: ptr,
+}
+
+// Message and section-name builders (one fn per constant string,
+// the pe pattern: push one byte at a time).
+
+fn __go_plan9obj_msg_bad_magic() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x62u8);
+    v.push(0x61u8);
+    v.push(0x64u8);
+    v.push(0x20u8);
+    v.push(0x6du8);
+    v.push(0x61u8);
+    v.push(0x67u8);
+    v.push(0x69u8);
+    v.push(0x63u8);
+    v.push(0x20u8);
+    v.push(0x6eu8);
+    v.push(0x75u8);
+    v.push(0x6du8);
+    v.push(0x62u8);
+    v.push(0x65u8);
+    v.push(0x72u8);
+    return v;
+}
+
+fn __go_plan9obj_msg_unexpected_eof() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x75u8);
+    v.push(0x6eu8);
+    v.push(0x65u8);
+    v.push(0x78u8);
+    v.push(0x70u8);
+    v.push(0x65u8);
+    v.push(0x63u8);
+    v.push(0x74u8);
+    v.push(0x65u8);
+    v.push(0x64u8);
+    v.push(0x20u8);
+    v.push(0x45u8);
+    v.push(0x4fu8);
+    v.push(0x46u8);
+    return v;
+}
+
+fn __go_plan9obj_msg_in_record() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x20u8);
+    v.push(0x69u8);
+    v.push(0x6eu8);
+    v.push(0x20u8);
+    v.push(0x72u8);
+    v.push(0x65u8);
+    v.push(0x63u8);
+    v.push(0x6fu8);
+    v.push(0x72u8);
+    v.push(0x64u8);
+    v.push(0x20u8);
+    v.push(0x61u8);
+    v.push(0x74u8);
+    v.push(0x20u8);
+    v.push(0x62u8);
+    v.push(0x79u8);
+    v.push(0x74u8);
+    v.push(0x65u8);
+    v.push(0x20u8);
+    return v;
+}
+
+fn __go_plan9obj_msg_no_symbols() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x6eu8);
+    v.push(0x6fu8);
+    v.push(0x20u8);
+    v.push(0x73u8);
+    v.push(0x79u8);
+    v.push(0x6du8);
+    v.push(0x62u8);
+    v.push(0x6fu8);
+    v.push(0x6cu8);
+    v.push(0x20u8);
+    v.push(0x73u8);
+    v.push(0x65u8);
+    v.push(0x63u8);
+    v.push(0x74u8);
+    v.push(0x69u8);
+    v.push(0x6fu8);
+    v.push(0x6eu8);
+    return v;
+}
+
+fn __go_plan9obj_msg_cannot_load() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x63u8);
+    v.push(0x61u8);
+    v.push(0x6eu8);
+    v.push(0x6eu8);
+    v.push(0x6fu8);
+    v.push(0x74u8);
+    v.push(0x20u8);
+    v.push(0x6cu8);
+    v.push(0x6fu8);
+    v.push(0x61u8);
+    v.push(0x64u8);
+    v.push(0x20u8);
+    v.push(0x73u8);
+    v.push(0x79u8);
+    v.push(0x6du8);
+    v.push(0x62u8);
+    v.push(0x6fu8);
+    v.push(0x6cu8);
+    v.push(0x20u8);
+    v.push(0x73u8);
+    v.push(0x65u8);
+    v.push(0x63u8);
+    v.push(0x74u8);
+    v.push(0x69u8);
+    v.push(0x6fu8);
+    v.push(0x6eu8);
+    return v;
+}
+
+fn __go_plan9obj_msg_no_file_io() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x6fu8);
+    v.push(0x70u8);
+    v.push(0x65u8);
+    v.push(0x6eu8);
+    v.push(0x3au8);
+    v.push(0x20u8);
+    v.push(0x66u8);
+    v.push(0x69u8);
+    v.push(0x6cu8);
+    v.push(0x65u8);
+    v.push(0x20u8);
+    v.push(0x49u8);
+    v.push(0x4fu8);
+    v.push(0x20u8);
+    v.push(0x6eu8);
+    v.push(0x6fu8);
+    v.push(0x74u8);
+    v.push(0x20u8);
+    v.push(0x61u8);
+    v.push(0x76u8);
+    v.push(0x61u8);
+    v.push(0x69u8);
+    v.push(0x6cu8);
+    v.push(0x61u8);
+    v.push(0x62u8);
+    v.push(0x6cu8);
+    v.push(0x65u8);
+    v.push(0x20u8);
+    v.push(0x69u8);
+    v.push(0x6eu8);
+    v.push(0x20u8);
+    v.push(0x63u8);
+    v.push(0x6fu8);
+    v.push(0x72u8);
+    v.push(0x70u8);
+    v.push(0x75u8);
+    v.push(0x73u8);
+    return v;
+}
+
+fn __go_plan9obj_name_text() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x74u8);
+    v.push(0x65u8);
+    v.push(0x78u8);
+    v.push(0x74u8);
+    return v;
+}
+
+fn __go_plan9obj_name_data() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x64u8);
+    v.push(0x61u8);
+    v.push(0x74u8);
+    v.push(0x61u8);
+    return v;
+}
+
+fn __go_plan9obj_name_syms() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x73u8);
+    v.push(0x79u8);
+    v.push(0x6du8);
+    v.push(0x73u8);
+    return v;
+}
+
+fn __go_plan9obj_name_spsz() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x73u8);
+    v.push(0x70u8);
+    v.push(0x73u8);
+    v.push(0x7au8);
+    return v;
+}
+
+fn __go_plan9obj_name_pcsz() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x70u8);
+    v.push(0x63u8);
+    v.push(0x73u8);
+    v.push(0x7au8);
+    return v;
+}
+// Error constructors. Format errors are 900396 with Go's exact message
+// text; ErrNoSymbols is 900397; "cannot load symbol section" is 900398;
+// Open is the 900399 admission error (no file IO surface in corpus).
+fn __go_plan9obj_err(msg: Vec<u8>) -> ptr {
+    return go_errors_new_with_id(msg, GO_PLAN9OBJ_ERR_FORMAT);
+}
+
+fn __go_plan9obj_err_format(off: i64, msg: Vec<u8>) -> ptr {
+    let v = msg;
+    __go_b_append(v, __go_plan9obj_msg_in_record());
+    __go_b_append(v, __go_plan9obj_hex_sharp(off));
+    return go_errors_new_with_id(v, GO_PLAN9OBJ_ERR_FORMAT);
+}
+
+fn __go_plan9obj_err_format_val(off: i64, msg: Vec<u8>, val: Vec<u8>) -> ptr {
+    let v = msg;
+    v.push(0x20u8);
+    v.push(0x27u8);
+    __go_b_append(v, __go_plan9obj_fmt_bytes(&val));
+    v.push(0x27u8);
+    __go_b_append(v, __go_plan9obj_msg_in_record());
+    __go_b_append(v, __go_plan9obj_hex_sharp(off));
+    return go_errors_new_with_id(v, GO_PLAN9OBJ_ERR_FORMAT);
+}
+
+fn __go_plan9obj_err_no_symbols() -> ptr {
+    return go_errors_new_with_id(__go_plan9obj_msg_no_symbols(), GO_PLAN9OBJ_ERR_NO_SYMS);
+}
+
+fn __go_plan9obj_err_cannot_load() -> ptr {
+    return go_errors_new_with_id(__go_plan9obj_msg_cannot_load(), GO_PLAN9OBJ_ERR_LOAD_SYMS);
+}
+
+fn __go_plan9obj_err_no_file_io() -> ptr {
+    return go_errors_new_with_id(__go_plan9obj_msg_no_file_io(), GO_PLAN9OBJ_ERR_NO_FILE_IO);
+}
+
+// Go "%#x" for a non-negative offset: "0x" + lowercase hex digits.
+// Only non-negative offsets are reachable (badcode's -1 never surfaces:
+// walksymtab swallows that error — see newTable).
+fn __go_plan9obj_hex_sharp(x: i64) -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x30u8);
+    v.push(0x78u8);
+    __go_b_append(v, go_strconv_format_uint(x as u64, 16));
+    return v;
+}
+
+// Go "%v" of a []byte: "[222 173 190 239]" (decimal, space-separated).
+fn __go_plan9obj_fmt_bytes(v: &Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = Vec::new();
+    out.push(0x5bu8);
+    let i = 0;
+    while i < len(v) {
+        if i > 0 {
+            out.push(0x20u8);
+        };
+        __go_b_append(out, go_strconv_format_uint(v[i] as u64, 10));
+        i = i + 1;
+    }
+    out.push(0x5du8);
+    return out;
+}
+
+// Big-endian readers. Callers bounds-check first (Go's binary.Read /
+// saferio shape: short reads are EOF / unexpected EOF, checked in
+// new_file before any parse).
+fn __go_plan9obj_rd_u16be(data: &Vec<u8>, off: i64) -> u64 {
+    return ((data[off] as u64) << 8) | (data[off + 1] as u64);
+}
+
+fn __go_plan9obj_rd_u32be(data: &Vec<u8>, off: i64) -> u64 {
+    return ((data[off] as u64) << 24) | ((data[off + 1] as u64) << 16) | ((data[off + 2] as u64) << 8) | (data[off + 3] as u64);
+}
+
+fn __go_plan9obj_rd_u64be(data: &Vec<u8>, off: i64) -> u64 {
+    return (__go_plan9obj_rd_u32be(data, off) << 32) | __go_plan9obj_rd_u32be(data, off + 4);
+}
+
+// Slice helper taking a borrow (the landed __go_b_slice takes its input
+// by value; parse code holds the file bytes behind a borrow).
+fn __go_plan9obj_slice(data: &Vec<u8>, lo: i64, hi: i64) -> Vec<u8> {
+    let out: Vec<u8> = Vec::new();
+    let i = lo;
+    while i < hi {
+        out.push(data[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+// Byte-wise Vec<u8> equality.
+fn __go_plan9obj_vec_eq(a: &Vec<u8>, b: &Vec<u8>) -> bool {
+    if len(a) != len(b) {
+        return false;
+    };
+    let i = 0;
+    while i < len(a) {
+        if a[i] != b[i] {
+            return false;
+        };
+        i = i + 1;
+    }
+    return true;
+}
+
+// Empty values for error-path results.
+fn __go_plan9obj_empty_header() -> GosPlan9objFileHeader {
+    return GosPlan9objFileHeader { magic: 0, bss: 0u64, entry: 0u64, ptr_size: 0, load_address: 0u64, hdr_size: 0u64 };
+}
+
+fn __go_plan9obj_empty_section_header() -> GosPlan9objSectionHeader {
+    return GosPlan9objSectionHeader { name: Vec::new(), size: 0u64, offset: 0u64 };
+}
+
+fn __go_plan9obj_empty_section() -> GosPlan9objSection {
+    return GosPlan9objSection { header: __go_plan9obj_empty_section_header() };
+}
+
+fn __go_plan9obj_empty_file() -> GosPlan9objFile {
+    return GosPlan9objFile { data: Vec::new(), header: __go_plan9obj_empty_header(), sections: Vec::new() };
+}
+
+// walksymtab: exact port of Go's debug/plan9obj walksymtab, in index
+// form (p is an offset into data, not a subslice). Notes mirroring Go:
+//   - the loop runs while >= 4 bytes remain; a trailing 1-3 bytes are
+//     silently dropped (Go's loop condition, not an error);
+//   - len(p) < ptrsz inside the loop (only reachable for ptrsz 8 with
+//     4-7 bytes left) is "unexpected EOF" at offset len(data);
+//   - the first name scan stops at the first NUL (nnul = 1) or runs to
+//     the end (nnul stays 0); for 'z'/'Z' the pair scan then looks for
+//     a double NUL stepping by 2 (nnul = 2 when found, else nnul keeps
+//     the first scan's value — the carry Go's code has);
+//   - any shortfall (len(p) < i + nnul after the z shift) is
+//     "unexpected EOF" at offset len(data).
+fn __go_plan9obj_walk_symtab(data: &Vec<u8>, ptrsz: i64) -> GosPlan9objRawsResult {
+    let end = len(data);
+    let pos = 0;
+    let raws: Vec<GosPlan9objSym> = Vec::new();
+    while (end - pos) >= 4 {
+        if (end - pos) < ptrsz {
+            return GosPlan9objRawsResult { raws: Vec::new(), err: __go_plan9obj_err_format(end, __go_plan9obj_msg_unexpected_eof()) };
+        };
+        let value = 0u64;
+        if ptrsz == 8 {
+            value = __go_plan9obj_rd_u64be(data, pos);
+            pos = pos + 8;
+        } else {
+            value = __go_plan9obj_rd_u32be(data, pos);
+            pos = pos + 4;
+        };
+        if (end - pos) < 1 {
+            return GosPlan9objRawsResult { raws: Vec::new(), err: __go_plan9obj_err_format(end, __go_plan9obj_msg_unexpected_eof()) };
+        };
+        let typ = (data[pos] as u64) & 127u64;
+        pos = pos + 1;
+        let p = pos;
+        let i = 0;
+        let nnul = 0;
+        while i < (end - p) {
+            if data[p + i] == 0u8 {
+                nnul = 1;
+                break;
+            };
+            i = i + 1;
+        }
+        if typ == 122u64 || typ == 90u64 {
+            p = p + i + nnul;
+            i = 0;
+            while (i + 2) <= (end - p) {
+                if data[p + i] == 0u8 {
+                    if data[p + i + 1] == 0u8 {
+                        nnul = 2;
+                        break;
+                    };
+                };
+                i = i + 2;
+            }
+        };
+        if (end - p) < (i + nnul) {
+            return GosPlan9objRawsResult { raws: Vec::new(), err: __go_plan9obj_err_format(end, __go_plan9obj_msg_unexpected_eof()) };
+        };
+        let name = __go_plan9obj_slice(data, p, p + i);
+        p = p + i + nnul;
+        pos = p;
+        raws.push(GosPlan9objSym { value: value, typ: typ as i64, name: name });
+    }
+    return GosPlan9objRawsResult { raws: raws, err: go_errors_nil() };
+}
+
+// fname lookup: Go's map[uint16]string as a Vec of pairs, linear scan.
+fn __go_plan9obj_fname_get(fname: &Vec<GosPlan9objFnameEnt>, code: u64) -> GosPlan9objFnameResult {
+    let k = 0;
+    while k < len(fname) {
+        let e = fname[k];
+        if e.code == code {
+            return GosPlan9objFnameResult { name: e.name, found: true };
+        };
+        k = k + 1;
+    }
+    return GosPlan9objFnameResult { name: Vec::new(), found: false };
+}
+
+// Resolve a 'z'/'Z' raw name (BE uint16 filename codes) against fname,
+// joining with "/" exactly as Go's newTable does. A code missing from
+// fname STOPS the resolution and keeps the accumulated prefix: Go's
+// newTable returns &formatError{-1, "bad filename code", eltIdx} from
+// its walksymtab callback, but walksymtab IGNORES the callback's
+// return value, so the error never surfaces and the symbol keeps the
+// partial name ("" when the first code is bad). Verified first-hand
+// against real Go 1.27.2 on the box (see the header comment).
+fn __go_plan9obj_resolve_z(nm: &Vec<u8>, fname: &Vec<GosPlan9objFnameEnt>) -> Vec<u8> {
+    let out: Vec<u8> = Vec::new();
+    let j = 0;
+    while j < len(nm) {
+        let elt = __go_plan9obj_rd_u16be(nm, j);
+        let lr = __go_plan9obj_fname_get(fname, elt);
+        if lr.found {
+            if len(out) > 0 {
+                if out[len(out) - 1] != 47u8 {
+                    out.push(47u8);
+                };
+            };
+            __go_b_append(out, lr.name);
+            j = j + 2;
+        } else {
+            break;
+        };
+    }
+    return out;
+}
+
+// newTable: Go's debug/plan9obj newTable. The raw list comes from
+// walksymtab; 'f' symbols register fname[value & 0xFFFF] = name AFTER
+// the name is resolved, so a later 'z' can reference them.
+fn __go_plan9obj_new_table(symtab: &Vec<u8>, ptrsz: i64) -> GosPlan9objSymsResult {
+    let wr = __go_plan9obj_walk_symtab(symtab, ptrsz);
+    if wr.err != go_errors_nil() {
+        return GosPlan9objSymsResult { syms: Vec::new(), err: wr.err };
+    };
+    let raws = wr.raws;
+    let fname: Vec<GosPlan9objFnameEnt> = Vec::new();
+    let syms: Vec<GosPlan9objSym> = Vec::new();
+    let k = 0;
+    while k < len(raws) {
+        let raw = raws[k];
+        let nm = Vec::new();
+        if raw.typ == 122 || raw.typ == 90 {
+            nm = __go_plan9obj_resolve_z(&raw.name, &fname);
+        } else {
+            nm = __go_dsa_clone_u8(&raw.name);
+        };
+        if raw.typ == 102 {
+            fname.push(GosPlan9objFnameEnt { code: raw.value & 65535u64, name: __go_dsa_clone_u8(&nm) });
+        };
+        syms.push(GosPlan9objSym { value: raw.value, typ: raw.typ, name: nm });
+        k = k + 1;
+    }
+    return GosPlan9objSymsResult { syms: syms, err: go_errors_nil() };
+}
+
+// NewFile: Go's debug/plan9obj NewFile, in Go's order. The prog header
+// is 8 BE u32s (magic, text, data, bss, syms, entry, spsz, pcsz); the
+// 64-bit magic adds an 8-byte BE entry at offset 32. Section offsets
+// run from hdr_size in text/data/syms/spsz/pcsz order.
+fn go_debug_plan9obj_new_file(data: Vec<u8>) -> GosPlan9objFileResult {
+    if len(data) < 4 {
+        return GosPlan9objFileResult { file: __go_plan9obj_empty_file(), err: go_io_eof() };
+    };
+    let magic = __go_plan9obj_rd_u32be(&data, 0) as i64;
+    if magic != GO_PLAN9OBJ_MAGIC_386 && magic != GO_PLAN9OBJ_MAGIC_AMD64 && magic != GO_PLAN9OBJ_MAGIC_ARM {
+        let raw = __go_plan9obj_slice(&data, 0, 4);
+        return GosPlan9objFileResult { file: __go_plan9obj_empty_file(), err: __go_plan9obj_err_format_val(0, __go_plan9obj_msg_bad_magic(), raw) };
+    };
+    if len(data) < 32 {
+        return GosPlan9objFileResult { file: __go_plan9obj_empty_file(), err: go_io_err_unexpected_eof() };
+    };
+    let text_sz = __go_plan9obj_rd_u32be(&data, 4);
+    let data_sz = __go_plan9obj_rd_u32be(&data, 8);
+    let bss = __go_plan9obj_rd_u32be(&data, 12);
+    let syms_sz = __go_plan9obj_rd_u32be(&data, 16);
+    let entry32 = __go_plan9obj_rd_u32be(&data, 20);
+    let spsz_sz = __go_plan9obj_rd_u32be(&data, 24);
+    let pcsz_sz = __go_plan9obj_rd_u32be(&data, 28);
+    let entry = entry32;
+    let ptr_size = 4;
+    let load_address = 4096u64;
+    let hdr_size = 32u64;
+    if (magic & GO_PLAN9OBJ_MAGIC_64) != 0 {
+        if len(data) < 40 {
+            return GosPlan9objFileResult { file: __go_plan9obj_empty_file(), err: go_io_err_unexpected_eof() };
+        };
+        entry = __go_plan9obj_rd_u64be(&data, 32);
+        ptr_size = 8;
+        load_address = 2097152u64;
+        hdr_size = 40u64;
+    };
+    let hdr = GosPlan9objFileHeader { magic: magic, bss: bss, entry: entry, ptr_size: ptr_size, load_address: load_address, hdr_size: hdr_size };
+    let sections: Vec<GosPlan9objSection> = Vec::new();
+    let off = hdr_size;
+    sections.push(GosPlan9objSection { header: GosPlan9objSectionHeader { name: __go_plan9obj_name_text(), size: text_sz, offset: off } });
+    off = off + text_sz;
+    sections.push(GosPlan9objSection { header: GosPlan9objSectionHeader { name: __go_plan9obj_name_data(), size: data_sz, offset: off } });
+    off = off + data_sz;
+    sections.push(GosPlan9objSection { header: GosPlan9objSectionHeader { name: __go_plan9obj_name_syms(), size: syms_sz, offset: off } });
+    off = off + syms_sz;
+    sections.push(GosPlan9objSection { header: GosPlan9objSectionHeader { name: __go_plan9obj_name_spsz(), size: spsz_sz, offset: off } });
+    off = off + spsz_sz;
+    sections.push(GosPlan9objSection { header: GosPlan9objSectionHeader { name: __go_plan9obj_name_pcsz(), size: pcsz_sz, offset: off } });
+    off = off + pcsz_sz;
+    return GosPlan9objFileResult { file: GosPlan9objFile { data: data, header: hdr, sections: sections }, err: go_errors_nil() };
+}
+
+// Open: Go opens the named file with os.Open; the corpus has no file IO
+// surface, so this is the 900399 admission error (the pe/macho shape).
+fn go_debug_plan9obj_open(name: Vec<u8>) -> GosPlan9objFileResult {
+    return GosPlan9objFileResult { file: __go_plan9obj_empty_file(), err: __go_plan9obj_err_no_file_io() };
+}
+
+// Close: Go closes the underlying os.File for Open() files; the corpus
+// has no file handle, so Close returns nil (the pe shape: file by value).
+fn go_debug_plan9obj_file_close(f: GosPlan9objFile) -> ptr {
+    return go_errors_nil();
+}
+
+// Header accessor: Go embeds FileHeader in File.
+fn go_debug_plan9obj_header(f: &GosPlan9objFile) -> GosPlan9objFileHeader {
+    return f.header;
+}
+
+// Section: Go's File.Section(name), nil (found = false, no error) when
+// no section has that name.
+fn go_debug_plan9obj_file_section(f: &GosPlan9objFile, name: Vec<u8>) -> GosPlan9objSectionResult {
+    let i = 0;
+    while i < len(f.sections) {
+        let s = f.sections[i];
+        if __go_plan9obj_vec_eq(&s.header.name, &name) {
+            return GosPlan9objSectionResult { sect: s, found: true, err: go_errors_nil() };
+        };
+        i = i + 1;
+    }
+    return GosPlan9objSectionResult { sect: __go_plan9obj_empty_section(), found: false, err: go_errors_nil() };
+}
+
+// Section.Data: Go's saferio.ReadDataAt shape — size 0 is empty with no
+// error; a short read is io.EOF.
+fn go_debug_plan9obj_section_data(f: &GosPlan9objFile, s: &GosPlan9objSection) -> GosPlan9objBytesResult {
+    if s.header.size == 0u64 {
+        return GosPlan9objBytesResult { data: Vec::new(), err: go_errors_nil() };
+    };
+    if s.header.offset + s.header.size > (len(f.data) as u64) {
+        return GosPlan9objBytesResult { data: Vec::new(), err: go_io_eof() };
+    };
+    return GosPlan9objBytesResult { data: __go_plan9obj_slice(&f.data, s.header.offset as i64, (s.header.offset + s.header.size) as i64), err: go_errors_nil() };
+}
+
+// Symbols: Go's File.Symbols — no syms section is ErrNoSymbols (900397);
+// a Data failure is "cannot load symbol section" (900398); else newTable.
+fn go_debug_plan9obj_symbols(f: &GosPlan9objFile) -> GosPlan9objSymsResult {
+    let sr = go_debug_plan9obj_file_section(f, __go_plan9obj_name_syms());
+    if sr.found {
+        let dr = go_debug_plan9obj_section_data(f, &sr.sect);
+        if dr.err != go_errors_nil() {
+            return GosPlan9objSymsResult { syms: Vec::new(), err: __go_plan9obj_err_cannot_load() };
+        };
+        return __go_plan9obj_new_table(&dr.data, f.header.ptr_size);
+    } else {
+        return GosPlan9objSymsResult { syms: Vec::new(), err: __go_plan9obj_err_no_symbols() };
+    };
+}
+// debug_plan9obj_demo.sla — demos for Go debug/plan9obj (task 170 wave 2,
+// splice 67). Each demo runs the go_debug_plan9obj_* public API on the
+// model fixture tables (plan9obj_tables.sla, byte-exact copies of the
+// model fixtures) and checks the results against the model expectations
+// (wave2-oracle/debug_plan9obj/expectations.json). Demos return
+// GosPlan9objDemoResult { n, s, err } (defined in debug_plan9obj_body.sla):
+// n is the assertion count on success, -1 on failure. Plan 9 a.out is
+// read-only in Go (no marshal/write surface), so there is no round-trip
+// demo; the executed coverage is model + Go mimic + XCHECK.
+
+// io sentinel target ids from the landed corpus (go_io_eof /
+// go_io_err_unexpected_eof).
+const GO_PLAN9OBJ_DEMO_EOF_ID: i64 = 900010;
+const GO_PLAN9OBJ_DEMO_UEOF_ID: i64 = 900015;
+
+fn __go_plan9obj_demo_eq(a: Vec<u8>, b: Vec<u8>) -> bool {
+    return __go_plan9obj_vec_eq(&a, &b);
+}
+
+fn __go_plan9obj_demo_fail() -> GosPlan9objDemoResult {
+    return GosPlan9objDemoResult { n: -1, s: Vec::new(), err: go_errors_nil() };
+}
+
+fn __go_plan9obj_demo_fail_err(e: ptr) -> GosPlan9objDemoResult {
+    return GosPlan9objDemoResult { n: -1, s: Vec::new(), err: e };
+}
+
+// Check an error's target id.
+fn __go_plan9obj_demo_check_id(e: ptr, id: i64) -> bool {
+    if e == go_errors_nil() {
+        return false;
+    };
+    return go_errors_target_id(e) == id;
+}
+
+// Check an error's full message.
+fn __go_plan9obj_demo_check_msg(e: ptr, want: Vec<u8>) -> bool {
+    if e == go_errors_nil() {
+        return false;
+    };
+    return __go_plan9obj_demo_eq(go_errors_error_string(e), want);
+}
+
+// Expected "EOF" message.
+fn __go_plan9obj_demo_exp_eof() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x45u8);
+    v.push(0x4fu8);
+    v.push(0x46u8);
+    return v;
+}
+
+// Expected bad-magic message: "bad magic number '[222 173 190 239]' in
+// record at byte 0x0".
+fn __go_plan9obj_demo_exp_badmagic() -> Vec<u8> {
+    let raw = __go_plan9obj_tables_file_badmagic();
+    let m = __go_plan9obj_slice(&raw, 0, 4);
+    let v = __go_plan9obj_msg_bad_magic();
+    v.push(0x20u8);
+    v.push(0x27u8);
+    __go_b_append(v, __go_plan9obj_fmt_bytes(&m));
+    v.push(0x27u8);
+    __go_b_append(v, __go_plan9obj_msg_in_record());
+    __go_b_append(v, __go_plan9obj_hex_sharp(0));
+    return v;
+}
+
+// Expected "unexpected EOF in record at byte 0x<off>".
+fn __go_plan9obj_demo_exp_ueof(off: i64) -> Vec<u8> {
+    let v = __go_plan9obj_msg_unexpected_eof();
+    __go_b_append(v, __go_plan9obj_msg_in_record());
+    __go_b_append(v, __go_plan9obj_hex_sharp(off));
+    return v;
+}
+
+// Demo 1: NewFile on the basic 386 file — header fields, section table,
+// section lookup and section data. 25 checks.
+fn go_debug_plan9obj_demo_new_file() -> GosPlan9objDemoResult {
+    let r = go_debug_plan9obj_new_file(__go_plan9obj_tables_file_basic386());
+    if r.err != go_errors_nil() {
+        return __go_plan9obj_demo_fail_err(r.err);
+    };
+    let f = r.file;
+    if f.header.magic != 491 {
+        return __go_plan9obj_demo_fail();
+    };
+    if f.header.bss != 64u64 {
+        return __go_plan9obj_demo_fail();
+    };
+    if f.header.entry != 4096u64 {
+        return __go_plan9obj_demo_fail();
+    };
+    if f.header.ptr_size != 4 {
+        return __go_plan9obj_demo_fail();
+    };
+    if f.header.load_address != 4096u64 {
+        return __go_plan9obj_demo_fail();
+    };
+    if f.header.hdr_size != 32u64 {
+        return __go_plan9obj_demo_fail();
+    };
+    if len(f.sections) != 5 {
+        return __go_plan9obj_demo_fail();
+    };
+    if f.sections[0].header.size != 4u64 || f.sections[0].header.offset != 32u64 {
+        return __go_plan9obj_demo_fail();
+    };
+    if f.sections[1].header.size != 4u64 || f.sections[1].header.offset != 36u64 {
+        return __go_plan9obj_demo_fail();
+    };
+    if f.sections[2].header.size != 71u64 || f.sections[2].header.offset != 40u64 {
+        return __go_plan9obj_demo_fail();
+    };
+    if f.sections[3].header.size != 0u64 || f.sections[3].header.offset != 111u64 {
+        return __go_plan9obj_demo_fail();
+    };
+    if f.sections[4].header.size != 2u64 || f.sections[4].header.offset != 111u64 {
+        return __go_plan9obj_demo_fail();
+    };
+    if !__go_plan9obj_demo_eq(f.sections[0].header.name, __go_plan9obj_name_text()) {
+        return __go_plan9obj_demo_fail();
+    };
+    if !__go_plan9obj_demo_eq(f.sections[2].header.name, __go_plan9obj_name_syms()) {
+        return __go_plan9obj_demo_fail();
+    };
+    let sr = go_debug_plan9obj_file_section(&f, __go_plan9obj_name_text());
+    if !sr.found {
+        return __go_plan9obj_demo_fail();
+    };
+    let dr = go_debug_plan9obj_section_data(&f, &sr.sect);
+    if dr.err != go_errors_nil() {
+        return __go_plan9obj_demo_fail_err(dr.err);
+    };
+    if !__go_plan9obj_demo_eq(dr.data, __go_plan9obj_tables_str_text()) {
+        return __go_plan9obj_demo_fail();
+    };
+    let sr2 = go_debug_plan9obj_file_section(&f, __go_plan9obj_name_pcsz());
+    if !sr2.found {
+        return __go_plan9obj_demo_fail();
+    };
+    let dr2 = go_debug_plan9obj_section_data(&f, &sr2.sect);
+    if dr2.err != go_errors_nil() {
+        return __go_plan9obj_demo_fail_err(dr2.err);
+    };
+    if !__go_plan9obj_demo_eq(dr2.data, __go_plan9obj_tables_str_pc()) {
+        return __go_plan9obj_demo_fail();
+    };
+    let sr3 = go_debug_plan9obj_file_section(&f, __go_plan9obj_name_spsz());
+    if !sr3.found {
+        return __go_plan9obj_demo_fail();
+    };
+    let dr3 = go_debug_plan9obj_section_data(&f, &sr3.sect);
+    if dr3.err != go_errors_nil() {
+        return __go_plan9obj_demo_fail_err(dr3.err);
+    };
+    if len(dr3.data) != 0 {
+        return __go_plan9obj_demo_fail();
+    };
+    let sr4 = go_debug_plan9obj_file_section(&f, __go_plan9obj_tables_str_only());
+    if sr4.found {
+        return __go_plan9obj_demo_fail();
+    };
+    return GosPlan9objDemoResult { n: 25, s: Vec::new(), err: go_errors_nil() };
+}
+
+// Demo 2: NewFile on the basic AMD64 file — 64-bit header shape and the
+// same 7 symbols. 15 checks.
+fn go_debug_plan9obj_demo_amd64() -> GosPlan9objDemoResult {
+    let r = go_debug_plan9obj_new_file(__go_plan9obj_tables_file_basic_amd64());
+    if r.err != go_errors_nil() {
+        return __go_plan9obj_demo_fail_err(r.err);
+    };
+    let f = r.file;
+    if f.header.magic != 35479 {
+        return __go_plan9obj_demo_fail();
+    };
+    if f.header.bss != 64u64 {
+        return __go_plan9obj_demo_fail();
+    };
+    if f.header.entry != 4096u64 {
+        return __go_plan9obj_demo_fail();
+    };
+    if f.header.ptr_size != 8 {
+        return __go_plan9obj_demo_fail();
+    };
+    if f.header.load_address != 2097152u64 {
+        return __go_plan9obj_demo_fail();
+    };
+    if f.header.hdr_size != 40u64 {
+        return __go_plan9obj_demo_fail();
+    };
+    if len(f.sections) != 5 {
+        return __go_plan9obj_demo_fail();
+    };
+    if f.sections[0].header.offset != 40u64 {
+        return __go_plan9obj_demo_fail();
+    };
+    if f.sections[2].header.size != 71u64 || f.sections[2].header.offset != 48u64 {
+        return __go_plan9obj_demo_fail();
+    };
+    if f.sections[4].header.offset != 119u64 {
+        return __go_plan9obj_demo_fail();
+    };
+    let sres = go_debug_plan9obj_symbols(&f);
+    if sres.err != go_errors_nil() {
+        return __go_plan9obj_demo_fail_err(sres.err);
+    };
+    if len(sres.syms) != 7 {
+        return __go_plan9obj_demo_fail();
+    };
+    if !__go_plan9obj_demo_eq(sres.syms[3].name, __go_plan9obj_tables_str_foo_c()) {
+        return __go_plan9obj_demo_fail();
+    };
+    if !__go_plan9obj_demo_eq(sres.syms[4].name, __go_plan9obj_tables_str_slash_foo_c()) {
+        return __go_plan9obj_demo_fail();
+    };
+    return GosPlan9objDemoResult { n: 15, s: Vec::new(), err: go_errors_nil() };
+}
+
+// Demo 3: parse errors — bad magic (target id + exact message), short
+// files (io.EOF), short prog / short extended entry (unexpected EOF).
+// 9 checks.
+fn go_debug_plan9obj_demo_errors() -> GosPlan9objDemoResult {
+    let r = go_debug_plan9obj_new_file(__go_plan9obj_tables_file_badmagic());
+    if !__go_plan9obj_demo_check_id(r.err, 900396) {
+        return __go_plan9obj_demo_fail();
+    };
+    if !__go_plan9obj_demo_check_msg(r.err, __go_plan9obj_demo_exp_badmagic()) {
+        return __go_plan9obj_demo_fail();
+    };
+    let r2 = go_debug_plan9obj_new_file(__go_plan9obj_tables_bytes_empty());
+    if !__go_plan9obj_demo_check_id(r2.err, GO_PLAN9OBJ_DEMO_EOF_ID) {
+        return __go_plan9obj_demo_fail();
+    };
+    if !__go_plan9obj_demo_check_msg(r2.err, __go_plan9obj_demo_exp_eof()) {
+        return __go_plan9obj_demo_fail();
+    };
+    let r3 = go_debug_plan9obj_new_file(__go_plan9obj_tables_bytes_trunc3());
+    if !__go_plan9obj_demo_check_id(r3.err, GO_PLAN9OBJ_DEMO_EOF_ID) {
+        return __go_plan9obj_demo_fail();
+    };
+    let r4 = go_debug_plan9obj_new_file(__go_plan9obj_tables_file_trunc20());
+    if !__go_plan9obj_demo_check_id(r4.err, GO_PLAN9OBJ_DEMO_UEOF_ID) {
+        return __go_plan9obj_demo_fail();
+    };
+    if !__go_plan9obj_demo_check_msg(r4.err, __go_plan9obj_msg_unexpected_eof()) {
+        return __go_plan9obj_demo_fail();
+    };
+    let r5 = go_debug_plan9obj_new_file(__go_plan9obj_tables_file_trunc36());
+    if !__go_plan9obj_demo_check_id(r5.err, GO_PLAN9OBJ_DEMO_UEOF_ID) {
+        return __go_plan9obj_demo_fail();
+    };
+    if !__go_plan9obj_demo_check_msg(r5.err, __go_plan9obj_msg_unexpected_eof()) {
+        return __go_plan9obj_demo_fail();
+    };
+    return GosPlan9objDemoResult { n: 9, s: Vec::new(), err: go_errors_nil() };
+}
+
+// Demo 4: Symbols on the basic 386 file — all 7 symbols, value, type
+// and resolved name each. 23 checks.
+fn go_debug_plan9obj_demo_symbols() -> GosPlan9objDemoResult {
+    let r = go_debug_plan9obj_new_file(__go_plan9obj_tables_file_basic386());
+    if r.err != go_errors_nil() {
+        return __go_plan9obj_demo_fail_err(r.err);
+    };
+    let f = r.file;
+    let sres = go_debug_plan9obj_symbols(&f);
+    if sres.err != go_errors_nil() {
+        return __go_plan9obj_demo_fail_err(sres.err);
+    };
+    let syms = sres.syms;
+    if len(syms) != 7 {
+        return __go_plan9obj_demo_fail();
+    };
+    if syms[0].value != 4096u64 {
+        return __go_plan9obj_demo_fail();
+    };
+    if syms[0].typ != 84 {
+        return __go_plan9obj_demo_fail();
+    };
+    if !__go_plan9obj_demo_eq(syms[0].name, __go_plan9obj_tables_str_main_main()) {
+        return __go_plan9obj_demo_fail();
+    };
+    if syms[1].value != 8192u64 {
+        return __go_plan9obj_demo_fail();
+    };
+    if syms[1].typ != 68 {
+        return __go_plan9obj_demo_fail();
+    };
+    if !__go_plan9obj_demo_eq(syms[1].name, __go_plan9obj_tables_str_x()) {
+        return __go_plan9obj_demo_fail();
+    };
+    if syms[2].value != 1u64 {
+        return __go_plan9obj_demo_fail();
+    };
+    if syms[2].typ != 102 {
+        return __go_plan9obj_demo_fail();
+    };
+    if !__go_plan9obj_demo_eq(syms[2].name, __go_plan9obj_tables_str_slash()) {
+        return __go_plan9obj_demo_fail();
+    };
+    if syms[3].value != 2u64 {
+        return __go_plan9obj_demo_fail();
+    };
+    if syms[3].typ != 102 {
+        return __go_plan9obj_demo_fail();
+    };
+    if !__go_plan9obj_demo_eq(syms[3].name, __go_plan9obj_tables_str_foo_c()) {
+        return __go_plan9obj_demo_fail();
+    };
+    if syms[4].value != 3u64 {
+        return __go_plan9obj_demo_fail();
+    };
+    if syms[4].typ != 122 {
+        return __go_plan9obj_demo_fail();
+    };
+    if !__go_plan9obj_demo_eq(syms[4].name, __go_plan9obj_tables_str_slash_foo_c()) {
+        return __go_plan9obj_demo_fail();
+    };
+    if syms[5].value != 4u64 {
+        return __go_plan9obj_demo_fail();
+    };
+    if syms[5].typ != 90 {
+        return __go_plan9obj_demo_fail();
+    };
+    if !__go_plan9obj_demo_eq(syms[5].name, __go_plan9obj_tables_str_slash()) {
+        return __go_plan9obj_demo_fail();
+    };
+    if syms[6].value != 12288u64 {
+        return __go_plan9obj_demo_fail();
+    };
+    if syms[6].typ != 98 {
+        return __go_plan9obj_demo_fail();
+    };
+    if !__go_plan9obj_demo_eq(syms[6].name, __go_plan9obj_tables_str_buf()) {
+        return __go_plan9obj_demo_fail();
+    };
+    return GosPlan9objDemoResult { n: 23, s: Vec::new(), err: go_errors_nil() };
+}
+
+// Demo 5: the badcode quirk — a 'z' symbol whose filename code is not
+// in fname resolves to "" with NO error (walksymtab swallows Go's
+// "bad filename code" error; verified against real Go 1.27.2). Plus
+// Open admission and Close. 10 checks.
+fn go_debug_plan9obj_demo_badcode() -> GosPlan9objDemoResult {
+    let r = go_debug_plan9obj_new_file(__go_plan9obj_tables_file_badcode());
+    if r.err != go_errors_nil() {
+        return __go_plan9obj_demo_fail_err(r.err);
+    };
+    let f = r.file;
+    let sres = go_debug_plan9obj_symbols(&f);
+    if sres.err != go_errors_nil() {
+        return __go_plan9obj_demo_fail_err(sres.err);
+    };
+    if len(sres.syms) != 2 {
+        return __go_plan9obj_demo_fail();
+    };
+    if !__go_plan9obj_demo_eq(sres.syms[0].name, __go_plan9obj_tables_str_a_c()) {
+        return __go_plan9obj_demo_fail();
+    };
+    if sres.syms[1].value != 2u64 {
+        return __go_plan9obj_demo_fail();
+    };
+    if sres.syms[1].typ != 122 {
+        return __go_plan9obj_demo_fail();
+    };
+    if len(sres.syms[1].name) != 0 {
+        return __go_plan9obj_demo_fail();
+    };
+    let ores = go_debug_plan9obj_open(__go_plan9obj_tables_str_t());
+    if !__go_plan9obj_demo_check_id(ores.err, 900399) {
+        return __go_plan9obj_demo_fail();
+    };
+    if !__go_plan9obj_demo_check_msg(ores.err, __go_plan9obj_msg_no_file_io()) {
+        return __go_plan9obj_demo_fail();
+    };
+    let ce = go_debug_plan9obj_file_close(f);
+    if ce != go_errors_nil() {
+        return __go_plan9obj_demo_fail();
+    };
+    return GosPlan9objDemoResult { n: 10, s: Vec::new(), err: go_errors_nil() };
+}
+
+// Demo 6: symtab error shapes — truncated value (EOF at 0x4), unterminated
+// z name (EOF at 0x8), oversized syms section (cannot load), empty syms,
+// empty z codes, trailing bytes, and the ARM file. 27 checks.
+fn go_debug_plan9obj_demo_symtab_errors() -> GosPlan9objDemoResult {
+    let r = go_debug_plan9obj_new_file(__go_plan9obj_tables_file_syms_trunc());
+    if r.err != go_errors_nil() {
+        return __go_plan9obj_demo_fail_err(r.err);
+    };
+    let f = r.file;
+    let s1 = go_debug_plan9obj_symbols(&f);
+    if !__go_plan9obj_demo_check_id(s1.err, 900396) {
+        return __go_plan9obj_demo_fail();
+    };
+    if !__go_plan9obj_demo_check_msg(s1.err, __go_plan9obj_demo_exp_ueof(4)) {
+        return __go_plan9obj_demo_fail();
+    };
+    let r2 = go_debug_plan9obj_new_file(__go_plan9obj_tables_file_syms_zodd());
+    if r2.err != go_errors_nil() {
+        return __go_plan9obj_demo_fail_err(r2.err);
+    };
+    let f2 = r2.file;
+    let s2 = go_debug_plan9obj_symbols(&f2);
+    if !__go_plan9obj_demo_check_id(s2.err, 900396) {
+        return __go_plan9obj_demo_fail();
+    };
+    if !__go_plan9obj_demo_check_msg(s2.err, __go_plan9obj_demo_exp_ueof(8)) {
+        return __go_plan9obj_demo_fail();
+    };
+    let r3 = go_debug_plan9obj_new_file(__go_plan9obj_tables_file_syms_nodata());
+    if r3.err != go_errors_nil() {
+        return __go_plan9obj_demo_fail_err(r3.err);
+    };
+    let f3 = r3.file;
+    let s3 = go_debug_plan9obj_symbols(&f3);
+    if !__go_plan9obj_demo_check_id(s3.err, 900398) {
+        return __go_plan9obj_demo_fail();
+    };
+    if !__go_plan9obj_demo_check_msg(s3.err, __go_plan9obj_msg_cannot_load()) {
+        return __go_plan9obj_demo_fail();
+    };
+    let r4 = go_debug_plan9obj_new_file(__go_plan9obj_tables_file_syms_empty());
+    if r4.err != go_errors_nil() {
+        return __go_plan9obj_demo_fail_err(r4.err);
+    };
+    let f4 = r4.file;
+    let s4 = go_debug_plan9obj_symbols(&f4);
+    if s4.err != go_errors_nil() {
+        return __go_plan9obj_demo_fail_err(s4.err);
+    };
+    if len(s4.syms) != 0 {
+        return __go_plan9obj_demo_fail();
+    };
+    let r5 = go_debug_plan9obj_new_file(__go_plan9obj_tables_file_syms_zempty());
+    if r5.err != go_errors_nil() {
+        return __go_plan9obj_demo_fail_err(r5.err);
+    };
+    let f5 = r5.file;
+    let s5 = go_debug_plan9obj_symbols(&f5);
+    if s5.err != go_errors_nil() {
+        return __go_plan9obj_demo_fail_err(s5.err);
+    };
+    if len(s5.syms) != 2 {
+        return __go_plan9obj_demo_fail();
+    };
+    if len(s5.syms[1].name) != 0 {
+        return __go_plan9obj_demo_fail();
+    };
+    let r6 = go_debug_plan9obj_new_file(__go_plan9obj_tables_file_syms_trail());
+    if r6.err != go_errors_nil() {
+        return __go_plan9obj_demo_fail_err(r6.err);
+    };
+    let f6 = r6.file;
+    let s6 = go_debug_plan9obj_symbols(&f6);
+    if s6.err != go_errors_nil() {
+        return __go_plan9obj_demo_fail_err(s6.err);
+    };
+    if len(s6.syms) != 1 {
+        return __go_plan9obj_demo_fail();
+    };
+    if !__go_plan9obj_demo_eq(s6.syms[0].name, __go_plan9obj_tables_str_only()) {
+        return __go_plan9obj_demo_fail();
+    };
+    let r7 = go_debug_plan9obj_new_file(__go_plan9obj_tables_file_arm());
+    if r7.err != go_errors_nil() {
+        return __go_plan9obj_demo_fail_err(r7.err);
+    };
+    let f7 = r7.file;
+    if f7.header.magic != 1607 {
+        return __go_plan9obj_demo_fail();
+    };
+    if f7.header.entry != 16u64 {
+        return __go_plan9obj_demo_fail();
+    };
+    if f7.header.bss != 32u64 {
+        return __go_plan9obj_demo_fail();
+    };
+    let s7 = go_debug_plan9obj_symbols(&f7);
+    if s7.err != go_errors_nil() {
+        return __go_plan9obj_demo_fail_err(s7.err);
+    };
+    if len(s7.syms) != 1 {
+        return __go_plan9obj_demo_fail();
+    };
+    if !__go_plan9obj_demo_eq(s7.syms[0].name, __go_plan9obj_tables_str_armfunc()) {
+        return __go_plan9obj_demo_fail();
+    };
+    return GosPlan9objDemoResult { n: 27, s: Vec::new(), err: go_errors_nil() };
+}
+// plan9obj_tables.sla — demo fixture builders for Go debug/plan9obj
+// (task 170 wave 2, splice 67). Every builder reproduces a model fixture
+// byte-for-byte (wave2-oracle/debug_plan9obj/plan9obj_model.py
+// build_fixtures): the basic 7-symbol tables in 32- and 64-bit form, the
+// badcode quirk file, the trunc/zodd/zempty/trail/nodata symtab files,
+// the ARM file, and the badmagic/trunc20/trunc36 header files. Assembled
+// after debug_plan9obj_demo.sla (use-before-def is fine in this dialect).
+//
+// The builders take a Vec<u8> by value and append through the handle
+// (the landed __go_b_append shape: a Vec passed by value is not
+// consumed), so callers pass a fresh Vec and keep appending.
+
+// Append one BE u32.
+fn __go_plan9obj_tables_app_u32be(b: Vec<u8>, v: u64) -> void {
+    b.push(((v >> 24) & 255u64) as u8);
+    b.push(((v >> 16) & 255u64) as u8);
+    b.push(((v >> 8) & 255u64) as u8);
+    b.push((v & 255u64) as u8);
+    return;
+}
+
+// Append one BE u64.
+fn __go_plan9obj_tables_app_u64be(b: Vec<u8>, v: u64) -> void {
+    __go_plan9obj_tables_app_u32be(b, v >> 32);
+    __go_plan9obj_tables_app_u32be(b, v & 4294967295u64);
+    return;
+}
+
+// Append one BE u16 (z-symbol filename codes).
+fn __go_plan9obj_tables_app_u16be(b: Vec<u8>, v: u64) -> void {
+    b.push(((v >> 8) & 255u64) as u8);
+    b.push((v & 255u64) as u8);
+    return;
+}
+
+// Append one 32-bit symbol record: BE u32 value, type byte, name, NUL.
+fn __go_plan9obj_tables_app_sym32(b: Vec<u8>, value: u64, typ: i64, name: Vec<u8>) -> void {
+    __go_plan9obj_tables_app_u32be(b, value);
+    b.push(typ as u8);
+    __go_b_append(b, name);
+    b.push(0u8);
+    return;
+}
+
+// Append one 32-bit 'z'/'Z' record: value, type, 0x00, codes, 0x00 0x00.
+fn __go_plan9obj_tables_app_zsym32(b: Vec<u8>, value: u64, typ: i64, codes: Vec<u8>) -> void {
+    __go_plan9obj_tables_app_u32be(b, value);
+    b.push(typ as u8);
+    b.push(0u8);
+    __go_b_append(b, codes);
+    b.push(0u8);
+    b.push(0u8);
+    return;
+}
+
+// Append one 64-bit symbol record: BE u64 value, type byte, name, NUL.
+fn __go_plan9obj_tables_app_sym64(b: Vec<u8>, value: u64, typ: i64, name: Vec<u8>) -> void {
+    __go_plan9obj_tables_app_u64be(b, value);
+    b.push(typ as u8);
+    __go_b_append(b, name);
+    b.push(0u8);
+    return;
+}
+
+// Append one 64-bit 'z'/'Z' record.
+fn __go_plan9obj_tables_app_zsym64(b: Vec<u8>, value: u64, typ: i64, codes: Vec<u8>) -> void {
+    __go_plan9obj_tables_app_u64be(b, value);
+    b.push(typ as u8);
+    b.push(0u8);
+    __go_b_append(b, codes);
+    b.push(0u8);
+    b.push(0u8);
+    return;
+}
+
+// Build a 32-bit Plan 9 file: 8-word BE prog header + the five sections.
+// syms_size is the DECLARED syms size (normally len(syms); the nodata
+// file declares 100 while carrying fewer bytes).
+fn __go_plan9obj_tables_file32(magic: i64, text: Vec<u8>, data: Vec<u8>, syms: Vec<u8>, syms_size: u64, spsz: Vec<u8>, pcsz: Vec<u8>, entry: u64, bss: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec::new();
+    __go_plan9obj_tables_app_u32be(out, magic as u64);
+    __go_plan9obj_tables_app_u32be(out, len(text) as u64);
+    __go_plan9obj_tables_app_u32be(out, len(data) as u64);
+    __go_plan9obj_tables_app_u32be(out, bss);
+    __go_plan9obj_tables_app_u32be(out, syms_size);
+    __go_plan9obj_tables_app_u32be(out, entry);
+    __go_plan9obj_tables_app_u32be(out, len(spsz) as u64);
+    __go_plan9obj_tables_app_u32be(out, len(pcsz) as u64);
+    __go_b_append(out, text);
+    __go_b_append(out, data);
+    __go_b_append(out, syms);
+    __go_b_append(out, spsz);
+    __go_b_append(out, pcsz);
+    return out;
+}
+
+// Build a 64-bit Plan 9 file: the 8-word header + 8-byte BE entry +
+// the five sections.
+fn __go_plan9obj_tables_file64(magic: i64, text: Vec<u8>, data: Vec<u8>, syms: Vec<u8>, syms_size: u64, spsz: Vec<u8>, pcsz: Vec<u8>, entry: u64, bss: u64, entry64: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec::new();
+    __go_plan9obj_tables_app_u32be(out, magic as u64);
+    __go_plan9obj_tables_app_u32be(out, len(text) as u64);
+    __go_plan9obj_tables_app_u32be(out, len(data) as u64);
+    __go_plan9obj_tables_app_u32be(out, bss);
+    __go_plan9obj_tables_app_u32be(out, syms_size);
+    __go_plan9obj_tables_app_u32be(out, entry);
+    __go_plan9obj_tables_app_u32be(out, len(spsz) as u64);
+    __go_plan9obj_tables_app_u32be(out, len(pcsz) as u64);
+    __go_plan9obj_tables_app_u64be(out, entry64);
+    __go_b_append(out, text);
+    __go_b_append(out, data);
+    __go_b_append(out, syms);
+    __go_b_append(out, spsz);
+    __go_b_append(out, pcsz);
+    return out;
+}
+
+// The basic 7-symbol table, 32-bit form (71 bytes): T main.main,
+// D x, f /, f foo.c, z [1,2] -> "/foo.c", Z [1] -> "/", b buf.
+fn __go_plan9obj_tables_syms_basic32() -> Vec<u8> {
+    let out: Vec<u8> = Vec::new();
+    __go_plan9obj_tables_app_sym32(out, 4096u64, 84, __go_plan9obj_tables_str_main_main());
+    __go_plan9obj_tables_app_sym32(out, 8192u64, 68, __go_plan9obj_tables_str_x());
+    __go_plan9obj_tables_app_sym32(out, 1u64, 102, __go_plan9obj_tables_str_slash());
+    __go_plan9obj_tables_app_sym32(out, 2u64, 102, __go_plan9obj_tables_str_foo_c());
+    __go_plan9obj_tables_app_zsym32(out, 3u64, 122, __go_plan9obj_tables_codes_1_2());
+    __go_plan9obj_tables_app_zsym32(out, 4u64, 90, __go_plan9obj_tables_codes_1());
+    __go_plan9obj_tables_app_sym32(out, 12288u64, 98, __go_plan9obj_tables_str_buf());
+    return out;
+}
+
+// The basic 7-symbol table, 64-bit form.
+fn __go_plan9obj_tables_syms_basic64() -> Vec<u8> {
+    let out: Vec<u8> = Vec::new();
+    __go_plan9obj_tables_app_sym64(out, 4096u64, 84, __go_plan9obj_tables_str_main_main());
+    __go_plan9obj_tables_app_sym64(out, 8192u64, 68, __go_plan9obj_tables_str_x());
+    __go_plan9obj_tables_app_sym64(out, 1u64, 102, __go_plan9obj_tables_str_slash());
+    __go_plan9obj_tables_app_sym64(out, 2u64, 102, __go_plan9obj_tables_str_foo_c());
+    __go_plan9obj_tables_app_zsym64(out, 3u64, 122, __go_plan9obj_tables_codes_1_2());
+    __go_plan9obj_tables_app_zsym64(out, 4u64, 90, __go_plan9obj_tables_codes_1());
+    __go_plan9obj_tables_app_sym64(out, 12288u64, 98, __go_plan9obj_tables_str_buf());
+    return out;
+}
+
+// Full files (model fixtures, byte-exact).
+fn __go_plan9obj_tables_file_basic386() -> Vec<u8> {
+    let s = __go_plan9obj_tables_syms_basic32();
+    let n = len(s) as u64;
+    return __go_plan9obj_tables_file32(491, __go_plan9obj_tables_str_text(), __go_plan9obj_tables_str_data(), s, n, Vec::new(), __go_plan9obj_tables_str_pc(), 4096u64, 64u64);
+}
+
+fn __go_plan9obj_tables_file_basic_amd64() -> Vec<u8> {
+    let s = __go_plan9obj_tables_syms_basic64();
+    let n = len(s) as u64;
+    return __go_plan9obj_tables_file64(35479, __go_plan9obj_tables_str_text(), __go_plan9obj_tables_str_data(), s, n, Vec::new(), __go_plan9obj_tables_str_pc(), 4096u64, 64u64, 4096u64);
+}
+
+// f "a.c" + z [9]: the badcode quirk file (z name resolves to "").
+fn __go_plan9obj_tables_file_badcode() -> Vec<u8> {
+    let s: Vec<u8> = Vec::new();
+    __go_plan9obj_tables_app_sym32(s, 1u64, 102, __go_plan9obj_tables_str_a_c());
+    __go_plan9obj_tables_app_zsym32(s, 2u64, 122, __go_plan9obj_tables_codes_9());
+    let n = len(s) as u64;
+    return __go_plan9obj_tables_file32(491, __go_plan9obj_tables_str_t(), __go_plan9obj_tables_str_d(), s, n, Vec::new(), Vec::new(), 4096u64, 0u64);
+}
+
+// syms = one bare BE u32 value, no type byte: walksymtab EOF at 0x4.
+fn __go_plan9obj_tables_file_syms_trunc() -> Vec<u8> {
+    let s: Vec<u8> = Vec::new();
+    __go_plan9obj_tables_app_u32be(s, 4096u64);
+    let n = len(s) as u64;
+    return __go_plan9obj_tables_file32(491, __go_plan9obj_tables_str_t(), __go_plan9obj_tables_str_d(), s, n, Vec::new(), Vec::new(), 4096u64, 0u64);
+}
+
+// syms = z record with no double-NUL terminator: walksymtab EOF at 0x8.
+fn __go_plan9obj_tables_file_syms_zodd() -> Vec<u8> {
+    let s: Vec<u8> = Vec::new();
+    __go_plan9obj_tables_app_u32be(s, 5u64);
+    s.push(0x7au8);
+    s.push(0u8);
+    s.push(1u8);
+    s.push(2u8);
+    let n = len(s) as u64;
+    return __go_plan9obj_tables_file32(491, __go_plan9obj_tables_str_t(), __go_plan9obj_tables_str_d(), s, n, Vec::new(), Vec::new(), 4096u64, 0u64);
+}
+
+// f "/" + z [] (empty code list): z name is "".
+fn __go_plan9obj_tables_file_syms_zempty() -> Vec<u8> {
+    let s: Vec<u8> = Vec::new();
+    __go_plan9obj_tables_app_sym32(s, 1u64, 102, __go_plan9obj_tables_str_slash());
+    __go_plan9obj_tables_app_zsym32(s, 67u64, 122, Vec::new());
+    let n = len(s) as u64;
+    return __go_plan9obj_tables_file32(491, __go_plan9obj_tables_str_t(), __go_plan9obj_tables_str_d(), s, n, Vec::new(), Vec::new(), 4096u64, 0u64);
+}
+
+// Empty syms section.
+fn __go_plan9obj_tables_file_syms_empty() -> Vec<u8> {
+    return __go_plan9obj_tables_file32(491, __go_plan9obj_tables_str_t(), __go_plan9obj_tables_str_d(), Vec::new(), 0u64, Vec::new(), Vec::new(), 4096u64, 0u64);
+}
+
+// One symbol + 2 trailing bytes (silently dropped by walksymtab).
+fn __go_plan9obj_tables_file_syms_trail() -> Vec<u8> {
+    let s: Vec<u8> = Vec::new();
+    __go_plan9obj_tables_app_sym32(s, 4096u64, 84, __go_plan9obj_tables_str_only());
+    s.push(0xaau8);
+    s.push(0xbbu8);
+    let n = len(s) as u64;
+    return __go_plan9obj_tables_file32(491, __go_plan9obj_tables_str_t(), __go_plan9obj_tables_str_d(), s, n, Vec::new(), Vec::new(), 4096u64, 0u64);
+}
+
+// syms section declares 100 bytes but the file carries 15: Data is EOF.
+fn __go_plan9obj_tables_file_syms_nodata() -> Vec<u8> {
+    let s: Vec<u8> = Vec::new();
+    __go_plan9obj_tables_app_sym32(s, 4096u64, 84, __go_plan9obj_tables_str_tenbytes());
+    return __go_plan9obj_tables_file32(491, __go_plan9obj_tables_str_t(), __go_plan9obj_tables_str_d(), s, 100u64, Vec::new(), Vec::new(), 4096u64, 0u64);
+}
+
+// ARM file: magic 1607, entry 0x10, bss 0x20, one T symbol.
+fn __go_plan9obj_tables_file_arm() -> Vec<u8> {
+    let s: Vec<u8> = Vec::new();
+    __go_plan9obj_tables_app_sym32(s, 256u64, 84, __go_plan9obj_tables_str_armfunc());
+    let n = len(s) as u64;
+    return __go_plan9obj_tables_file32(1607, __go_plan9obj_tables_str_arm(), __go_plan9obj_tables_str_dd(), s, n, Vec::new(), __go_plan9obj_tables_str_p(), 16u64, 32u64);
+}
+
+// Bad magic: 0xDEADBEEF + 28 zero bytes.
+fn __go_plan9obj_tables_file_badmagic() -> Vec<u8> {
+    let out: Vec<u8> = Vec::new();
+    __go_plan9obj_tables_app_u32be(out, 3735928559u64);
+    __go_plan9obj_tables_app_u32be(out, 0u64);
+    __go_plan9obj_tables_app_u32be(out, 0u64);
+    __go_plan9obj_tables_app_u32be(out, 0u64);
+    __go_plan9obj_tables_app_u32be(out, 0u64);
+    __go_plan9obj_tables_app_u32be(out, 0u64);
+    __go_plan9obj_tables_app_u32be(out, 0u64);
+    __go_plan9obj_tables_app_u32be(out, 0u64);
+    return out;
+}
+
+// Short files: empty (0 bytes), trunc3 (3 bytes).
+fn __go_plan9obj_tables_bytes_empty() -> Vec<u8> {
+    return Vec::new();
+}
+
+fn __go_plan9obj_tables_bytes_trunc3() -> Vec<u8> {
+    let out: Vec<u8> = Vec::new();
+    out.push(0u8);
+    out.push(0u8);
+    out.push(1u8);
+    return out;
+}
+
+// 386 magic + 16 zero bytes (20 bytes: magic ok, prog short).
+fn __go_plan9obj_tables_file_trunc20() -> Vec<u8> {
+    let out: Vec<u8> = Vec::new();
+    __go_plan9obj_tables_app_u32be(out, 491u64);
+    __go_plan9obj_tables_app_u32be(out, 0u64);
+    __go_plan9obj_tables_app_u32be(out, 0u64);
+    __go_plan9obj_tables_app_u32be(out, 0u64);
+    __go_plan9obj_tables_app_u32be(out, 0u64);
+    return out;
+}
+
+// AMD64 magic + 28 zero bytes + 4 zero bytes (36 bytes: prog ok, the
+// 8-byte extended entry short).
+fn __go_plan9obj_tables_file_trunc36() -> Vec<u8> {
+    let out: Vec<u8> = Vec::new();
+    __go_plan9obj_tables_app_u32be(out, 35479u64);
+    __go_plan9obj_tables_app_u32be(out, 0u64);
+    __go_plan9obj_tables_app_u32be(out, 0u64);
+    __go_plan9obj_tables_app_u32be(out, 0u64);
+    __go_plan9obj_tables_app_u32be(out, 0u64);
+    __go_plan9obj_tables_app_u32be(out, 0u64);
+    __go_plan9obj_tables_app_u32be(out, 0u64);
+    __go_plan9obj_tables_app_u32be(out, 0u64);
+    out.push(0u8);
+    out.push(0u8);
+    out.push(0u8);
+    out.push(0u8);
+    return out;
+}
+
+// Fixture strings and z-code lists (generated byte pushes).
+
+fn __go_plan9obj_tables_str_main_main() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x6du8);
+    v.push(0x61u8);
+    v.push(0x69u8);
+    v.push(0x6eu8);
+    v.push(0x2eu8);
+    v.push(0x6du8);
+    v.push(0x61u8);
+    v.push(0x69u8);
+    v.push(0x6eu8);
+    return v;
+}
+
+fn __go_plan9obj_tables_str_x() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x78u8);
+    return v;
+}
+
+fn __go_plan9obj_tables_str_slash() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x2fu8);
+    return v;
+}
+
+fn __go_plan9obj_tables_str_foo_c() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x66u8);
+    v.push(0x6fu8);
+    v.push(0x6fu8);
+    v.push(0x2eu8);
+    v.push(0x63u8);
+    return v;
+}
+
+fn __go_plan9obj_tables_str_buf() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x62u8);
+    v.push(0x75u8);
+    v.push(0x66u8);
+    return v;
+}
+
+fn __go_plan9obj_tables_str_text() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x54u8);
+    v.push(0x45u8);
+    v.push(0x58u8);
+    v.push(0x54u8);
+    return v;
+}
+
+fn __go_plan9obj_tables_str_data() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x44u8);
+    v.push(0x41u8);
+    v.push(0x54u8);
+    v.push(0x41u8);
+    return v;
+}
+
+fn __go_plan9obj_tables_str_pc() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x50u8);
+    v.push(0x43u8);
+    return v;
+}
+
+fn __go_plan9obj_tables_str_t() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x54u8);
+    return v;
+}
+
+fn __go_plan9obj_tables_str_d() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x44u8);
+    return v;
+}
+
+fn __go_plan9obj_tables_str_a_c() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x61u8);
+    v.push(0x2eu8);
+    v.push(0x63u8);
+    return v;
+}
+
+fn __go_plan9obj_tables_str_arm() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x41u8);
+    v.push(0x52u8);
+    v.push(0x4du8);
+    v.push(0x21u8);
+    return v;
+}
+
+fn __go_plan9obj_tables_str_dd() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x44u8);
+    v.push(0x44u8);
+    return v;
+}
+
+fn __go_plan9obj_tables_str_p() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x50u8);
+    return v;
+}
+
+fn __go_plan9obj_tables_str_only() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x6fu8);
+    v.push(0x6eu8);
+    v.push(0x6cu8);
+    v.push(0x79u8);
+    return v;
+}
+
+fn __go_plan9obj_tables_str_tenbytes() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x74u8);
+    v.push(0x65u8);
+    v.push(0x6eu8);
+    v.push(0x62u8);
+    v.push(0x79u8);
+    v.push(0x74u8);
+    v.push(0x65u8);
+    v.push(0x73u8);
+    return v;
+}
+
+fn __go_plan9obj_tables_str_armfunc() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x61u8);
+    v.push(0x72u8);
+    v.push(0x6du8);
+    v.push(0x66u8);
+    v.push(0x75u8);
+    v.push(0x6eu8);
+    v.push(0x63u8);
+    return v;
+}
+
+fn __go_plan9obj_tables_codes_1_2() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x00u8);
+    v.push(0x01u8);
+    v.push(0x00u8);
+    v.push(0x02u8);
+    return v;
+}
+
+fn __go_plan9obj_tables_codes_1() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x00u8);
+    v.push(0x01u8);
+    return v;
+}
+
+fn __go_plan9obj_tables_codes_9() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x00u8);
+    v.push(0x09u8);
+    return v;
+}
+fn __go_plan9obj_tables_str_slash_foo_c() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x2fu8);
+    v.push(0x66u8);
+    v.push(0x6fu8);
+    v.push(0x6fu8);
+    v.push(0x2eu8);
+    v.push(0x63u8);
+    return v;
+}
