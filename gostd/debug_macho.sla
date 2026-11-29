@@ -1,0 +1,6545 @@
+// debug_macho_body.sla — Go debug/macho (Mach-O object file access), task 170
+// wave 2, splice 65.
+// Oracle: Go 1.27.2 debug/macho — macho.go, file.go, fat.go, reloctype.go,
+// reloctype_string.go, mirrored under wave2-oracle/debug_macho/ and
+// sha-verified identical to the box Go tree (/usr/local/go/src/, box 25027)
+// on 2026-11-30. The pure-Python first-principles model in macho_model.py
+// reproduces Go on synthetic fixtures (MODEL-ALL-OK, 103 checks) and the Go
+// mimic (gomacho-mimic_test.go) runs on the box; model vs mimic
+// cross-check XCHECK; plus Mach-O goldens from real testdata
+// (gcc-amd64-darwin-exec, fat-gcc-386-amd64-darwin-exec).
+//
+// Shape: the full public API of Go's debug/macho, ported faithfully.
+//   - A File is a value struct (GosMachoFile) holding the whole file bytes
+//     plus the parsed header, loads, segments, sections, symtab/dysymtab.
+//     NewFile parses eagerly exactly as Go does; load commands are a tagged
+//     vec (GosMachoLoad, kind 0 bytes / 1 segment / 2 symtab / 3 dysymtab /
+//     4 dylib / 5 rpath) because the corpus has no interface
+//     values; thread commands stay kind 0: Go NewFile leaves them as
+//     LoadBytes (Thread is exported as a type only, never parsed).
+//     values; the raw command bytes are kept on every load (Load.Raw()).
+//   - Segments/sections keep header + relocs; section bytes are sliced from
+//     the file bytes on demand (no per-section copies at parse). Segment and
+//     Section Data/Open return the same bytes Go's SectionReader yields;
+//     the corpus has no seekable reader surface, so Open returns the full
+//     bytes (identical content, no seek position).
+//   - DWARF() builds a GosDwarfData via go_debug_dwarf_new + add_section /
+//     add_types, with the __debug_/__zdebug_ suffix mapping (incl. the
+//     16-char truncated DWARFv5 names) and ZLIB decompression of "ZLIB"
+//     sections via landed go_zlib_*, exactly as Go does. No relocations
+//     are applied (Go's macho DWARF does not apply any, unlike elf).
+//   - Open/OpenFat have no file IO surface in the corpus and return an
+//     admission error (900385); use NewFile/NewFatFile on bytes instead.
+//   - Go's File.Close closes the underlying os.File for Open() files; the
+//     corpus has no file handle, so Close is a no-op returning nil.
+//   - Strings are Vec<u8>; errors are ptr with target ids; FormatError
+//     messages are built exactly as Go's Error(): msg + (" 'val'" if a val
+//     is present) + " in record at byte 0x<hex off>".
+//
+// Deliberate deviations, stated plainly:
+// - Go's File.ByteOrder is a binary.ByteOrder; the corpus stores
+//   big: bool on the File (same as the dwarf/elf corpus).
+// - Go's ErrNotFat is a *FormatError sentinel value; the corpus stamps it
+//   with its own target id (900384) so errors.Is-style checks can tell it
+//   apart from other FormatErrors — the same observable distinction as
+//   Go's pointer identity.
+// - Go's Load is an interface; the corpus uses the tagged GosMachoLoad
+//   struct (kind + raw + index into the typed vecs).
+// - Go's Segment/Section embed io.ReaderAt (seekable); the corpus returns
+//   the same bytes from Data/Open without a seek position.
+// - Go's saferio.SliceCap "too many symbols" check can never fire for u32
+//   Nsyms (bound (2^63-1)/32); the corpus keeps the check with that bound.
+// - Go's NewFile ident read is a raw ReadAt (any short read is EOF); the
+//   corpus returns go_io_eof() for a short ident, matching Go.
+//
+// Codes claimed (collision-checked against the staging dir + wave2):
+// panics LIVE: none. Reserved: 77628-77631.
+// Error target ids LIVE: 900383 (FormatError — all parse/format failures;
+// the message carries section/offset/detail, matching Go's Error() string),
+// 900384 (ErrNotFat — "not a fat Mach-O file"), 900385 (Open/OpenFat: no
+// file IO surface in corpus). Reserved: 900386-900389.
+// Marshal/write surface: none — debug/macho is a read-only parser in Go
+// (no Marshal methods), so the Muse 23243 executed-round-trip rule has
+// nothing to round-trip here; executed coverage is model + mimic instead.
+const GO_MACHO_MAGIC32: u64 = 0xfeedfaceu64;
+const GO_MACHO_MAGIC64: u64 = 0xfeedfacfu64;
+const GO_MACHO_MAGIC_FAT: u64 = 0xcafebabeu64;
+const GO_MACHO_FILE_HEADER_SIZE32: i64 = 28;
+const GO_MACHO_FILE_HEADER_SIZE64: i64 = 32;
+const GO_MACHO_FAT_ARCH_HEADER_SIZE: i64 = 20;
+const GO_MACHO_TYPE_OBJ: i64 = 1;
+const GO_MACHO_TYPE_EXEC: i64 = 2;
+const GO_MACHO_TYPE_DYLIB: i64 = 6;
+const GO_MACHO_TYPE_BUNDLE: i64 = 8;
+const GO_MACHO_CPU386: i64 = 7;
+const GO_MACHO_CPU_AMD64: i64 = 0x01000007;
+const GO_MACHO_CPU_ARM: i64 = 12;
+const GO_MACHO_CPU_ARM64: i64 = 0x0100000c;
+const GO_MACHO_CPU_PPC: i64 = 18;
+const GO_MACHO_CPU_PPC64: i64 = 0x01000012;
+const GO_MACHO_LOAD_SEGMENT: i64 = 0x1;
+const GO_MACHO_LOAD_SYMTAB: i64 = 0x2;
+const GO_MACHO_LOAD_THREAD: i64 = 0x4;
+const GO_MACHO_LOAD_UNIX_THREAD: i64 = 0x5;
+const GO_MACHO_LOAD_DYSYMTAB: i64 = 0xb;
+const GO_MACHO_LOAD_DYLIB: i64 = 0xc;
+const GO_MACHO_LOAD_DYLINKER: i64 = 0xf;
+const GO_MACHO_LOAD_SEGMENT64: i64 = 0x19;
+const GO_MACHO_LOAD_RPATH: i64 = 0x8000001c;
+const GO_MACHO_FLAG_NO_UNDEFS: i64 = 0x1;
+const GO_MACHO_FLAG_INCR_LINK: i64 = 0x2;
+const GO_MACHO_FLAG_DYLD_LINK: i64 = 0x4;
+const GO_MACHO_FLAG_BIND_AT_LOAD: i64 = 0x8;
+const GO_MACHO_FLAG_PREBOUND: i64 = 0x10;
+const GO_MACHO_FLAG_SPLIT_SEGS: i64 = 0x20;
+const GO_MACHO_FLAG_LAZY_INIT: i64 = 0x40;
+const GO_MACHO_FLAG_TWO_LEVEL: i64 = 0x80;
+const GO_MACHO_FLAG_FORCE_FLAT: i64 = 0x100;
+const GO_MACHO_FLAG_NO_MULTI_DEFS: i64 = 0x200;
+const GO_MACHO_FLAG_NO_FIX_PREBINDING: i64 = 0x400;
+const GO_MACHO_FLAG_PREBINDABLE: i64 = 0x800;
+const GO_MACHO_FLAG_ALL_MODS_BOUND: i64 = 0x1000;
+const GO_MACHO_FLAG_SUBSECTIONS_VIA_SYMBOLS: i64 = 0x2000;
+const GO_MACHO_FLAG_CANONICAL: i64 = 0x4000;
+const GO_MACHO_FLAG_WEAK_DEFINES: i64 = 0x8000;
+const GO_MACHO_FLAG_BINDS_TO_WEAK: i64 = 0x10000;
+const GO_MACHO_FLAG_ALLOW_STACK_EXECUTION: i64 = 0x20000;
+const GO_MACHO_FLAG_ROOT_SAFE: i64 = 0x40000;
+const GO_MACHO_FLAG_SETUID_SAFE: i64 = 0x80000;
+const GO_MACHO_FLAG_NO_REEXPORTED_DYLIBS: i64 = 0x100000;
+const GO_MACHO_FLAG_PIE: i64 = 0x200000;
+const GO_MACHO_FLAG_DEAD_STRIPPABLE_DYLIB: i64 = 0x400000;
+const GO_MACHO_FLAG_HAS_TLV_DESCRIPTORS: i64 = 0x800000;
+const GO_MACHO_FLAG_NO_HEAP_EXECUTION: i64 = 0x1000000;
+const GO_MACHO_FLAG_APP_EXTENSION_SAFE: i64 = 0x2000000;
+const GO_MACHO_LOAD_KIND_BYTES: i64 = 0;
+const GO_MACHO_LOAD_KIND_SEGMENT: i64 = 1;
+const GO_MACHO_LOAD_KIND_SYMTAB: i64 = 2;
+const GO_MACHO_LOAD_KIND_DYSYMTAB: i64 = 3;
+const GO_MACHO_LOAD_KIND_DYLIB: i64 = 4;
+const GO_MACHO_LOAD_KIND_RPATH: i64 = 5;
+const GO_MACHO_LOAD_KIND_THREAD: i64 = 6;
+const GO_MACHO_ERR_FORMAT: i64 = 900383;
+const GO_MACHO_ERR_NOT_FAT: i64 = 900384;
+const GO_MACHO_ERR_NO_FILE_IO: i64 = 900385;
+
+struct GosMachoFileHeader {
+    magic: u64,
+    cpu: i64,
+    subcpu: i64,
+    typ: i64,
+    ncmd: i64,
+    cmdsz: i64,
+    flags: i64,
+}
+
+struct GosMachoSegmentHeader {
+    cmd: i64,
+    len: i64,
+    name: Vec<u8>,
+    addr: u64,
+    memsz: u64,
+    offset: u64,
+    filesz: u64,
+    maxprot: i64,
+    prot: i64,
+    nsect: i64,
+    flag: i64,
+}
+
+struct GosMachoSegment {
+    header: GosMachoSegmentHeader,
+    raw: Vec<u8>,
+}
+
+struct GosMachoSectionHeader {
+    name: Vec<u8>,
+    seg: Vec<u8>,
+    addr: u64,
+    size: u64,
+    offset: i64,
+    align: i64,
+    reloff: i64,
+    nreloc: i64,
+    flags: i64,
+}
+
+// Go names this field Extern; the corpus spells it `external` because
+// `extern` is a reserved word in the dialect (like `pub` and `dyn`).
+struct GosMachoReloc {
+    addr: u64,
+    value: u64,
+    typ: u8,
+    len: u8,
+    pcrel: bool,
+    external: bool,
+    scattered: bool,
+}
+
+struct GosMachoSection {
+    header: GosMachoSectionHeader,
+    relocs: Vec<GosMachoReloc>,
+}
+
+struct GosMachoSymtabCmd {
+    cmd: i64,
+    len: i64,
+    symoff: i64,
+    nsyms: i64,
+    stroff: i64,
+    strsize: i64,
+}
+
+struct GosMachoDysymtabCmd {
+    cmd: i64,
+    len: i64,
+    ilocalsym: i64,
+    nlocalsym: i64,
+    iextdefsym: i64,
+    nextdefsym: i64,
+    iundefsym: i64,
+    nundefsym: i64,
+    tocoffset: i64,
+    ntoc: i64,
+    modtaboff: i64,
+    nmodtab: i64,
+    extrefsymoff: i64,
+    nextrefsyms: i64,
+    indirectsymoff: i64,
+    nindirectsyms: i64,
+    extreloff: i64,
+    nextrel: i64,
+    locreloff: i64,
+    nlocrel: i64,
+}
+
+struct GosMachoDylibCmd {
+    cmd: i64,
+    len: i64,
+    name: i64,
+    time: i64,
+    current_version: i64,
+    compat_version: i64,
+}
+
+struct GosMachoRpathCmd {
+    cmd: i64,
+    len: i64,
+    path: i64,
+}
+
+struct GosMachoThread {
+    cmd: i64,
+    len: i64,
+    typ: i64,
+    data: Vec<u64>,
+}
+
+struct GosMachoDylib {
+    raw: Vec<u8>,
+    name: Vec<u8>,
+    time: i64,
+    current_version: i64,
+    compat_version: i64,
+}
+
+struct GosMachoSymtab {
+    raw: Vec<u8>,
+    cmd: GosMachoSymtabCmd,
+    syms: Vec<GosMachoSymbol>,
+}
+
+struct GosMachoDysymtab {
+    raw: Vec<u8>,
+    cmd: GosMachoDysymtabCmd,
+    indirect_syms: Vec<u64>,
+}
+
+struct GosMachoRpath {
+    raw: Vec<u8>,
+    path: Vec<u8>,
+}
+
+struct GosMachoSymbol {
+    name: Vec<u8>,
+    typ: u8,
+    sect: u8,
+    desc: u64,
+    value: u64,
+}
+
+struct GosMachoLoad {
+    kind: i64,
+    raw: Vec<u8>,
+    seg: i64,
+    dylib: i64,
+    symtab: i64,
+    dysymtab: i64,
+    rpath: i64,
+}
+
+struct GosMachoFile {
+    header: GosMachoFileHeader,
+    big: bool,
+    data: Vec<u8>,
+    loads: Vec<GosMachoLoad>,
+    segments: Vec<GosMachoSegment>,
+    sections: Vec<GosMachoSection>,
+    dylibs: Vec<GosMachoDylib>,
+    rpaths: Vec<GosMachoRpath>,
+    symtab: GosMachoSymtab,
+    has_symtab: bool,
+    dysymtab: GosMachoDysymtab,
+    has_dysymtab: bool,
+}
+
+struct GosMachoFatArchHeader {
+    cpu: i64,
+    subcpu: i64,
+    offset: i64,
+    size: i64,
+    align: i64,
+}
+
+struct GosMachoFatArch {
+    header: GosMachoFatArchHeader,
+    file: GosMachoFile,
+}
+
+struct GosMachoFatFile {
+    magic: u64,
+    arches: Vec<GosMachoFatArch>,
+}
+
+struct GosMachoSegment32 {
+    cmd: i64,
+    len: i64,
+    name: Vec<u8>,
+    addr: u64,
+    memsz: u64,
+    offset: u64,
+    filesz: u64,
+    maxprot: i64,
+    prot: i64,
+    nsect: i64,
+    flag: i64,
+}
+
+struct GosMachoSegment64 {
+    cmd: i64,
+    len: i64,
+    name: Vec<u8>,
+    addr: u64,
+    memsz: u64,
+    offset: u64,
+    filesz: u64,
+    maxprot: i64,
+    prot: i64,
+    nsect: i64,
+    flag: i64,
+}
+
+struct GosMachoSection32 {
+    name: Vec<u8>,
+    seg: Vec<u8>,
+    addr: u64,
+    size: u64,
+    offset: i64,
+    align: i64,
+    reloff: i64,
+    nreloc: i64,
+    flags: i64,
+    reserve1: u64,
+    reserve2: u64,
+}
+
+struct GosMachoSection64 {
+    name: Vec<u8>,
+    seg: Vec<u8>,
+    addr: u64,
+    size: u64,
+    offset: i64,
+    align: i64,
+    reloff: i64,
+    nreloc: i64,
+    flags: i64,
+    reserve1: u64,
+    reserve2: u64,
+    reserve3: u64,
+}
+
+struct GosMachoNlist32 {
+    name: u64,
+    typ: u8,
+    sect: u8,
+    desc: u64,
+    value: u64,
+}
+
+struct GosMachoNlist64 {
+    name: u64,
+    typ: u8,
+    sect: u8,
+    desc: u64,
+    value: u64,
+}
+
+struct GosMachoRegs386 {
+    ax: u64,
+    bx: u64,
+    cx: u64,
+    dx: u64,
+    di: u64,
+    si: u64,
+    bp: u64,
+    sp: u64,
+    ss: u64,
+    flags: u64,
+    ip: u64,
+    cs: u64,
+    ds: u64,
+    es: u64,
+    fs: u64,
+    gs: u64,
+}
+
+struct GosMachoRegsAmd64 {
+    ax: u64,
+    bx: u64,
+    cx: u64,
+    dx: u64,
+    di: u64,
+    si: u64,
+    bp: u64,
+    sp: u64,
+    r8: u64,
+    r9: u64,
+    r10: u64,
+    r11: u64,
+    r12: u64,
+    r13: u64,
+    r14: u64,
+    r15: u64,
+    ip: u64,
+    flags: u64,
+    cs: u64,
+    fs: u64,
+    gs: u64,
+}
+
+struct GosMachoBytesResult {
+    data: Vec<u8>,
+    err: ptr,
+}
+
+struct GosMachoFileResult {
+    file: GosMachoFile,
+    err: ptr,
+}
+
+struct GosMachoFatFileResult {
+    fat: GosMachoFatFile,
+    err: ptr,
+}
+
+struct GosMachoSegmentResult {
+    seg: GosMachoSegment,
+    found: bool,
+    err: ptr,
+}
+
+struct GosMachoSectionResult {
+    sect: GosMachoSection,
+    found: bool,
+    err: ptr,
+}
+
+struct GosMachoStringsResult {
+    strs: Vec<Vec<u8>>,
+    err: ptr,
+}
+
+struct GosMachoDwarfResult {
+    data: GosDwarfData,
+    err: ptr,
+}
+
+struct GosMachoLoadResult {
+    load: GosMachoLoad,
+    found: bool,
+    err: ptr,
+}
+
+struct GosMachoSymtabResult {
+    symtab: GosMachoSymtab,
+    err: ptr,
+}
+
+struct GosMachoRelocsResult {
+    relocs: Vec<GosMachoReloc>,
+    err: ptr,
+}
+
+struct GosMachoSegment32Result {
+    seg: GosMachoSegment32,
+    err: ptr,
+}
+
+struct GosMachoSegment64Result {
+    seg: GosMachoSegment64,
+    err: ptr,
+}
+
+struct GosMachoSection32Result {
+    sect: GosMachoSection32,
+    err: ptr,
+}
+
+struct GosMachoSection64Result {
+    sect: GosMachoSection64,
+    err: ptr,
+}
+
+struct GosMachoNlistResult {
+    nlist: GosMachoNlist64,
+    err: ptr,
+}
+
+struct GosMachoDemoResult {
+    n: i64,
+    s: Vec<u8>,
+    err: ptr,
+}
+
+fn __go_macho_msg_invalid_magic() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x69u8);
+    v.push(0x6eu8);
+    v.push(0x76u8);
+    v.push(0x61u8);
+    v.push(0x6cu8);
+    v.push(0x69u8);
+    v.push(0x64u8);
+    v.push(0x20u8);
+    v.push(0x6du8);
+    v.push(0x61u8);
+    v.push(0x67u8);
+    v.push(0x69u8);
+    v.push(0x63u8);
+    v.push(0x20u8);
+    v.push(0x6eu8);
+    v.push(0x75u8);
+    v.push(0x6du8);
+    v.push(0x62u8);
+    v.push(0x65u8);
+    v.push(0x72u8);
+    return v;
+}
+
+fn __go_macho_msg_not_fat() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x6eu8);
+    v.push(0x6fu8);
+    v.push(0x74u8);
+    v.push(0x20u8);
+    v.push(0x61u8);
+    v.push(0x20u8);
+    v.push(0x66u8);
+    v.push(0x61u8);
+    v.push(0x74u8);
+    v.push(0x20u8);
+    v.push(0x4du8);
+    v.push(0x61u8);
+    v.push(0x63u8);
+    v.push(0x68u8);
+    v.push(0x2du8);
+    v.push(0x4fu8);
+    v.push(0x20u8);
+    v.push(0x66u8);
+    v.push(0x69u8);
+    v.push(0x6cu8);
+    v.push(0x65u8);
+    return v;
+}
+
+fn __go_macho_msg_no_file_io() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x6eu8);
+    v.push(0x6fu8);
+    v.push(0x20u8);
+    v.push(0x66u8);
+    v.push(0x69u8);
+    v.push(0x6cu8);
+    v.push(0x65u8);
+    v.push(0x20u8);
+    v.push(0x49u8);
+    v.push(0x4fu8);
+    v.push(0x20u8);
+    v.push(0x73u8);
+    v.push(0x75u8);
+    v.push(0x72u8);
+    v.push(0x66u8);
+    v.push(0x61u8);
+    v.push(0x63u8);
+    v.push(0x65u8);
+    v.push(0x20u8);
+    v.push(0x69u8);
+    v.push(0x6eu8);
+    v.push(0x20u8);
+    v.push(0x63u8);
+    v.push(0x6fu8);
+    v.push(0x72u8);
+    v.push(0x70u8);
+    v.push(0x75u8);
+    v.push(0x73u8);
+    return v;
+}
+
+fn __go_macho_msg_too_many_commands() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x74u8);
+    v.push(0x6fu8);
+    v.push(0x6fu8);
+    v.push(0x20u8);
+    v.push(0x6du8);
+    v.push(0x61u8);
+    v.push(0x6eu8);
+    v.push(0x79u8);
+    v.push(0x20u8);
+    v.push(0x6cu8);
+    v.push(0x6fu8);
+    v.push(0x61u8);
+    v.push(0x64u8);
+    v.push(0x20u8);
+    v.push(0x63u8);
+    v.push(0x6fu8);
+    v.push(0x6du8);
+    v.push(0x6du8);
+    v.push(0x61u8);
+    v.push(0x6eu8);
+    v.push(0x64u8);
+    v.push(0x73u8);
+    return v;
+}
+
+fn __go_macho_msg_command_block_too_small() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x63u8);
+    v.push(0x6fu8);
+    v.push(0x6du8);
+    v.push(0x6du8);
+    v.push(0x61u8);
+    v.push(0x6eu8);
+    v.push(0x64u8);
+    v.push(0x20u8);
+    v.push(0x62u8);
+    v.push(0x6cu8);
+    v.push(0x6fu8);
+    v.push(0x63u8);
+    v.push(0x6bu8);
+    v.push(0x20u8);
+    v.push(0x74u8);
+    v.push(0x6fu8);
+    v.push(0x6fu8);
+    v.push(0x20u8);
+    v.push(0x73u8);
+    v.push(0x6du8);
+    v.push(0x61u8);
+    v.push(0x6cu8);
+    v.push(0x6cu8);
+    return v;
+}
+
+fn __go_macho_msg_invalid_command_block_size() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x69u8);
+    v.push(0x6eu8);
+    v.push(0x76u8);
+    v.push(0x61u8);
+    v.push(0x6cu8);
+    v.push(0x69u8);
+    v.push(0x64u8);
+    v.push(0x20u8);
+    v.push(0x63u8);
+    v.push(0x6fu8);
+    v.push(0x6du8);
+    v.push(0x6du8);
+    v.push(0x61u8);
+    v.push(0x6eu8);
+    v.push(0x64u8);
+    v.push(0x20u8);
+    v.push(0x62u8);
+    v.push(0x6cu8);
+    v.push(0x6fu8);
+    v.push(0x63u8);
+    v.push(0x6bu8);
+    v.push(0x20u8);
+    v.push(0x73u8);
+    v.push(0x69u8);
+    v.push(0x7au8);
+    v.push(0x65u8);
+    return v;
+}
+
+fn __go_macho_msg_invalid_path_rpath() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x69u8);
+    v.push(0x6eu8);
+    v.push(0x76u8);
+    v.push(0x61u8);
+    v.push(0x6cu8);
+    v.push(0x69u8);
+    v.push(0x64u8);
+    v.push(0x20u8);
+    v.push(0x70u8);
+    v.push(0x61u8);
+    v.push(0x74u8);
+    v.push(0x68u8);
+    v.push(0x20u8);
+    v.push(0x69u8);
+    v.push(0x6eu8);
+    v.push(0x20u8);
+    v.push(0x72u8);
+    v.push(0x70u8);
+    v.push(0x61u8);
+    v.push(0x74u8);
+    v.push(0x68u8);
+    v.push(0x20u8);
+    v.push(0x63u8);
+    v.push(0x6fu8);
+    v.push(0x6du8);
+    v.push(0x6du8);
+    v.push(0x61u8);
+    v.push(0x6eu8);
+    v.push(0x64u8);
+    return v;
+}
+
+fn __go_macho_msg_invalid_name_dylib() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x69u8);
+    v.push(0x6eu8);
+    v.push(0x76u8);
+    v.push(0x61u8);
+    v.push(0x6cu8);
+    v.push(0x69u8);
+    v.push(0x64u8);
+    v.push(0x20u8);
+    v.push(0x6eu8);
+    v.push(0x61u8);
+    v.push(0x6du8);
+    v.push(0x65u8);
+    v.push(0x20u8);
+    v.push(0x69u8);
+    v.push(0x6eu8);
+    v.push(0x20u8);
+    v.push(0x64u8);
+    v.push(0x79u8);
+    v.push(0x6eu8);
+    v.push(0x61u8);
+    v.push(0x6du8);
+    v.push(0x69u8);
+    v.push(0x63u8);
+    v.push(0x20u8);
+    v.push(0x6cu8);
+    v.push(0x69u8);
+    v.push(0x62u8);
+    v.push(0x72u8);
+    v.push(0x61u8);
+    v.push(0x72u8);
+    v.push(0x79u8);
+    v.push(0x20u8);
+    v.push(0x63u8);
+    v.push(0x6fu8);
+    v.push(0x6du8);
+    v.push(0x6du8);
+    v.push(0x61u8);
+    v.push(0x6eu8);
+    v.push(0x64u8);
+    return v;
+}
+
+fn __go_macho_msg_dysymtab_before_symtab() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x64u8);
+    v.push(0x79u8);
+    v.push(0x6eu8);
+    v.push(0x61u8);
+    v.push(0x6du8);
+    v.push(0x69u8);
+    v.push(0x63u8);
+    v.push(0x20u8);
+    v.push(0x73u8);
+    v.push(0x79u8);
+    v.push(0x6du8);
+    v.push(0x62u8);
+    v.push(0x6fu8);
+    v.push(0x6cu8);
+    v.push(0x20u8);
+    v.push(0x74u8);
+    v.push(0x61u8);
+    v.push(0x62u8);
+    v.push(0x6cu8);
+    v.push(0x65u8);
+    v.push(0x20u8);
+    v.push(0x73u8);
+    v.push(0x65u8);
+    v.push(0x65u8);
+    v.push(0x6eu8);
+    v.push(0x20u8);
+    v.push(0x62u8);
+    v.push(0x65u8);
+    v.push(0x66u8);
+    v.push(0x6fu8);
+    v.push(0x72u8);
+    v.push(0x65u8);
+    v.push(0x20u8);
+    v.push(0x61u8);
+    v.push(0x6eu8);
+    v.push(0x79u8);
+    v.push(0x20u8);
+    v.push(0x6fu8);
+    v.push(0x72u8);
+    v.push(0x64u8);
+    v.push(0x69u8);
+    v.push(0x6eu8);
+    v.push(0x61u8);
+    v.push(0x72u8);
+    v.push(0x79u8);
+    v.push(0x20u8);
+    v.push(0x73u8);
+    v.push(0x79u8);
+    v.push(0x6du8);
+    v.push(0x62u8);
+    v.push(0x6fu8);
+    v.push(0x6cu8);
+    v.push(0x20u8);
+    v.push(0x74u8);
+    v.push(0x61u8);
+    v.push(0x62u8);
+    v.push(0x6cu8);
+    v.push(0x65u8);
+    return v;
+}
+
+fn __go_macho_msg_undef_index_too_big() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x75u8);
+    v.push(0x6eu8);
+    v.push(0x64u8);
+    v.push(0x65u8);
+    v.push(0x66u8);
+    v.push(0x69u8);
+    v.push(0x6eu8);
+    v.push(0x65u8);
+    v.push(0x64u8);
+    v.push(0x20u8);
+    v.push(0x73u8);
+    v.push(0x79u8);
+    v.push(0x6du8);
+    v.push(0x62u8);
+    v.push(0x6fu8);
+    v.push(0x6cu8);
+    v.push(0x73u8);
+    v.push(0x20u8);
+    v.push(0x69u8);
+    v.push(0x6eu8);
+    v.push(0x64u8);
+    v.push(0x65u8);
+    v.push(0x78u8);
+    v.push(0x20u8);
+    v.push(0x69u8);
+    v.push(0x6eu8);
+    v.push(0x20u8);
+    v.push(0x64u8);
+    v.push(0x79u8);
+    v.push(0x6eu8);
+    v.push(0x61u8);
+    v.push(0x6du8);
+    v.push(0x69u8);
+    v.push(0x63u8);
+    v.push(0x20u8);
+    v.push(0x73u8);
+    v.push(0x79u8);
+    v.push(0x6du8);
+    v.push(0x62u8);
+    v.push(0x6fu8);
+    v.push(0x6cu8);
+    v.push(0x20u8);
+    v.push(0x74u8);
+    v.push(0x61u8);
+    v.push(0x62u8);
+    v.push(0x6cu8);
+    v.push(0x65u8);
+    v.push(0x20u8);
+    v.push(0x63u8);
+    v.push(0x6fu8);
+    v.push(0x6du8);
+    v.push(0x6du8);
+    v.push(0x61u8);
+    v.push(0x6eu8);
+    v.push(0x64u8);
+    v.push(0x20u8);
+    v.push(0x69u8);
+    v.push(0x73u8);
+    v.push(0x20u8);
+    v.push(0x67u8);
+    v.push(0x72u8);
+    v.push(0x65u8);
+    v.push(0x61u8);
+    v.push(0x74u8);
+    v.push(0x65u8);
+    v.push(0x72u8);
+    v.push(0x20u8);
+    v.push(0x74u8);
+    v.push(0x68u8);
+    v.push(0x61u8);
+    v.push(0x6eu8);
+    v.push(0x20u8);
+    v.push(0x73u8);
+    v.push(0x79u8);
+    v.push(0x6du8);
+    v.push(0x62u8);
+    v.push(0x6fu8);
+    v.push(0x6cu8);
+    v.push(0x20u8);
+    v.push(0x74u8);
+    v.push(0x61u8);
+    v.push(0x62u8);
+    v.push(0x6cu8);
+    v.push(0x65u8);
+    v.push(0x20u8);
+    v.push(0x6cu8);
+    v.push(0x65u8);
+    v.push(0x6eu8);
+    v.push(0x67u8);
+    v.push(0x74u8);
+    v.push(0x68u8);
+    v.push(0x20u8);
+    v.push(0x28u8);
+    return v;
+}
+
+fn __go_macho_msg_undef_count_too_big() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x6eu8);
+    v.push(0x75u8);
+    v.push(0x6du8);
+    v.push(0x62u8);
+    v.push(0x65u8);
+    v.push(0x72u8);
+    v.push(0x20u8);
+    v.push(0x6fu8);
+    v.push(0x66u8);
+    v.push(0x20u8);
+    v.push(0x75u8);
+    v.push(0x6eu8);
+    v.push(0x64u8);
+    v.push(0x65u8);
+    v.push(0x66u8);
+    v.push(0x69u8);
+    v.push(0x6eu8);
+    v.push(0x65u8);
+    v.push(0x64u8);
+    v.push(0x20u8);
+    v.push(0x73u8);
+    v.push(0x79u8);
+    v.push(0x6du8);
+    v.push(0x62u8);
+    v.push(0x6fu8);
+    v.push(0x6cu8);
+    v.push(0x73u8);
+    v.push(0x20u8);
+    v.push(0x61u8);
+    v.push(0x66u8);
+    v.push(0x74u8);
+    v.push(0x65u8);
+    v.push(0x72u8);
+    v.push(0x20u8);
+    v.push(0x69u8);
+    v.push(0x6eu8);
+    v.push(0x64u8);
+    v.push(0x65u8);
+    v.push(0x78u8);
+    v.push(0x20u8);
+    v.push(0x69u8);
+    v.push(0x6eu8);
+    v.push(0x20u8);
+    v.push(0x64u8);
+    v.push(0x79u8);
+    v.push(0x6eu8);
+    v.push(0x61u8);
+    v.push(0x6du8);
+    v.push(0x69u8);
+    v.push(0x63u8);
+    v.push(0x20u8);
+    v.push(0x73u8);
+    v.push(0x79u8);
+    v.push(0x6du8);
+    v.push(0x62u8);
+    v.push(0x6fu8);
+    v.push(0x6cu8);
+    v.push(0x20u8);
+    v.push(0x74u8);
+    v.push(0x61u8);
+    v.push(0x62u8);
+    v.push(0x6cu8);
+    v.push(0x65u8);
+    v.push(0x20u8);
+    v.push(0x63u8);
+    v.push(0x6fu8);
+    v.push(0x6du8);
+    v.push(0x6du8);
+    v.push(0x61u8);
+    v.push(0x6eu8);
+    v.push(0x64u8);
+    v.push(0x20u8);
+    v.push(0x69u8);
+    v.push(0x73u8);
+    v.push(0x20u8);
+    v.push(0x67u8);
+    v.push(0x72u8);
+    v.push(0x65u8);
+    v.push(0x61u8);
+    v.push(0x74u8);
+    v.push(0x65u8);
+    v.push(0x72u8);
+    v.push(0x20u8);
+    v.push(0x74u8);
+    v.push(0x68u8);
+    v.push(0x61u8);
+    v.push(0x6eu8);
+    v.push(0x20u8);
+    v.push(0x73u8);
+    v.push(0x79u8);
+    v.push(0x6du8);
+    v.push(0x62u8);
+    v.push(0x6fu8);
+    v.push(0x6cu8);
+    v.push(0x20u8);
+    v.push(0x74u8);
+    v.push(0x61u8);
+    v.push(0x62u8);
+    v.push(0x6cu8);
+    v.push(0x65u8);
+    v.push(0x20u8);
+    v.push(0x6cu8);
+    v.push(0x65u8);
+    v.push(0x6eu8);
+    v.push(0x67u8);
+    v.push(0x74u8);
+    v.push(0x68u8);
+    v.push(0x20u8);
+    v.push(0x28u8);
+    return v;
+}
+
+fn __go_macho_msg_invalid_name_symtab() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x69u8);
+    v.push(0x6eu8);
+    v.push(0x76u8);
+    v.push(0x61u8);
+    v.push(0x6cu8);
+    v.push(0x69u8);
+    v.push(0x64u8);
+    v.push(0x20u8);
+    v.push(0x6eu8);
+    v.push(0x61u8);
+    v.push(0x6du8);
+    v.push(0x65u8);
+    v.push(0x20u8);
+    v.push(0x69u8);
+    v.push(0x6eu8);
+    v.push(0x20u8);
+    v.push(0x73u8);
+    v.push(0x79u8);
+    v.push(0x6du8);
+    v.push(0x62u8);
+    v.push(0x6fu8);
+    v.push(0x6cu8);
+    v.push(0x20u8);
+    v.push(0x74u8);
+    v.push(0x61u8);
+    v.push(0x62u8);
+    v.push(0x6cu8);
+    v.push(0x65u8);
+    return v;
+}
+
+fn __go_macho_msg_too_many_symbols() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x74u8);
+    v.push(0x6fu8);
+    v.push(0x6fu8);
+    v.push(0x20u8);
+    v.push(0x6du8);
+    v.push(0x61u8);
+    v.push(0x6eu8);
+    v.push(0x79u8);
+    v.push(0x20u8);
+    v.push(0x73u8);
+    v.push(0x79u8);
+    v.push(0x6du8);
+    v.push(0x62u8);
+    v.push(0x6fu8);
+    v.push(0x6cu8);
+    v.push(0x73u8);
+    return v;
+}
+
+fn __go_macho_msg_missing_symtab() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x6du8);
+    v.push(0x69u8);
+    v.push(0x73u8);
+    v.push(0x73u8);
+    v.push(0x69u8);
+    v.push(0x6eu8);
+    v.push(0x67u8);
+    v.push(0x20u8);
+    v.push(0x73u8);
+    v.push(0x79u8);
+    v.push(0x6du8);
+    v.push(0x62u8);
+    v.push(0x6fu8);
+    v.push(0x6cu8);
+    v.push(0x20u8);
+    v.push(0x74u8);
+    v.push(0x61u8);
+    v.push(0x62u8);
+    v.push(0x6cu8);
+    v.push(0x65u8);
+    return v;
+}
+
+fn __go_macho_msg_invalid_section_offset() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x69u8);
+    v.push(0x6eu8);
+    v.push(0x76u8);
+    v.push(0x61u8);
+    v.push(0x6cu8);
+    v.push(0x69u8);
+    v.push(0x64u8);
+    v.push(0x20u8);
+    v.push(0x73u8);
+    v.push(0x65u8);
+    v.push(0x63u8);
+    v.push(0x74u8);
+    v.push(0x69u8);
+    v.push(0x6fu8);
+    v.push(0x6eu8);
+    v.push(0x20u8);
+    v.push(0x6fu8);
+    v.push(0x66u8);
+    v.push(0x66u8);
+    v.push(0x73u8);
+    v.push(0x65u8);
+    v.push(0x74u8);
+    return v;
+}
+
+fn __go_macho_msg_invalid_section_file_size() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x69u8);
+    v.push(0x6eu8);
+    v.push(0x76u8);
+    v.push(0x61u8);
+    v.push(0x6cu8);
+    v.push(0x69u8);
+    v.push(0x64u8);
+    v.push(0x20u8);
+    v.push(0x73u8);
+    v.push(0x65u8);
+    v.push(0x63u8);
+    v.push(0x74u8);
+    v.push(0x69u8);
+    v.push(0x6fu8);
+    v.push(0x6eu8);
+    v.push(0x20u8);
+    v.push(0x66u8);
+    v.push(0x69u8);
+    v.push(0x6cu8);
+    v.push(0x65u8);
+    v.push(0x20u8);
+    v.push(0x73u8);
+    v.push(0x69u8);
+    v.push(0x7au8);
+    v.push(0x65u8);
+    return v;
+}
+
+fn __go_macho_msg_error_reading_magic() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x65u8);
+    v.push(0x72u8);
+    v.push(0x72u8);
+    v.push(0x6fu8);
+    v.push(0x72u8);
+    v.push(0x20u8);
+    v.push(0x72u8);
+    v.push(0x65u8);
+    v.push(0x61u8);
+    v.push(0x64u8);
+    v.push(0x69u8);
+    v.push(0x6eu8);
+    v.push(0x67u8);
+    v.push(0x20u8);
+    v.push(0x6du8);
+    v.push(0x61u8);
+    v.push(0x67u8);
+    v.push(0x69u8);
+    v.push(0x63u8);
+    v.push(0x20u8);
+    v.push(0x6eu8);
+    v.push(0x75u8);
+    v.push(0x6du8);
+    v.push(0x62u8);
+    v.push(0x65u8);
+    v.push(0x72u8);
+    return v;
+}
+
+fn __go_macho_msg_invalid_fat_header() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x69u8);
+    v.push(0x6eu8);
+    v.push(0x76u8);
+    v.push(0x61u8);
+    v.push(0x6cu8);
+    v.push(0x69u8);
+    v.push(0x64u8);
+    v.push(0x20u8);
+    v.push(0x66u8);
+    v.push(0x61u8);
+    v.push(0x74u8);
+    v.push(0x5fu8);
+    v.push(0x68u8);
+    v.push(0x65u8);
+    v.push(0x61u8);
+    v.push(0x64u8);
+    v.push(0x65u8);
+    v.push(0x72u8);
+    return v;
+}
+
+fn __go_macho_msg_no_images() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x66u8);
+    v.push(0x69u8);
+    v.push(0x6cu8);
+    v.push(0x65u8);
+    v.push(0x20u8);
+    v.push(0x63u8);
+    v.push(0x6fu8);
+    v.push(0x6eu8);
+    v.push(0x74u8);
+    v.push(0x61u8);
+    v.push(0x69u8);
+    v.push(0x6eu8);
+    v.push(0x73u8);
+    v.push(0x20u8);
+    v.push(0x6eu8);
+    v.push(0x6fu8);
+    v.push(0x20u8);
+    v.push(0x69u8);
+    v.push(0x6du8);
+    v.push(0x61u8);
+    v.push(0x67u8);
+    v.push(0x65u8);
+    v.push(0x73u8);
+    return v;
+}
+
+fn __go_macho_msg_invalid_fat_arch() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x69u8);
+    v.push(0x6eu8);
+    v.push(0x76u8);
+    v.push(0x61u8);
+    v.push(0x6cu8);
+    v.push(0x69u8);
+    v.push(0x64u8);
+    v.push(0x20u8);
+    v.push(0x66u8);
+    v.push(0x61u8);
+    v.push(0x74u8);
+    v.push(0x5fu8);
+    v.push(0x61u8);
+    v.push(0x72u8);
+    v.push(0x63u8);
+    v.push(0x68u8);
+    v.push(0x20u8);
+    v.push(0x68u8);
+    v.push(0x65u8);
+    v.push(0x61u8);
+    v.push(0x64u8);
+    v.push(0x65u8);
+    v.push(0x72u8);
+    return v;
+}
+
+fn __go_macho_msg_zlib_magic() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x5au8);
+    v.push(0x4cu8);
+    v.push(0x49u8);
+    v.push(0x42u8);
+    return v;
+}
+
+fn __go_macho_msg_debug_prefix() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x2eu8);
+    v.push(0x64u8);
+    v.push(0x65u8);
+    v.push(0x62u8);
+    v.push(0x75u8);
+    v.push(0x67u8);
+    v.push(0x5fu8);
+    return v;
+}
+
+fn __go_macho_msg_types() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x74u8);
+    v.push(0x79u8);
+    v.push(0x70u8);
+    v.push(0x65u8);
+    v.push(0x73u8);
+    return v;
+}
+
+fn __go_macho_msg_types_prefix() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x74u8);
+    v.push(0x79u8);
+    v.push(0x70u8);
+    v.push(0x65u8);
+    v.push(0x73u8);
+    v.push(0x2du8);
+    return v;
+}
+
+// __go_macho_format_error builds a FormatError error. Go's Error() is msg +
+// (" 'val'" when a val is present) + " in record at byte 0x<hex off>".
+fn __go_macho_format_error(off: i64, msg: Vec<u8>, val: Vec<u8>, has_val: bool) -> ptr {
+    let v: Vec<u8> = Vec::new();
+    __go_b_append(v, __go_dsa_clone_u8(&msg));
+    if has_val {
+        v.push(0x20u8);
+        v.push(0x27u8);
+        __go_b_append(v, __go_dsa_clone_u8(&val));
+        v.push(0x27u8);
+    };
+    v.push(0x20u8);
+    v.push(0x69u8);
+    v.push(0x6eu8);
+    v.push(0x20u8);
+    v.push(0x72u8);
+    v.push(0x65u8);
+    v.push(0x63u8);
+    v.push(0x6fu8);
+    v.push(0x72u8);
+    v.push(0x64u8);
+    v.push(0x20u8);
+    v.push(0x61u8);
+    v.push(0x74u8);
+    v.push(0x20u8);
+    v.push(0x62u8);
+    v.push(0x79u8);
+    v.push(0x74u8);
+    v.push(0x65u8);
+    v.push(0x20u8);
+    v.push(0x30u8);
+    v.push(0x78u8);
+    __go_b_append(v, go_strconv_format_uint(off as u64, 16));
+    return go_errors_new_with_id(v, GO_MACHO_ERR_FORMAT);
+}
+
+fn __go_macho_err_format(off: i64, msg: Vec<u8>) -> ptr {
+    let empty: Vec<u8> = Vec::new();
+    return __go_macho_format_error(off, msg, empty, false);
+}
+
+fn __go_macho_err_format_val(off: i64, msg: Vec<u8>, val: Vec<u8>) -> ptr {
+    return __go_macho_format_error(off, msg, val, true);
+}
+
+fn __go_macho_err_plain(msg: Vec<u8>, target_id: i64) -> ptr {
+    return go_errors_new_with_id(msg, target_id);
+}
+
+fn __go_macho_err_not_fat() -> ptr {
+    return go_errors_new_with_id(__go_macho_msg_not_fat(), GO_MACHO_ERR_NOT_FAT);
+}
+
+// Byte-order readers. Callers bounds-check first (Go's saferio.ReadDataAt
+// returns an error on short reads; the corpus checks lengths before parsing).
+fn __go_macho_rd_u16(data: Vec<u8>, off: i64, big: bool) -> u64 {
+    let a: u64 = data[off] as u64;
+    let b: u64 = data[off + 1] as u64;
+    if big {
+        return (a << 8) | b;
+    };
+    return (b << 8) | a;
+}
+
+fn __go_macho_rd_u32(data: Vec<u8>, off: i64, big: bool) -> u64 {
+    let a: u64 = __go_macho_rd_u16(data, off, big);
+    let b: u64 = __go_macho_rd_u16(data, off + 2, big);
+    if big {
+        return (a << 16) | b;
+    };
+    return (b << 16) | a;
+}
+
+fn __go_macho_rd_u64(data: Vec<u8>, off: i64, big: bool) -> u64 {
+    let a: u64 = __go_macho_rd_u32(data, off, big);
+    let b: u64 = __go_macho_rd_u32(data, off + 4, big);
+    if big {
+        return (a << 32) | b;
+    };
+    return (b << 32) | a;
+}
+
+fn __go_macho_in_range(len: i64, off: i64, n: i64) -> bool {
+    if off < 0 {
+        return false;
+    };
+    if n < 0 {
+        return false;
+    };
+    if off > len {
+        return false;
+    };
+    if n > len - off {
+        return false;
+    };
+    return true;
+}
+
+fn __go_macho_read_at(data: &Vec<u8>, off: i64, n: i64) -> GosMachoBytesResult {
+    if n == 0 {
+        return GosMachoBytesResult { data: Vec::new(), err: go_errors_nil() };
+    };
+    let d = __go_dsa_clone_u8(data);
+    if !__go_macho_in_range(len(d), off, n) {
+        if off >= len(d) {
+            return GosMachoBytesResult { data: Vec::new(), err: go_io_eof() };
+        };
+        return GosMachoBytesResult { data: Vec::new(), err: go_io_err_unexpected_eof() };
+    };
+    return GosMachoBytesResult { data: __go_b_slice(d, off, off + n), err: go_errors_nil() };
+}
+
+// __go_macho_need mirrors binary.Read bounds on a command buffer: EOF when
+// nothing is left, UnexpectedEOF when only part of the struct is present.
+fn __go_macho_need(d: &Vec<u8>, off: i64, n: i64) -> ptr {
+    let l = len(__go_dsa_clone_u8(d));
+    if off >= l {
+        return go_io_eof();
+    };
+    if off + n > l {
+        return go_io_err_unexpected_eof();
+    };
+    return go_errors_nil();
+}
+
+fn __go_macho_cstring(b: Vec<u8>) -> Vec<u8> {
+    let i = 0;
+    while i < len(b) {
+        if b[i] == 0u8 {
+            return __go_b_slice(b, 0, i);
+        };
+        i = i + 1;
+    }
+    return b;
+}
+
+fn __go_macho_bytes_equal(a: &Vec<u8>, b: &Vec<u8>) -> bool {
+    let x = __go_dsa_clone_u8(a);
+    let y = __go_dsa_clone_u8(b);
+    if len(x) != len(y) {
+        return false;
+    };
+    let i = 0;
+    while i < len(x) {
+        if x[i] != y[i] {
+            return false;
+        };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn __go_macho_has_prefix(s: &Vec<u8>, pfx: &Vec<u8>) -> bool {
+    let x = __go_dsa_clone_u8(s);
+    let p = __go_dsa_clone_u8(pfx);
+    if len(x) < len(p) {
+        return false;
+    };
+    let i = 0;
+    while i < len(p) {
+        if x[i] != p[i] {
+            return false;
+        };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn __go_macho_contains_dot(s: &Vec<u8>) -> bool {
+    let x = __go_dsa_clone_u8(s);
+    let i = 0;
+    while i < len(x) {
+        if x[i] == 0x2eu8 {
+            return true;
+        };
+        i = i + 1;
+    }
+    return false;
+}
+
+
+fn __go_macho_empty_file_header() -> GosMachoFileHeader {
+    return GosMachoFileHeader { magic: 0u64, cpu: 0, subcpu: 0, typ: 0, ncmd: 0, cmdsz: 0, flags: 0 };
+}
+
+fn __go_macho_empty_segment_header() -> GosMachoSegmentHeader {
+    return GosMachoSegmentHeader { cmd: 0, len: 0, name: Vec::new(), addr: 0u64, memsz: 0u64, offset: 0u64, filesz: 0u64, maxprot: 0, prot: 0, nsect: 0, flag: 0 };
+}
+
+fn __go_macho_empty_segment() -> GosMachoSegment {
+    return GosMachoSegment { header: __go_macho_empty_segment_header(), raw: Vec::new() };
+}
+
+fn __go_macho_empty_section_header() -> GosMachoSectionHeader {
+    return GosMachoSectionHeader { name: Vec::new(), seg: Vec::new(), addr: 0u64, size: 0u64, offset: 0, align: 0, reloff: 0, nreloc: 0, flags: 0 };
+}
+
+fn __go_macho_empty_section() -> GosMachoSection {
+    return GosMachoSection { header: __go_macho_empty_section_header(), relocs: Vec::new() };
+}
+
+fn __go_macho_empty_symtab_cmd() -> GosMachoSymtabCmd {
+    return GosMachoSymtabCmd { cmd: 0, len: 0, symoff: 0, nsyms: 0, stroff: 0, strsize: 0 };
+}
+
+fn __go_macho_empty_dysymtab_cmd() -> GosMachoDysymtabCmd {
+    return GosMachoDysymtabCmd { cmd: 0, len: 0, ilocalsym: 0, nlocalsym: 0, iextdefsym: 0, nextdefsym: 0, iundefsym: 0, nundefsym: 0, tocoffset: 0, ntoc: 0, modtaboff: 0, nmodtab: 0, extrefsymoff: 0, nextrefsyms: 0, indirectsymoff: 0, nindirectsyms: 0, extreloff: 0, nextrel: 0, locreloff: 0, nlocrel: 0 };
+}
+
+fn __go_macho_empty_dylib_cmd() -> GosMachoDylibCmd {
+    return GosMachoDylibCmd { cmd: 0, len: 0, name: 0, time: 0, current_version: 0, compat_version: 0 };
+}
+
+fn __go_macho_empty_rpath_cmd() -> GosMachoRpathCmd {
+    return GosMachoRpathCmd { cmd: 0, len: 0, path: 0 };
+}
+
+fn __go_macho_empty_symtab() -> GosMachoSymtab {
+    return GosMachoSymtab { raw: Vec::new(), cmd: __go_macho_empty_symtab_cmd(), syms: Vec::new() };
+}
+
+fn __go_macho_empty_dysymtab() -> GosMachoDysymtab {
+    return GosMachoDysymtab { raw: Vec::new(), cmd: __go_macho_empty_dysymtab_cmd(), indirect_syms: Vec::new() };
+}
+
+fn __go_macho_empty_file() -> GosMachoFile {
+    return GosMachoFile { header: __go_macho_empty_file_header(), big: false, data: Vec::new(), loads: Vec::new(), segments: Vec::new(), sections: Vec::new(), dylibs: Vec::new(), rpaths: Vec::new(), symtab: __go_macho_empty_symtab(), has_symtab: false, dysymtab: __go_macho_empty_dysymtab(), has_dysymtab: false };
+}
+
+fn __go_macho_empty_fat_arch_header() -> GosMachoFatArchHeader {
+    return GosMachoFatArchHeader { cpu: 0, subcpu: 0, offset: 0, size: 0, align: 0 };
+}
+
+fn __go_macho_empty_fat_file() -> GosMachoFatFile {
+    return GosMachoFatFile { magic: 0u64, arches: Vec::new() };
+}
+
+fn __go_macho_empty_segment32() -> GosMachoSegment32 {
+    return GosMachoSegment32 { cmd: 0, len: 0, name: Vec::new(), addr: 0u64, memsz: 0u64, offset: 0u64, filesz: 0u64, maxprot: 0, prot: 0, nsect: 0, flag: 0 };
+}
+
+fn __go_macho_empty_segment64() -> GosMachoSegment64 {
+    return GosMachoSegment64 { cmd: 0, len: 0, name: Vec::new(), addr: 0u64, memsz: 0u64, offset: 0u64, filesz: 0u64, maxprot: 0, prot: 0, nsect: 0, flag: 0 };
+}
+
+fn __go_macho_empty_section32() -> GosMachoSection32 {
+    return GosMachoSection32 { name: Vec::new(), seg: Vec::new(), addr: 0u64, size: 0u64, offset: 0, align: 0, reloff: 0, nreloc: 0, flags: 0, reserve1: 0u64, reserve2: 0u64 };
+}
+
+fn __go_macho_empty_section64() -> GosMachoSection64 {
+    return GosMachoSection64 { name: Vec::new(), seg: Vec::new(), addr: 0u64, size: 0u64, offset: 0, align: 0, reloff: 0, nreloc: 0, flags: 0, reserve1: 0u64, reserve2: 0u64, reserve3: 0u64 };
+}
+
+fn __go_macho_empty_nlist64() -> GosMachoNlist64 {
+    return GosMachoNlist64 { name: 0u64, typ: 0u8, sect: 0u8, desc: 0u64, value: 0u64 };
+}
+
+fn __go_macho_name16(d: &Vec<u8>, off: i64) -> Vec<u8> {
+    let dd = __go_dsa_clone_u8(d);
+    return __go_macho_cstring(__go_b_slice(dd, off, off + 16));
+}
+
+fn __go_macho_read_segment32(d: &Vec<u8>, off: i64, big: bool) -> GosMachoSegment32Result {
+    let e = __go_macho_need(d, off, 56);
+    if e != go_errors_nil() {
+        return GosMachoSegment32Result { seg: __go_macho_empty_segment32(), err: e };
+    };
+    let dd = __go_dsa_clone_u8(d);
+    let seg = GosMachoSegment32 { cmd: __go_macho_rd_u32(dd, off, big) as i64, len: __go_macho_rd_u32(dd, off + 4, big) as i64, name: __go_macho_name16(d, off + 8), addr: __go_macho_rd_u32(dd, off + 24, big), memsz: __go_macho_rd_u32(dd, off + 28, big), offset: __go_macho_rd_u32(dd, off + 32, big), filesz: __go_macho_rd_u32(dd, off + 36, big), maxprot: __go_macho_rd_u32(dd, off + 40, big) as i64, prot: __go_macho_rd_u32(dd, off + 44, big) as i64, nsect: __go_macho_rd_u32(dd, off + 48, big) as i64, flag: __go_macho_rd_u32(dd, off + 52, big) as i64 };
+    return GosMachoSegment32Result { seg: seg, err: go_errors_nil() };
+}
+
+fn __go_macho_read_segment64(d: &Vec<u8>, off: i64, big: bool) -> GosMachoSegment64Result {
+    let e = __go_macho_need(d, off, 72);
+    if e != go_errors_nil() {
+        return GosMachoSegment64Result { seg: __go_macho_empty_segment64(), err: e };
+    };
+    let dd = __go_dsa_clone_u8(d);
+    let seg = GosMachoSegment64 { cmd: __go_macho_rd_u32(dd, off, big) as i64, len: __go_macho_rd_u32(dd, off + 4, big) as i64, name: __go_macho_name16(d, off + 8), addr: __go_macho_rd_u64(dd, off + 24, big), memsz: __go_macho_rd_u64(dd, off + 32, big), offset: __go_macho_rd_u64(dd, off + 40, big), filesz: __go_macho_rd_u64(dd, off + 48, big), maxprot: __go_macho_rd_u32(dd, off + 56, big) as i64, prot: __go_macho_rd_u32(dd, off + 60, big) as i64, nsect: __go_macho_rd_u32(dd, off + 64, big) as i64, flag: __go_macho_rd_u32(dd, off + 68, big) as i64 };
+    return GosMachoSegment64Result { seg: seg, err: go_errors_nil() };
+}
+
+fn __go_macho_read_section32(d: &Vec<u8>, off: i64, big: bool) -> GosMachoSection32Result {
+    let e = __go_macho_need(d, off, 68);
+    if e != go_errors_nil() {
+        return GosMachoSection32Result { sect: __go_macho_empty_section32(), err: e };
+    };
+    let dd = __go_dsa_clone_u8(d);
+    let sect = GosMachoSection32 { name: __go_macho_name16(d, off), seg: __go_macho_name16(d, off + 16), addr: __go_macho_rd_u32(dd, off + 32, big), size: __go_macho_rd_u32(dd, off + 36, big), offset: __go_macho_rd_u32(dd, off + 40, big) as i64, align: __go_macho_rd_u32(dd, off + 44, big) as i64, reloff: __go_macho_rd_u32(dd, off + 48, big) as i64, nreloc: __go_macho_rd_u32(dd, off + 52, big) as i64, flags: __go_macho_rd_u32(dd, off + 56, big) as i64, reserve1: __go_macho_rd_u32(dd, off + 60, big), reserve2: __go_macho_rd_u32(dd, off + 64, big) };
+    return GosMachoSection32Result { sect: sect, err: go_errors_nil() };
+}
+
+fn __go_macho_read_section64(d: &Vec<u8>, off: i64, big: bool) -> GosMachoSection64Result {
+    let e = __go_macho_need(d, off, 80);
+    if e != go_errors_nil() {
+        return GosMachoSection64Result { sect: __go_macho_empty_section64(), err: e };
+    };
+    let dd = __go_dsa_clone_u8(d);
+    let sect = GosMachoSection64 { name: __go_macho_name16(d, off), seg: __go_macho_name16(d, off + 16), addr: __go_macho_rd_u64(dd, off + 32, big), size: __go_macho_rd_u64(dd, off + 40, big), offset: __go_macho_rd_u32(dd, off + 48, big) as i64, align: __go_macho_rd_u32(dd, off + 52, big) as i64, reloff: __go_macho_rd_u32(dd, off + 56, big) as i64, nreloc: __go_macho_rd_u32(dd, off + 60, big) as i64, flags: __go_macho_rd_u32(dd, off + 64, big) as i64, reserve1: __go_macho_rd_u32(dd, off + 68, big), reserve2: __go_macho_rd_u32(dd, off + 72, big), reserve3: __go_macho_rd_u32(dd, off + 76, big) };
+    return GosMachoSection64Result { sect: sect, err: go_errors_nil() };
+}
+
+fn __go_macho_read_nlist(d: Vec<u8>, off: i64, is64: bool, big: bool) -> GosMachoNlistResult {
+    let sz: i64 = 12;
+    if is64 {
+        sz = 16;
+    };
+    let e = __go_macho_need(&d, off, sz);
+    if e != go_errors_nil() {
+        return GosMachoNlistResult { nlist: __go_macho_empty_nlist64(), err: e };
+    };
+    if is64 {
+        let nl = GosMachoNlist64 { name: __go_macho_rd_u32(d, off, big), typ: d[off + 4], sect: d[off + 5], desc: __go_macho_rd_u16(d, off + 6, big), value: __go_macho_rd_u64(d, off + 8, big) };
+        return GosMachoNlistResult { nlist: nl, err: go_errors_nil() };
+    };
+    let nl = GosMachoNlist64 { name: __go_macho_rd_u32(d, off, big), typ: d[off + 4], sect: d[off + 5], desc: __go_macho_rd_u16(d, off + 6, big), value: __go_macho_rd_u32(d, off + 8, big) };
+    return GosMachoNlistResult { nlist: nl, err: go_errors_nil() };
+}
+
+fn __go_macho_parse_symtab(symdat: Vec<u8>, strtab: Vec<u8>, cmd: GosMachoSymtabCmd, raw: Vec<u8>, offset: i64, big: bool, magic: u64) -> GosMachoSymtabResult {
+    if cmd.nsyms > 288230376151711743 {
+        return GosMachoSymtabResult { symtab: __go_macho_empty_symtab(), err: __go_macho_err_format(offset, __go_macho_msg_too_many_symbols()) };
+    };
+    let syms: Vec<GosMachoSymbol> = Vec::new();
+    let symsz: i64 = 16;
+    if magic != GO_MACHO_MAGIC64 {
+        symsz = 12;
+    };
+    let i = 0;
+    while i < cmd.nsyms {
+        let base = i * symsz;
+        let r = __go_macho_read_nlist(symdat, base, magic == GO_MACHO_MAGIC64, big);
+        if r.err != go_errors_nil() {
+            return GosMachoSymtabResult { symtab: __go_macho_empty_symtab(), err: r.err };
+        };
+        let nl = r.nlist;
+        if nl.name >= len(strtab) as u64 {
+            return GosMachoSymtabResult { symtab: __go_macho_empty_symtab(), err: __go_macho_err_format_val(offset, __go_macho_msg_invalid_name_symtab(), go_strconv_format_uint(nl.name, 10)) };
+        };
+        let nm = __go_macho_cstring(__go_b_slice(__go_dsa_clone_u8(&strtab), nl.name as i64, len(strtab)));
+        if __go_macho_contains_dot(&nm) && nm[0] == 0x5fu8 {
+            nm = __go_b_slice(nm, 1, len(nm));
+        };
+        let sym = GosMachoSymbol { name: nm, typ: nl.typ, sect: nl.sect, desc: nl.desc, value: nl.value };
+        syms.push(sym);
+        i = i + 1;
+    }
+    let st = GosMachoSymtab { raw: raw, cmd: cmd, syms: syms };
+    return GosMachoSymtabResult { symtab: st, err: go_errors_nil() };
+}
+
+fn __go_macho_parse_relocs(data: &Vec<u8>, reloff: i64, nreloc: i64, big: bool) -> GosMachoRelocsResult {
+    let relocs: Vec<GosMachoReloc> = Vec::new();
+    if nreloc == 0 {
+        return GosMachoRelocsResult { relocs: relocs, err: go_errors_nil() };
+    };
+    let rd_r = __go_macho_read_at(data, reloff, nreloc * 8);
+    if rd_r.err != go_errors_nil() {
+        return GosMachoRelocsResult { relocs: Vec::new(), err: rd_r.err };
+    };
+    let reldat = rd_r.data;
+    let i = 0;
+    while i < nreloc {
+        let addr: u64 = __go_macho_rd_u32(reldat, i * 8, big);
+        let symnum: u64 = __go_macho_rd_u32(reldat, i * 8 + 4, big);
+        if (addr & 2147483648u64) != 0u64 {
+            let rel = GosMachoReloc { addr: addr & 16777215u64, value: symnum, typ: ((addr >> 24) & 15u64) as u8, len: ((addr >> 28) & 3u64) as u8, pcrel: (addr & 1073741824u64) != 0u64, external: false, scattered: true };
+            relocs.push(rel);
+        } else {
+            if big {
+                let rel = GosMachoReloc { addr: addr, value: symnum >> 8, typ: (symnum & 15u64) as u8, len: ((symnum >> 5) & 3u64) as u8, pcrel: (symnum & 128u64) != 0u64, external: (symnum & 16u64) != 0u64, scattered: false };
+                relocs.push(rel);
+            } else {
+                let rel = GosMachoReloc { addr: addr, value: symnum & 16777215u64, typ: ((symnum >> 28) & 15u64) as u8, len: ((symnum >> 25) & 3u64) as u8, pcrel: (symnum & 16777216u64) != 0u64, external: (symnum & 134217728u64) != 0u64, scattered: false };
+                relocs.push(rel);
+            };
+        };
+        i = i + 1;
+    }
+    return GosMachoRelocsResult { relocs: relocs, err: go_errors_nil() };
+}
+
+
+fn __go_macho_msg_dup_arch_prefix() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x64u8);
+    v.push(0x75u8);
+    v.push(0x70u8);
+    v.push(0x6cu8);
+    v.push(0x69u8);
+    v.push(0x63u8);
+    v.push(0x61u8);
+    v.push(0x74u8);
+    v.push(0x65u8);
+    v.push(0x20u8);
+    v.push(0x61u8);
+    v.push(0x72u8);
+    v.push(0x63u8);
+    v.push(0x68u8);
+    v.push(0x69u8);
+    v.push(0x74u8);
+    v.push(0x65u8);
+    v.push(0x63u8);
+    v.push(0x74u8);
+    v.push(0x75u8);
+    v.push(0x72u8);
+    v.push(0x65u8);
+    v.push(0x20u8);
+    v.push(0x63u8);
+    v.push(0x70u8);
+    v.push(0x75u8);
+    v.push(0x3du8);
+    return v;
+}
+
+fn __go_macho_msg_dup_arch_mid() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x2cu8);
+    v.push(0x20u8);
+    v.push(0x73u8);
+    v.push(0x75u8);
+    v.push(0x62u8);
+    v.push(0x63u8);
+    v.push(0x70u8);
+    v.push(0x75u8);
+    v.push(0x3du8);
+    v.push(0x30u8);
+    v.push(0x78u8);
+    return v;
+}
+
+fn __go_macho_msg_type_mismatch_a() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x4du8);
+    v.push(0x61u8);
+    v.push(0x63u8);
+    v.push(0x68u8);
+    v.push(0x2du8);
+    v.push(0x4fu8);
+    v.push(0x20u8);
+    v.push(0x74u8);
+    v.push(0x79u8);
+    v.push(0x70u8);
+    v.push(0x65u8);
+    v.push(0x20u8);
+    v.push(0x66u8);
+    v.push(0x6fu8);
+    v.push(0x72u8);
+    v.push(0x20u8);
+    v.push(0x61u8);
+    v.push(0x72u8);
+    v.push(0x63u8);
+    v.push(0x68u8);
+    v.push(0x69u8);
+    v.push(0x74u8);
+    v.push(0x65u8);
+    v.push(0x63u8);
+    v.push(0x74u8);
+    v.push(0x75u8);
+    v.push(0x72u8);
+    v.push(0x65u8);
+    v.push(0x20u8);
+    v.push(0x23u8);
+    return v;
+}
+
+fn __go_macho_msg_type_mismatch_b() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x20u8);
+    v.push(0x28u8);
+    v.push(0x74u8);
+    v.push(0x79u8);
+    v.push(0x70u8);
+    v.push(0x65u8);
+    v.push(0x3du8);
+    v.push(0x30u8);
+    v.push(0x78u8);
+    return v;
+}
+
+fn __go_macho_msg_type_mismatch_c() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x29u8);
+    v.push(0x20u8);
+    v.push(0x64u8);
+    v.push(0x6fu8);
+    v.push(0x65u8);
+    v.push(0x73u8);
+    v.push(0x20u8);
+    v.push(0x6eu8);
+    v.push(0x6fu8);
+    v.push(0x74u8);
+    v.push(0x20u8);
+    v.push(0x6du8);
+    v.push(0x61u8);
+    v.push(0x74u8);
+    v.push(0x63u8);
+    v.push(0x68u8);
+    v.push(0x20u8);
+    v.push(0x66u8);
+    v.push(0x69u8);
+    v.push(0x72u8);
+    v.push(0x73u8);
+    v.push(0x74u8);
+    v.push(0x20u8);
+    v.push(0x28u8);
+    v.push(0x74u8);
+    v.push(0x79u8);
+    v.push(0x70u8);
+    v.push(0x65u8);
+    v.push(0x3du8);
+    v.push(0x30u8);
+    v.push(0x78u8);
+    return v;
+}
+
+fn __go_macho_msg_type_mismatch_d() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x29u8);
+    return v;
+}
+
+fn __go_macho_new_file(data: Vec<u8>) -> GosMachoFileResult {
+    if len(data) < 4 {
+        return GosMachoFileResult { file: __go_macho_empty_file(), err: go_io_eof() };
+    };
+    let ident = __go_b_slice(__go_dsa_clone_u8(&data), 0, 4);
+    let le: u64 = __go_macho_rd_u32(ident, 0, false);
+    let be: u64 = __go_macho_rd_u32(ident, 0, true);
+    let big: bool = false;
+    let magic: u64 = 0u64;
+    if (be & 4294967294u64) == 4277009102u64 {
+        big = true;
+        magic = be;
+    } else {
+        if (le & 4294967294u64) == 4277009102u64 {
+            big = false;
+            magic = le;
+        } else {
+            return GosMachoFileResult { file: __go_macho_empty_file(), err: __go_macho_err_format(0, __go_macho_msg_invalid_magic()) };
+        };
+    };
+    let hdrsize: i64 = 28;
+    if magic == GO_MACHO_MAGIC64 {
+        hdrsize = 32;
+    };
+    if len(data) < hdrsize {
+        return GosMachoFileResult { file: __go_macho_empty_file(), err: go_io_err_unexpected_eof() };
+    };
+    let dat0 = __go_dsa_clone_u8(&data);
+    let hdr = GosMachoFileHeader { magic: magic, cpu: __go_macho_rd_u32(dat0, 4, big) as i64, subcpu: __go_macho_rd_u32(dat0, 8, big) as i64, typ: __go_macho_rd_u32(dat0, 12, big) as i64, ncmd: __go_macho_rd_u32(dat0, 16, big) as i64, cmdsz: __go_macho_rd_u32(dat0, 20, big) as i64, flags: __go_macho_rd_u32(dat0, 24, big) as i64 };
+    let dat_r = __go_macho_read_at(&data, hdrsize, hdr.cmdsz);
+    if dat_r.err != go_errors_nil() {
+        return GosMachoFileResult { file: __go_macho_empty_file(), err: dat_r.err };
+    };
+    let dat = dat_r.data;
+    if hdr.ncmd > 576460752303423487 {
+        return GosMachoFileResult { file: __go_macho_empty_file(), err: __go_macho_err_format(hdrsize, __go_macho_msg_too_many_commands()) };
+    };
+    let ncmd = hdr.ncmd;
+    let f = __go_macho_empty_file();
+    f.header = hdr;
+    f.big = big;
+    f.data = __go_dsa_clone_u8(&data);
+    let offset = hdrsize;
+    let i = 0;
+    while i < ncmd {
+        if len(dat) < 8 {
+            return GosMachoFileResult { file: __go_macho_empty_file(), err: __go_macho_err_format(offset, __go_macho_msg_command_block_too_small()) };
+        };
+        let cmd: i64 = __go_macho_rd_u32(dat, 0, big) as i64;
+        let siz: i64 = __go_macho_rd_u32(dat, 4, big) as i64;
+        if siz < 8 || siz > len(dat) {
+            return GosMachoFileResult { file: __go_macho_empty_file(), err: __go_macho_err_format(offset, __go_macho_msg_invalid_command_block_size()) };
+        };
+        let cmddat = __go_b_slice(__go_dsa_clone_u8(&dat), 0, siz);
+        dat = __go_b_slice(dat, siz, len(dat));
+        offset = offset + siz;
+        let is_seg = false;
+        let seg_off: u64 = 0u64;
+        let seg_filesz: u64 = 0u64;
+        if cmd == GO_MACHO_LOAD_SEGMENT {
+            let r32 = __go_macho_read_segment32(&cmddat, 0, big);
+            if r32.err != go_errors_nil() {
+                return GosMachoFileResult { file: __go_macho_empty_file(), err: r32.err };
+            };
+            let s32 = r32.seg;
+            let sh = GosMachoSegmentHeader { cmd: s32.cmd, len: s32.len, name: __go_macho_name16(&cmddat, 8), addr: s32.addr, memsz: s32.memsz, offset: s32.offset, filesz: s32.filesz, maxprot: s32.maxprot, prot: s32.prot, nsect: s32.nsect, flag: s32.flag };
+            let seg = GosMachoSegment { header: sh, raw: __go_dsa_clone_u8(&cmddat) };
+            let sidx = len(f.segments);
+            f.segments.push(seg);
+            is_seg = true;
+            seg_off = s32.offset;
+            seg_filesz = s32.filesz;
+            let ld = GosMachoLoad { kind: 1, raw: __go_dsa_clone_u8(&cmddat), seg: sidx, dylib: -1, symtab: -1, dysymtab: -1, rpath: -1 };
+            f.loads.push(ld);
+            let j = 0;
+            while j < s32.nsect {
+                let rs = __go_macho_read_section32(&cmddat, 56 + j * 68, big);
+                if rs.err != go_errors_nil() {
+                    return GosMachoFileResult { file: __go_macho_empty_file(), err: rs.err };
+                };
+                let sh32 = rs.sect;
+                let shh = GosMachoSectionHeader { name: __go_macho_name16(&cmddat, 56 + j * 68), seg: __go_macho_name16(&cmddat, 56 + j * 68 + 16), addr: sh32.addr, size: sh32.size, offset: sh32.offset, align: sh32.align, reloff: sh32.reloff, nreloc: sh32.nreloc, flags: sh32.flags };
+                let rr = __go_macho_parse_relocs(&data, shh.reloff, shh.nreloc, big);
+                if rr.err != go_errors_nil() {
+                    return GosMachoFileResult { file: __go_macho_empty_file(), err: rr.err };
+                };
+                let sect = GosMachoSection { header: shh, relocs: rr.relocs };
+                f.sections.push(sect);
+                j = j + 1;
+            }
+        } else if cmd == GO_MACHO_LOAD_SEGMENT64 {
+            let r64 = __go_macho_read_segment64(&cmddat, 0, big);
+            if r64.err != go_errors_nil() {
+                return GosMachoFileResult { file: __go_macho_empty_file(), err: r64.err };
+            };
+            let s64 = r64.seg;
+            let sh = GosMachoSegmentHeader { cmd: s64.cmd, len: s64.len, name: __go_macho_name16(&cmddat, 8), addr: s64.addr, memsz: s64.memsz, offset: s64.offset, filesz: s64.filesz, maxprot: s64.maxprot, prot: s64.prot, nsect: s64.nsect, flag: s64.flag };
+            let seg = GosMachoSegment { header: sh, raw: __go_dsa_clone_u8(&cmddat) };
+            let sidx = len(f.segments);
+            f.segments.push(seg);
+            is_seg = true;
+            seg_off = s64.offset;
+            seg_filesz = s64.filesz;
+            let ld = GosMachoLoad { kind: 1, raw: __go_dsa_clone_u8(&cmddat), seg: sidx, dylib: -1, symtab: -1, dysymtab: -1, rpath: -1 };
+            f.loads.push(ld);
+            let j = 0;
+            while j < s64.nsect {
+                let rs = __go_macho_read_section64(&cmddat, 72 + j * 80, big);
+                if rs.err != go_errors_nil() {
+                    return GosMachoFileResult { file: __go_macho_empty_file(), err: rs.err };
+                };
+                let sh64 = rs.sect;
+                let shh = GosMachoSectionHeader { name: __go_macho_name16(&cmddat, 72 + j * 80), seg: __go_macho_name16(&cmddat, 72 + j * 80 + 16), addr: sh64.addr, size: sh64.size, offset: sh64.offset, align: sh64.align, reloff: sh64.reloff, nreloc: sh64.nreloc, flags: sh64.flags };
+                let rr = __go_macho_parse_relocs(&data, shh.reloff, shh.nreloc, big);
+                if rr.err != go_errors_nil() {
+                    return GosMachoFileResult { file: __go_macho_empty_file(), err: rr.err };
+                };
+                let sect = GosMachoSection { header: shh, relocs: rr.relocs };
+                f.sections.push(sect);
+                j = j + 1;
+            }
+        } else if cmd == GO_MACHO_LOAD_SYMTAB {
+            let e = __go_macho_need(&cmddat, 0, 24);
+            if e != go_errors_nil() {
+                return GosMachoFileResult { file: __go_macho_empty_file(), err: e };
+            };
+            let scmd = GosMachoSymtabCmd { cmd: cmd, len: siz, symoff: __go_macho_rd_u32(cmddat, 8, big) as i64, nsyms: __go_macho_rd_u32(cmddat, 12, big) as i64, stroff: __go_macho_rd_u32(cmddat, 16, big) as i64, strsize: __go_macho_rd_u32(cmddat, 20, big) as i64 };
+            let str_r = __go_macho_read_at(&data, scmd.stroff, scmd.strsize);
+            if str_r.err != go_errors_nil() {
+                return GosMachoFileResult { file: __go_macho_empty_file(), err: str_r.err };
+            };
+            let symsz: i64 = 16;
+            if magic != GO_MACHO_MAGIC64 {
+                symsz = 12;
+            };
+            let sym_r = __go_macho_read_at(&data, scmd.symoff, scmd.nsyms * symsz);
+            if sym_r.err != go_errors_nil() {
+                return GosMachoFileResult { file: __go_macho_empty_file(), err: sym_r.err };
+            };
+            let ps = __go_macho_parse_symtab(sym_r.data, str_r.data, scmd, __go_dsa_clone_u8(&cmddat), offset, big, magic);
+            if ps.err != go_errors_nil() {
+                return GosMachoFileResult { file: __go_macho_empty_file(), err: ps.err };
+            };
+            f.symtab = ps.symtab;
+            f.has_symtab = true;
+            let ld = GosMachoLoad { kind: 2, raw: cmddat, seg: -1, dylib: -1, symtab: 0, dysymtab: -1, rpath: -1 };
+            f.loads.push(ld);
+        } else if cmd == GO_MACHO_LOAD_DYSYMTAB {
+            let e = __go_macho_need(&cmddat, 0, 80);
+            if e != go_errors_nil() {
+                return GosMachoFileResult { file: __go_macho_empty_file(), err: e };
+            };
+            let dcmd = GosMachoDysymtabCmd { cmd: cmd, len: siz, ilocalsym: __go_macho_rd_u32(cmddat, 8, big) as i64, nlocalsym: __go_macho_rd_u32(cmddat, 12, big) as i64, iextdefsym: __go_macho_rd_u32(cmddat, 16, big) as i64, nextdefsym: __go_macho_rd_u32(cmddat, 20, big) as i64, iundefsym: __go_macho_rd_u32(cmddat, 24, big) as i64, nundefsym: __go_macho_rd_u32(cmddat, 28, big) as i64, tocoffset: __go_macho_rd_u32(cmddat, 32, big) as i64, ntoc: __go_macho_rd_u32(cmddat, 36, big) as i64, modtaboff: __go_macho_rd_u32(cmddat, 40, big) as i64, nmodtab: __go_macho_rd_u32(cmddat, 44, big) as i64, extrefsymoff: __go_macho_rd_u32(cmddat, 48, big) as i64, nextrefsyms: __go_macho_rd_u32(cmddat, 52, big) as i64, indirectsymoff: __go_macho_rd_u32(cmddat, 56, big) as i64, nindirectsyms: __go_macho_rd_u32(cmddat, 60, big) as i64, extreloff: __go_macho_rd_u32(cmddat, 64, big) as i64, nextrel: __go_macho_rd_u32(cmddat, 68, big) as i64, locreloff: __go_macho_rd_u32(cmddat, 72, big) as i64, nlocrel: __go_macho_rd_u32(cmddat, 76, big) as i64 };
+            if !f.has_symtab {
+                return GosMachoFileResult { file: __go_macho_empty_file(), err: __go_macho_err_format(offset, __go_macho_msg_dysymtab_before_symtab()) };
+            };
+            if dcmd.iundefsym > len(f.symtab.syms) {
+                let m = __go_macho_msg_undef_index_too_big();
+                __go_b_append(m, go_strconv_format_int(dcmd.iundefsym, 10));
+                m.push(0x20u8);
+                m.push(0x3eu8);
+                m.push(0x20u8);
+                __go_b_append(m, go_strconv_format_int(len(f.symtab.syms), 10));
+                m.push(0x29u8);
+                return GosMachoFileResult { file: __go_macho_empty_file(), err: __go_macho_err_format(offset, m) };
+            };
+            if dcmd.iundefsym + dcmd.nundefsym > len(f.symtab.syms) {
+                let m = __go_macho_msg_undef_count_too_big();
+                __go_b_append(m, go_strconv_format_int(dcmd.iundefsym + dcmd.nundefsym, 10));
+                m.push(0x20u8);
+                m.push(0x3eu8);
+                m.push(0x20u8);
+                __go_b_append(m, go_strconv_format_int(len(f.symtab.syms), 10));
+                m.push(0x29u8);
+                return GosMachoFileResult { file: __go_macho_empty_file(), err: __go_macho_err_format(offset, m) };
+            };
+            let id_r = __go_macho_read_at(&data, dcmd.indirectsymoff, dcmd.nindirectsyms * 4);
+            if id_r.err != go_errors_nil() {
+                return GosMachoFileResult { file: __go_macho_empty_file(), err: id_r.err };
+            };
+            let idat = id_r.data;
+            let ind: Vec<u64> = Vec::new();
+            let k = 0;
+            while k < dcmd.nindirectsyms {
+                ind.push(__go_macho_rd_u32(idat, k * 4, big));
+                k = k + 1;
+            }
+            let dt = GosMachoDysymtab { raw: __go_dsa_clone_u8(&cmddat), cmd: dcmd, indirect_syms: ind };
+            f.dysymtab = dt;
+            f.has_dysymtab = true;
+            let ld = GosMachoLoad { kind: 3, raw: cmddat, seg: -1, dylib: -1, symtab: -1, dysymtab: 0, rpath: -1 };
+            f.loads.push(ld);
+        } else if cmd == GO_MACHO_LOAD_DYLIB {
+            let e = __go_macho_need(&cmddat, 0, 24);
+            if e != go_errors_nil() {
+                return GosMachoFileResult { file: __go_macho_empty_file(), err: e };
+            };
+            let nm_off: i64 = __go_macho_rd_u32(cmddat, 8, big) as i64;
+            if nm_off >= len(cmddat) {
+                return GosMachoFileResult { file: __go_macho_empty_file(), err: __go_macho_err_format_val(offset, __go_macho_msg_invalid_name_dylib(), go_strconv_format_uint(nm_off as u64, 10)) };
+            };
+            let nm = __go_macho_cstring(__go_b_slice(__go_dsa_clone_u8(&cmddat), nm_off, len(cmddat)));
+            let dy = GosMachoDylib { raw: __go_dsa_clone_u8(&cmddat), name: nm, time: __go_macho_rd_u32(cmddat, 12, big) as i64, current_version: __go_macho_rd_u32(cmddat, 16, big) as i64, compat_version: __go_macho_rd_u32(cmddat, 20, big) as i64 };
+            let didx = len(f.dylibs);
+            f.dylibs.push(dy);
+            let ld = GosMachoLoad { kind: 4, raw: cmddat, seg: -1, dylib: didx, symtab: -1, dysymtab: -1, rpath: -1 };
+            f.loads.push(ld);
+        } else if cmd == GO_MACHO_LOAD_RPATH {
+            let e = __go_macho_need(&cmddat, 0, 12);
+            if e != go_errors_nil() {
+                return GosMachoFileResult { file: __go_macho_empty_file(), err: e };
+            };
+            let p_off: i64 = __go_macho_rd_u32(cmddat, 8, big) as i64;
+            if p_off >= len(cmddat) {
+                return GosMachoFileResult { file: __go_macho_empty_file(), err: __go_macho_err_format_val(offset, __go_macho_msg_invalid_path_rpath(), go_strconv_format_uint(p_off as u64, 10)) };
+            };
+            let pth = __go_macho_cstring(__go_b_slice(__go_dsa_clone_u8(&cmddat), p_off, len(cmddat)));
+            let rp = GosMachoRpath { raw: __go_dsa_clone_u8(&cmddat), path: pth };
+            let ridx = len(f.rpaths);
+            f.rpaths.push(rp);
+            let ld = GosMachoLoad { kind: 5, raw: cmddat, seg: -1, dylib: -1, symtab: -1, dysymtab: -1, rpath: ridx };
+            f.loads.push(ld);
+        } else {
+            let ld = GosMachoLoad { kind: 0, raw: cmddat, seg: -1, dylib: -1, symtab: -1, dysymtab: -1, rpath: -1 };
+            f.loads.push(ld);
+        };
+        if is_seg {
+            if (seg_off & 9223372036854775808u64) != 0u64 {
+                return GosMachoFileResult { file: __go_macho_empty_file(), err: __go_macho_err_format_val(offset, __go_macho_msg_invalid_section_offset(), go_strconv_format_uint(seg_off, 10)) };
+            };
+            if (seg_filesz & 9223372036854775808u64) != 0u64 {
+                return GosMachoFileResult { file: __go_macho_empty_file(), err: __go_macho_err_format_val(offset, __go_macho_msg_invalid_section_file_size(), go_strconv_format_uint(seg_filesz, 10)) };
+            };
+        };
+        i = i + 1;
+    }
+    return GosMachoFileResult { file: f, err: go_errors_nil() };
+}
+
+fn __go_macho_new_fat_file(data: Vec<u8>) -> GosMachoFatFileResult {
+    let e = __go_macho_need(&data, 0, 4);
+    if e != go_errors_nil() {
+        return GosMachoFatFileResult { fat: __go_macho_empty_fat_file(), err: __go_macho_err_format(0, __go_macho_msg_error_reading_magic()) };
+    };
+    let magic: u64 = __go_macho_rd_u32(data, 0, true);
+    if magic != GO_MACHO_MAGIC_FAT {
+        let le: u64 = __go_macho_rd_u32(data, 0, false);
+        if le == GO_MACHO_MAGIC32 || le == GO_MACHO_MAGIC64 {
+            return GosMachoFatFileResult { fat: __go_macho_empty_fat_file(), err: __go_macho_err_not_fat() };
+        };
+        return GosMachoFatFileResult { fat: __go_macho_empty_fat_file(), err: __go_macho_err_format(0, __go_macho_msg_invalid_magic()) };
+    };
+    let offset = 4;
+    let e2 = __go_macho_need(&data, offset, 4);
+    if e2 != go_errors_nil() {
+        return GosMachoFatFileResult { fat: __go_macho_empty_fat_file(), err: __go_macho_err_format(offset, __go_macho_msg_invalid_fat_header()) };
+    };
+    let narch: i64 = __go_macho_rd_u32(data, offset, true) as i64;
+    offset = offset + 4;
+    if narch < 1 {
+        return GosMachoFatFileResult { fat: __go_macho_empty_fat_file(), err: __go_macho_err_format(offset, __go_macho_msg_no_images()) };
+    };
+    let seen: Vec<u64> = Vec::new();
+    let first_typ: i64 = 0;
+    let arches: Vec<GosMachoFatArch> = Vec::new();
+    let i = 0;
+    while i < narch {
+        let e3 = __go_macho_need(&data, offset, 20);
+        if e3 != go_errors_nil() {
+            return GosMachoFatFileResult { fat: __go_macho_empty_fat_file(), err: __go_macho_err_format(offset, __go_macho_msg_invalid_fat_arch()) };
+        };
+        let cpu: i64 = __go_macho_rd_u32(data, offset, true) as i64;
+        let subcpu: i64 = __go_macho_rd_u32(data, offset + 4, true) as i64;
+        let aoff: i64 = __go_macho_rd_u32(data, offset + 8, true) as i64;
+        let asize: i64 = __go_macho_rd_u32(data, offset + 12, true) as i64;
+        let align: i64 = __go_macho_rd_u32(data, offset + 16, true) as i64;
+        offset = offset + 20;
+        let sub_r = __go_macho_read_at(&data, aoff, asize);
+        if sub_r.err != go_errors_nil() {
+            return GosMachoFatFileResult { fat: __go_macho_empty_fat_file(), err: sub_r.err };
+        };
+        let fr = __go_macho_new_file(sub_r.data);
+        if fr.err != go_errors_nil() {
+            return GosMachoFatFileResult { fat: __go_macho_empty_fat_file(), err: fr.err };
+        };
+        let ff = fr.file;
+        let key: u64 = ((cpu as u64) << 32) | (subcpu as u64);
+        let dup = false;
+        let k = 0;
+        while k < len(seen) {
+            if seen[k] == key {
+                dup = true;
+            };
+            k = k + 1;
+        }
+        if dup {
+            let m = __go_macho_msg_dup_arch_prefix();
+            __go_b_append(m, go_debug_macho_cpu_string(cpu));
+            __go_b_append(m, __go_macho_msg_dup_arch_mid());
+            __go_b_append(m, go_strconv_format_uint(subcpu as u64, 16));
+            return GosMachoFatFileResult { fat: __go_macho_empty_fat_file(), err: __go_macho_err_format(offset, m) };
+        };
+        seen.push(key);
+        let ftyp = ff.header.typ;
+        if i == 0 {
+            first_typ = ftyp;
+        } else {
+            if ftyp != first_typ {
+                let m = __go_macho_msg_type_mismatch_a();
+                __go_b_append(m, go_strconv_format_int(i, 10));
+                __go_b_append(m, __go_macho_msg_type_mismatch_b());
+                __go_b_append(m, go_strconv_format_uint(ftyp as u64, 16));
+                __go_b_append(m, __go_macho_msg_type_mismatch_c());
+                __go_b_append(m, go_strconv_format_uint(first_typ as u64, 16));
+                __go_b_append(m, __go_macho_msg_type_mismatch_d());
+                return GosMachoFatFileResult { fat: __go_macho_empty_fat_file(), err: __go_macho_err_format(offset, m) };
+            };
+        };
+        let fah = GosMachoFatArchHeader { cpu: cpu, subcpu: subcpu, offset: aoff, size: asize, align: align };
+        let fa = GosMachoFatArch { header: fah, file: ff };
+        arches.push(fa);
+        i = i + 1;
+    }
+    let fat = GosMachoFatFile { magic: magic, arches: arches };
+    return GosMachoFatFileResult { fat: fat, err: go_errors_nil() };
+}
+
+
+fn __go_macho_msg_abbrev() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x61u8);
+    v.push(0x62u8);
+    v.push(0x62u8);
+    v.push(0x72u8);
+    v.push(0x65u8);
+    v.push(0x76u8);
+    return v;
+}
+
+fn __go_macho_msg_info() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x69u8);
+    v.push(0x6eu8);
+    v.push(0x66u8);
+    v.push(0x6fu8);
+    return v;
+}
+
+fn __go_macho_msg_str() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x73u8);
+    v.push(0x74u8);
+    v.push(0x72u8);
+    return v;
+}
+
+fn __go_macho_msg_line() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x6cu8);
+    v.push(0x69u8);
+    v.push(0x6eu8);
+    v.push(0x65u8);
+    return v;
+}
+
+fn __go_macho_msg_ranges() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x72u8);
+    v.push(0x61u8);
+    v.push(0x6eu8);
+    v.push(0x67u8);
+    v.push(0x65u8);
+    v.push(0x73u8);
+    return v;
+}
+
+fn __go_macho_msg_dd_prefix() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x5fu8);
+    v.push(0x5fu8);
+    v.push(0x64u8);
+    v.push(0x65u8);
+    v.push(0x62u8);
+    v.push(0x75u8);
+    v.push(0x67u8);
+    v.push(0x5fu8);
+    return v;
+}
+
+fn __go_macho_msg_zd_prefix() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x5fu8);
+    v.push(0x5fu8);
+    v.push(0x7au8);
+    v.push(0x64u8);
+    v.push(0x65u8);
+    v.push(0x62u8);
+    v.push(0x75u8);
+    v.push(0x67u8);
+    v.push(0x5fu8);
+    return v;
+}
+
+fn __go_macho_ln_str_offsets() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x5fu8);
+    v.push(0x5fu8);
+    v.push(0x64u8);
+    v.push(0x65u8);
+    v.push(0x62u8);
+    v.push(0x75u8);
+    v.push(0x67u8);
+    v.push(0x5fu8);
+    v.push(0x73u8);
+    v.push(0x74u8);
+    v.push(0x72u8);
+    v.push(0x5fu8);
+    v.push(0x6fu8);
+    v.push(0x66u8);
+    v.push(0x66u8);
+    v.push(0x73u8);
+    v.push(0x65u8);
+    v.push(0x74u8);
+    v.push(0x73u8);
+    return v;
+}
+
+fn __go_macho_ln_line_str() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x5fu8);
+    v.push(0x5fu8);
+    v.push(0x7au8);
+    v.push(0x64u8);
+    v.push(0x65u8);
+    v.push(0x62u8);
+    v.push(0x75u8);
+    v.push(0x67u8);
+    v.push(0x5fu8);
+    v.push(0x6cu8);
+    v.push(0x69u8);
+    v.push(0x6eu8);
+    v.push(0x65u8);
+    v.push(0x5fu8);
+    v.push(0x73u8);
+    v.push(0x74u8);
+    v.push(0x72u8);
+    return v;
+}
+
+fn __go_macho_ln_loclists() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x5fu8);
+    v.push(0x5fu8);
+    v.push(0x7au8);
+    v.push(0x64u8);
+    v.push(0x65u8);
+    v.push(0x62u8);
+    v.push(0x75u8);
+    v.push(0x67u8);
+    v.push(0x5fu8);
+    v.push(0x6cu8);
+    v.push(0x6fu8);
+    v.push(0x63u8);
+    v.push(0x6cu8);
+    v.push(0x69u8);
+    v.push(0x73u8);
+    v.push(0x74u8);
+    v.push(0x73u8);
+    return v;
+}
+
+fn __go_macho_ln_pubnames() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x5fu8);
+    v.push(0x5fu8);
+    v.push(0x7au8);
+    v.push(0x64u8);
+    v.push(0x65u8);
+    v.push(0x62u8);
+    v.push(0x75u8);
+    v.push(0x67u8);
+    v.push(0x5fu8);
+    v.push(0x70u8);
+    v.push(0x75u8);
+    v.push(0x62u8);
+    v.push(0x6eu8);
+    v.push(0x61u8);
+    v.push(0x6du8);
+    v.push(0x65u8);
+    v.push(0x73u8);
+    return v;
+}
+
+fn __go_macho_ln_pubtypes() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x5fu8);
+    v.push(0x5fu8);
+    v.push(0x7au8);
+    v.push(0x64u8);
+    v.push(0x65u8);
+    v.push(0x62u8);
+    v.push(0x75u8);
+    v.push(0x67u8);
+    v.push(0x5fu8);
+    v.push(0x70u8);
+    v.push(0x75u8);
+    v.push(0x62u8);
+    v.push(0x74u8);
+    v.push(0x79u8);
+    v.push(0x70u8);
+    v.push(0x65u8);
+    v.push(0x73u8);
+    return v;
+}
+
+fn __go_macho_ln_rnglists() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x5fu8);
+    v.push(0x5fu8);
+    v.push(0x7au8);
+    v.push(0x64u8);
+    v.push(0x65u8);
+    v.push(0x62u8);
+    v.push(0x75u8);
+    v.push(0x67u8);
+    v.push(0x5fu8);
+    v.push(0x72u8);
+    v.push(0x6eu8);
+    v.push(0x67u8);
+    v.push(0x6cu8);
+    v.push(0x69u8);
+    v.push(0x73u8);
+    v.push(0x74u8);
+    v.push(0x73u8);
+    return v;
+}
+
+fn __go_macho_ln_zstr_offsets() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x5fu8);
+    v.push(0x5fu8);
+    v.push(0x7au8);
+    v.push(0x64u8);
+    v.push(0x65u8);
+    v.push(0x62u8);
+    v.push(0x75u8);
+    v.push(0x67u8);
+    v.push(0x5fu8);
+    v.push(0x73u8);
+    v.push(0x74u8);
+    v.push(0x72u8);
+    v.push(0x5fu8);
+    v.push(0x6fu8);
+    v.push(0x66u8);
+    v.push(0x66u8);
+    v.push(0x73u8);
+    v.push(0x65u8);
+    v.push(0x74u8);
+    v.push(0x73u8);
+    return v;
+}
+
+fn __go_macho_dwarf_longname(i: i64) -> Vec<u8> {
+    if i == 0 {
+        return __go_macho_ln_str_offsets();
+    } else if i == 1 {
+        return __go_macho_ln_line_str();
+    } else if i == 2 {
+        return __go_macho_ln_loclists();
+    } else if i == 3 {
+        return __go_macho_ln_pubnames();
+    } else if i == 4 {
+        return __go_macho_ln_pubtypes();
+    } else if i == 5 {
+        return __go_macho_ln_rnglists();
+    } else if i == 6 {
+        return __go_macho_ln_zstr_offsets();
+    };
+    return Vec::new();
+}
+
+fn __go_macho_dwarf_suffix(name: &Vec<u8>) -> Vec<u8> {
+    let dd = __go_macho_msg_dd_prefix();
+    let zd = __go_macho_msg_zd_prefix();
+    let pfx: i64 = 0;
+    if __go_macho_has_prefix(name, &dd) {
+        pfx = 8;
+    } else {
+        if __go_macho_has_prefix(name, &zd) {
+            pfx = 9;
+        } else {
+            return Vec::new();
+        };
+    };
+    let sectname = __go_dsa_clone_u8(name);
+    let i = 0;
+    while i < 7 {
+        let ln = __go_macho_dwarf_longname(i);
+        let tr = __go_b_slice(__go_dsa_clone_u8(&ln), 0, 16);
+        if __go_macho_bytes_equal(&sectname, &tr) {
+            sectname = ln;
+        };
+        i = i + 1;
+    }
+    return __go_b_slice(sectname, pfx, len(sectname));
+}
+
+fn __go_macho_dwarf_core_slot(suffix: &Vec<u8>) -> i64 {
+    let a = __go_macho_msg_abbrev();
+    if __go_macho_bytes_equal(suffix, &a) {
+        return 0;
+    };
+    let b = __go_macho_msg_info();
+    if __go_macho_bytes_equal(suffix, &b) {
+        return 1;
+    };
+    let c = __go_macho_msg_str();
+    if __go_macho_bytes_equal(suffix, &c) {
+        return 2;
+    };
+    let d = __go_macho_msg_line();
+    if __go_macho_bytes_equal(suffix, &d) {
+        return 3;
+    };
+    let e = __go_macho_msg_ranges();
+    if __go_macho_bytes_equal(suffix, &e) {
+        return 4;
+    };
+    return -1;
+}
+
+fn __go_macho_decompress_zlib(src: Vec<u8>, size: i64) -> GosMachoBytesResult {
+    if size < 0 {
+        return GosMachoBytesResult { data: Vec::new(), err: go_io_err_unexpected_eof() };
+    };
+    let zr = go_zlib_new_reader(&src);
+    if zr.err != go_errors_nil() {
+        return GosMachoBytesResult { data: Vec::new(), err: zr.err };
+    };
+    let out: Vec<u8> = Vec::new();
+    let buf: Vec<u8> = Vec::new();
+    let bi = 0;
+    while bi < 4096 {
+        buf.push(0u8);
+        bi = bi + 1;
+    }
+    let got: i64 = 0;
+    while got < size {
+        let want: i64 = size - got;
+        if want > 4096 {
+            want = 4096;
+        };
+        let rr = go_zlib_reader_read(&zr.r, &buf, 0, want);
+        let ci = 0;
+        while ci < rr.n {
+            out.push(buf[ci]);
+            ci = ci + 1;
+        }
+        got = got + rr.n;
+        if got >= size {
+            return GosMachoBytesResult { data: out, err: go_errors_nil() };
+        };
+        if rr.err != go_errors_nil() {
+            if got == 0 {
+                return GosMachoBytesResult { data: Vec::new(), err: rr.err };
+            };
+            return GosMachoBytesResult { data: Vec::new(), err: go_io_err_unexpected_eof() };
+        };
+        if rr.n == 0 {
+            return GosMachoBytesResult { data: Vec::new(), err: go_io_err_unexpected_eof() };
+        };
+    }
+    return GosMachoBytesResult { data: out, err: go_errors_nil() };
+}
+
+fn __go_macho_dwarf_section_data(f: &GosMachoFile, sect: &GosMachoSection) -> GosMachoBytesResult {
+    let r = __go_macho_read_at(&f.data, sect.header.offset, sect.header.size as i64);
+    if r.err != go_errors_nil() {
+        return r;
+    };
+    let b = r.data;
+    let zm = __go_macho_msg_zlib_magic();
+    if len(b) >= 12 && __go_macho_has_prefix(&b, &zm) {
+        let dlen: u64 = __go_macho_rd_u64(b, 4, true);
+        if dlen > 9223372036854775807u64 {
+            return GosMachoBytesResult { data: Vec::new(), err: go_io_err_unexpected_eof() };
+        };
+        let src = __go_b_slice(b, 12, len(b));
+        return __go_macho_decompress_zlib(src, dlen as i64);
+    };
+    return GosMachoBytesResult { data: b, err: go_errors_nil() };
+}
+
+fn __go_macho_empty_dwarf_data() -> GosDwarfData {
+    let r = go_debug_dwarf_new(Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    return r.data;
+}
+
+fn go_debug_macho_file_dwarf(f: &GosMachoFile) -> GosMachoDwarfResult {
+    let empty_d = __go_macho_empty_dwarf_data();
+    let abbrev: Vec<u8> = Vec::new();
+    let info: Vec<u8> = Vec::new();
+    let str: Vec<u8> = Vec::new();
+    let line: Vec<u8> = Vec::new();
+    let ranges: Vec<u8> = Vec::new();
+    let i = 0;
+    while i < len(f.sections) {
+        let s = f.sections[i];
+        let suffix = __go_macho_dwarf_suffix(&s.header.name);
+        if len(suffix) == 0 {
+            i = i + 1;
+            continue;
+        };
+        let slot = __go_macho_dwarf_core_slot(&suffix);
+        if slot < 0 {
+            i = i + 1;
+            continue;
+        };
+        let b_r = __go_macho_dwarf_section_data(f, &s);
+        if b_r.err != go_errors_nil() {
+            return GosMachoDwarfResult { data: empty_d, err: b_r.err };
+        };
+        if slot == 0 {
+            abbrev = b_r.data;
+        };
+        if slot == 1 {
+            info = b_r.data;
+        };
+        if slot == 2 {
+            str = b_r.data;
+        };
+        if slot == 3 {
+            line = b_r.data;
+        };
+        if slot == 4 {
+            ranges = b_r.data;
+        };
+        i = i + 1;
+    }
+    let e1: Vec<u8> = Vec::new();
+    let e2: Vec<u8> = Vec::new();
+    let e3: Vec<u8> = Vec::new();
+    let d_r = go_debug_dwarf_new(abbrev, e1, e2, info, line, e3, ranges, str);
+    if d_r.err != go_errors_nil() {
+        return GosMachoDwarfResult { data: empty_d, err: d_r.err };
+    };
+    let d = d_r.data;
+    let j = 0;
+    while j < len(f.sections) {
+        let s = f.sections[j];
+        let suffix = __go_macho_dwarf_suffix(&s.header.name);
+        if len(suffix) == 0 {
+            j = j + 1;
+            continue;
+        };
+        if __go_macho_dwarf_core_slot(&suffix) >= 0 {
+            j = j + 1;
+            continue;
+        };
+        let b_r = __go_macho_dwarf_section_data(f, &s);
+        if b_r.err != go_errors_nil() {
+            return GosMachoDwarfResult { data: d, err: b_r.err };
+        };
+        let m_types = __go_macho_msg_types();
+        if __go_macho_bytes_equal(&suffix, &m_types) {
+            let nm = __go_macho_msg_types_prefix();
+            __go_b_append(nm, go_strconv_format_int(j, 10));
+            let e = go_debug_dwarf_add_types(&d, nm, b_r.data);
+            if e != go_errors_nil() {
+                return GosMachoDwarfResult { data: d, err: e };
+            };
+        } else {
+            let nm = __go_macho_msg_debug_prefix();
+            __go_b_append(nm, __go_dsa_clone_u8(&suffix));
+            let e = go_debug_dwarf_add_section(&d, nm, b_r.data);
+            if e != go_errors_nil() {
+                return GosMachoDwarfResult { data: d, err: e };
+            };
+        };
+        j = j + 1;
+    }
+    return GosMachoDwarfResult { data: d, err: go_errors_nil() };
+}
+
+fn __go_macho_empty_load() -> GosMachoLoad {
+    return GosMachoLoad { kind: 0, raw: Vec::new(), seg: -1, dylib: -1, symtab: -1, dysymtab: -1, rpath: -1 };
+}
+
+fn __go_macho_find_segment(f: &GosMachoFile, name: Vec<u8>) -> GosMachoSegmentResult {
+    let i = 0;
+    while i < len(f.segments) {
+        let s = f.segments[i];
+        if __go_macho_bytes_equal(&s.header.name, &name) {
+            return GosMachoSegmentResult { seg: s, found: true, err: go_errors_nil() };
+        };
+        i = i + 1;
+    }
+    return GosMachoSegmentResult { seg: __go_macho_empty_segment(), found: false, err: go_errors_nil() };
+}
+
+fn __go_macho_find_section(f: &GosMachoFile, name: Vec<u8>) -> GosMachoSectionResult {
+    let i = 0;
+    while i < len(f.sections) {
+        let s = f.sections[i];
+        if __go_macho_bytes_equal(&s.header.name, &name) {
+            return GosMachoSectionResult { sect: s, found: true, err: go_errors_nil() };
+        };
+        i = i + 1;
+    }
+    return GosMachoSectionResult { sect: __go_macho_empty_section(), found: false, err: go_errors_nil() };
+}
+
+fn __go_macho_segment_bytes(f: &GosMachoFile, seg: &GosMachoSegment) -> GosMachoBytesResult {
+    return __go_macho_read_at(&f.data, seg.header.offset as i64, seg.header.filesz as i64);
+}
+
+fn __go_macho_section_bytes(f: &GosMachoFile, sect: &GosMachoSection) -> GosMachoBytesResult {
+    return __go_macho_read_at(&f.data, sect.header.offset, sect.header.size as i64);
+}
+
+fn __go_macho_imported_symbols(f: &GosMachoFile) -> GosMachoStringsResult {
+    if !f.has_symtab {
+        return GosMachoStringsResult { strs: Vec::new(), err: __go_macho_err_format(0, __go_macho_msg_missing_symtab()) };
+    };
+    let all: Vec<Vec<u8>> = Vec::new();
+    if f.has_dysymtab {
+        let lo = f.dysymtab.cmd.iundefsym;
+        let hi = f.dysymtab.cmd.iundefsym + f.dysymtab.cmd.nundefsym;
+        let j = lo;
+        while j < hi {
+            let s = f.symtab.syms[j];
+            all.push(__go_dsa_clone_u8(&s.name));
+            j = j + 1;
+        }
+    } else {
+        let j = 0;
+        while j < len(f.symtab.syms) {
+            let s = f.symtab.syms[j];
+            let t: u64 = s.typ as u64;
+            if (t & 14u64) == 0u64 && (t & 1u64) != 0u64 {
+                all.push(__go_dsa_clone_u8(&s.name));
+            };
+            j = j + 1;
+        }
+    };
+    return GosMachoStringsResult { strs: all, err: go_errors_nil() };
+}
+
+fn __go_macho_imported_libraries(f: &GosMachoFile) -> GosMachoStringsResult {
+    let all: Vec<Vec<u8>> = Vec::new();
+    let i = 0;
+    while i < len(f.dylibs) {
+        let d = f.dylibs[i];
+        all.push(__go_dsa_clone_u8(&d.name));
+        i = i + 1;
+    }
+    return GosMachoStringsResult { strs: all, err: go_errors_nil() };
+}
+
+fn go_debug_macho_new_file(data: Vec<u8>) -> GosMachoFileResult {
+    return __go_macho_new_file(data);
+}
+
+fn go_debug_macho_open(name: Vec<u8>) -> GosMachoFileResult {
+    return GosMachoFileResult { file: __go_macho_empty_file(), err: __go_macho_err_plain(__go_macho_msg_no_file_io(), GO_MACHO_ERR_NO_FILE_IO) };
+}
+
+fn go_debug_macho_new_fat_file(data: Vec<u8>) -> GosMachoFatFileResult {
+    return __go_macho_new_fat_file(data);
+}
+
+fn go_debug_macho_open_fat(name: Vec<u8>) -> GosMachoFatFileResult {
+    return GosMachoFatFileResult { fat: __go_macho_empty_fat_file(), err: __go_macho_err_plain(__go_macho_msg_no_file_io(), GO_MACHO_ERR_NO_FILE_IO) };
+}
+
+fn go_debug_macho_file_close(f: GosMachoFile) -> ptr {
+    return go_errors_nil();
+}
+
+fn go_debug_macho_fat_file_close(f: GosMachoFatFile) -> ptr {
+    return go_errors_nil();
+}
+
+fn go_debug_macho_file_segment(f: &GosMachoFile, name: Vec<u8>) -> GosMachoSegmentResult {
+    return __go_macho_find_segment(f, name);
+}
+
+fn go_debug_macho_file_section(f: &GosMachoFile, name: Vec<u8>) -> GosMachoSectionResult {
+    return __go_macho_find_section(f, name);
+}
+
+fn go_debug_macho_segment_data(f: &GosMachoFile, seg: &GosMachoSegment) -> GosMachoBytesResult {
+    return __go_macho_segment_bytes(f, seg);
+}
+
+fn go_debug_macho_segment_open(f: &GosMachoFile, seg: &GosMachoSegment) -> GosMachoBytesResult {
+    return __go_macho_segment_bytes(f, seg);
+}
+
+fn go_debug_macho_section_data(f: &GosMachoFile, sect: &GosMachoSection) -> GosMachoBytesResult {
+    return __go_macho_section_bytes(f, sect);
+}
+
+fn go_debug_macho_section_open(f: &GosMachoFile, sect: &GosMachoSection) -> GosMachoBytesResult {
+    return __go_macho_section_bytes(f, sect);
+}
+
+fn go_debug_macho_file_imported_symbols(f: &GosMachoFile) -> GosMachoStringsResult {
+    return __go_macho_imported_symbols(f);
+}
+
+fn go_debug_macho_file_imported_libraries(f: &GosMachoFile) -> GosMachoStringsResult {
+    return __go_macho_imported_libraries(f);
+}
+
+fn go_debug_macho_file_load(f: &GosMachoFile, i: i64) -> GosMachoLoadResult {
+    if i < 0 || i >= len(f.loads) {
+        return GosMachoLoadResult { load: __go_macho_empty_load(), found: false, err: go_errors_nil() };
+    };
+    let ld = f.loads[i];
+    return GosMachoLoadResult { load: ld, found: true, err: go_errors_nil() };
+}
+
+fn go_debug_macho_load_raw(load: GosMachoLoad) -> Vec<u8> {
+    return __go_dsa_clone_u8(&load.raw);
+}
+
+fn go_debug_macho_load_kind(load: GosMachoLoad) -> i64 {
+    return load.kind;
+}
+// debug_macho_demo.sla — demos for Go debug/macho (task 170 wave 2,
+// splice 65). Each demo runs the go_debug_macho_* public API on the model
+// fixture tables (macho_tables.sla, byte-exact copies of the model
+// fixtures) and checks the results against the model expectations
+// (wave2-oracle/debug_macho/expectations.json). Demos return
+// GosMachoDemoResult { n, s, err } (defined in debug_macho_body.sla):
+// n is the assertion count on success, -1 on failure. Mach-O has no
+// marshal/write surface in Go (read-only package), so there is no
+// round-trip demo; the executed coverage is model + Go mimic.
+
+fn __go_macho_demo_eq(a: Vec<u8>, b: Vec<u8>) -> bool {
+    return __go_b_eq(a, b);
+}
+
+fn __go_macho_demo_fail() -> GosMachoDemoResult {
+    return GosMachoDemoResult { n: -1, s: Vec::new(), err: go_errors_nil() };
+}
+
+fn __go_macho_demo_fail_err(e: ptr) -> GosMachoDemoResult {
+    return GosMachoDemoResult { n: -1, s: Vec::new(), err: e };
+}
+
+// Demo 1: NewFile on the thin64 fixture; header, loads, segments,
+// sections, symtab, dysymtab, dylib, rpath.
+fn go_debug_macho_demo_new_file() -> GosMachoDemoResult {
+    let r = go_debug_macho_new_file(__go_macho_tables_thin64());
+    if r.err != go_errors_nil() {
+        return __go_macho_demo_fail_err(r.err);
+    };
+    let f = r.file;
+    if f.header.magic != 4277009119u64 {
+        return __go_macho_demo_fail();
+    };
+    if f.header.cpu != 16777223 {
+        return __go_macho_demo_fail();
+    };
+    if f.header.subcpu != 3 {
+        return __go_macho_demo_fail();
+    };
+    if f.header.typ != 2 {
+        return __go_macho_demo_fail();
+    };
+    if f.header.ncmd != 5 {
+        return __go_macho_demo_fail();
+    };
+    if f.header.cmdsz != 420 {
+        return __go_macho_demo_fail();
+    };
+    if f.header.flags != 2097152 {
+        return __go_macho_demo_fail();
+    };
+    if f.big {
+        return __go_macho_demo_fail();
+    };
+    if len(f.loads) != 5 {
+        return __go_macho_demo_fail();
+    };
+    let l0 = f.loads[0];
+    if l0.kind != 1 {
+        return __go_macho_demo_fail();
+    };
+    let l1 = f.loads[1];
+    if l1.kind != 2 {
+        return __go_macho_demo_fail();
+    };
+    let l2 = f.loads[2];
+    if l2.kind != 3 {
+        return __go_macho_demo_fail();
+    };
+    let l3 = f.loads[3];
+    if l3.kind != 4 {
+        return __go_macho_demo_fail();
+    };
+    let l4 = f.loads[4];
+    if l4.kind != 5 {
+        return __go_macho_demo_fail();
+    };
+    if len(f.segments) != 1 {
+        return __go_macho_demo_fail();
+    };
+    if len(f.sections) != 2 {
+        return __go_macho_demo_fail();
+    };
+    if len(f.symtab.syms) != 5 {
+        return __go_macho_demo_fail();
+    };
+    if !f.has_symtab {
+        return __go_macho_demo_fail();
+    };
+    if !f.has_dysymtab {
+        return __go_macho_demo_fail();
+    };
+    if f.dysymtab.indirect_syms[0] != 0u64 || f.dysymtab.indirect_syms[1] != 1u64 {
+        return __go_macho_demo_fail();
+    };
+    if f.dysymtab.cmd.iundefsym != 4 || f.dysymtab.cmd.nundefsym != 1 {
+        return __go_macho_demo_fail();
+    };
+    if len(f.dylibs) != 1 {
+        return __go_macho_demo_fail();
+    };
+    if len(f.rpaths) != 1 {
+        return __go_macho_demo_fail();
+    };
+    return GosMachoDemoResult { n: 24, s: Vec::new(), err: go_errors_nil() };
+}
+
+// Demo 2: Segment/Section lookup (hit + miss), segment/section data,
+// load raw bytes and kind, file_load bounds.
+fn go_debug_macho_demo_lookup_data() -> GosMachoDemoResult {
+    let r = go_debug_macho_new_file(__go_macho_tables_thin64());
+    if r.err != go_errors_nil() {
+        return __go_macho_demo_fail_err(r.err);
+    };
+    let f = r.file;
+    let sg = go_debug_macho_file_segment(&f, __go_macho_tables_str_text_seg());
+    if !sg.found {
+        return __go_macho_demo_fail();
+    };
+    if sg.seg.header.addr != 4294967296u64 || sg.seg.header.memsz != 4096u64 {
+        return __go_macho_demo_fail();
+    };
+    if sg.seg.header.offset != 4096u64 || sg.seg.header.filesz != 512u64 {
+        return __go_macho_demo_fail();
+    };
+    if sg.seg.header.nsect != 2 {
+        return __go_macho_demo_fail();
+    };
+    if !__go_macho_demo_eq(__go_dsa_clone_u8(&sg.seg.header.name), __go_macho_tables_str_text_seg()) {
+        return __go_macho_demo_fail();
+    };
+    let sgmiss = go_debug_macho_file_segment(&f, __go_macho_tables_str_data_sect());
+    if sgmiss.found {
+        return __go_macho_demo_fail();
+    };
+    let sc = go_debug_macho_file_section(&f, __go_macho_tables_str_text_sect());
+    if !sc.found {
+        return __go_macho_demo_fail();
+    };
+    if sc.sect.header.addr != 4294967296u64 || sc.sect.header.size != 16u64 {
+        return __go_macho_demo_fail();
+    };
+    if sc.sect.header.offset != 4096 || sc.sect.header.nreloc != 2 {
+        return __go_macho_demo_fail();
+    };
+    if sc.sect.header.flags != 2147484672 {
+        return __go_macho_demo_fail();
+    };
+    if !__go_macho_demo_eq(__go_dsa_clone_u8(&sc.sect.header.seg), __go_macho_tables_str_text_seg()) {
+        return __go_macho_demo_fail();
+    };
+    if len(sc.sect.relocs) != 2 {
+        return __go_macho_demo_fail();
+    };
+    let rl0 = sc.sect.relocs[0];
+    if rl0.addr != 4u64 || rl0.value != 1u64 || rl0.typ != 1u8 || rl0.len != 2u8 {
+        return __go_macho_demo_fail();
+    };
+    if rl0.pcrel || !rl0.external || rl0.scattered {
+        return __go_macho_demo_fail();
+    };
+    let rl1 = sc.sect.relocs[1];
+    if rl1.addr != 256u64 || rl1.value != 305419896u64 || rl1.typ != 2u8 || rl1.len != 1u8 {
+        return __go_macho_demo_fail();
+    };
+    if !rl1.pcrel || rl1.external || !rl1.scattered {
+        return __go_macho_demo_fail();
+    };
+    let scmiss = go_debug_macho_file_section(&f, __go_macho_tables_str_data_sect());
+    if scmiss.found {
+        return __go_macho_demo_fail();
+    };
+    let sd = go_debug_macho_segment_data(&f, &sg.seg);
+    if sd.err != go_errors_nil() {
+        return __go_macho_demo_fail_err(sd.err);
+    };
+    if len(sd.data) != 512 || sd.data[0] != 0x90u8 || sd.data[15] != 0x90u8 {
+        return __go_macho_demo_fail();
+    };
+    if sd.data[16] != 1u8 {
+        return __go_macho_demo_fail();
+    };
+    let td = go_debug_macho_section_data(&f, &sc.sect);
+    if td.err != go_errors_nil() {
+        return __go_macho_demo_fail_err(td.err);
+    };
+    if len(td.data) != 16 || td.data[0] != 0x90u8 || td.data[15] != 0x90u8 {
+        return __go_macho_demo_fail();
+    };
+    let dd = go_debug_macho_file_section(&f, __go_macho_tables_str_debug_info());
+    if !dd.found {
+        return __go_macho_demo_fail();
+    };
+    let db = go_debug_macho_section_data(&f, &dd.sect);
+    if db.err != go_errors_nil() {
+        return __go_macho_demo_fail_err(db.err);
+    };
+    if len(db.data) != 8 || db.data[0] != 1u8 || db.data[7] != 8u8 {
+        return __go_macho_demo_fail();
+    };
+    let ld0 = go_debug_macho_file_load(&f, 0);
+    if !ld0.found || ld0.load.kind != 1 {
+        return __go_macho_demo_fail();
+    };
+    if go_debug_macho_load_kind(ld0.load) != 1 {
+        return __go_macho_demo_fail();
+    };
+    if len(go_debug_macho_load_raw(ld0.load)) != 232 {
+        return __go_macho_demo_fail();
+    };
+    let ld5 = go_debug_macho_file_load(&f, 5);
+    if ld5.found {
+        return __go_macho_demo_fail();
+    };
+    let ldm = go_debug_macho_file_load(&f, -1);
+    if ldm.found {
+        return __go_macho_demo_fail();
+    };
+    return GosMachoDemoResult { n: 31, s: Vec::new(), err: go_errors_nil() };
+}
+
+// Demo 3: symbol table contents (incl. the _foo.bar -> foo.bar strip),
+// imported symbols (dysymtab path) and libraries, thin32 missing-symtab
+// error, and the DWARF path rejecting the synthetic info bytes.
+fn go_debug_macho_demo_symtab() -> GosMachoDemoResult {
+    let r = go_debug_macho_new_file(__go_macho_tables_thin64());
+    if r.err != go_errors_nil() {
+        return __go_macho_demo_fail_err(r.err);
+    };
+    let f = r.file;
+    let s0 = f.symtab.syms[0];
+    if !__go_macho_demo_eq(__go_dsa_clone_u8(&s0.name), __go_macho_tables_str_main()) {
+        return __go_macho_demo_fail();
+    };
+    if s0.value != 4294967296u64 || s0.typ != 15u8 || s0.sect != 1u8 {
+        return __go_macho_demo_fail();
+    };
+    let s1 = f.symtab.syms[1];
+    if !__go_macho_demo_eq(__go_dsa_clone_u8(&s1.name), __go_macho_tables_str_helper()) {
+        return __go_macho_demo_fail();
+    };
+    if s1.value != 4294967312u64 {
+        return __go_macho_demo_fail();
+    };
+    let s2 = f.symtab.syms[2];
+    if s2.value != 4294967552u64 || s2.sect != 2u8 {
+        return __go_macho_demo_fail();
+    };
+    let s3 = f.symtab.syms[3];
+    if !__go_macho_demo_eq(__go_dsa_clone_u8(&s3.name), __go_macho_tables_str_foo_bar()) {
+        return __go_macho_demo_fail();
+    };
+    if s3.value != 4294967328u64 {
+        return __go_macho_demo_fail();
+    };
+    let s4 = f.symtab.syms[4];
+    if !__go_macho_demo_eq(__go_dsa_clone_u8(&s4.name), __go_macho_tables_str_ext_undef()) {
+        return __go_macho_demo_fail();
+    };
+    if s4.typ != 1u8 || s4.sect != 0u8 || s4.value != 0u64 {
+        return __go_macho_demo_fail();
+    };
+    let im = go_debug_macho_file_imported_symbols(&f);
+    if im.err != go_errors_nil() {
+        return __go_macho_demo_fail_err(im.err);
+    };
+    if len(im.strs) != 1 {
+        return __go_macho_demo_fail();
+    };
+    if !__go_macho_demo_eq(__go_dsa_clone_u8(&im.strs[0]), __go_macho_tables_str_ext_undef()) {
+        return __go_macho_demo_fail();
+    };
+    let lb = go_debug_macho_file_imported_libraries(&f);
+    if lb.err != go_errors_nil() {
+        return __go_macho_demo_fail_err(lb.err);
+    };
+    if len(lb.strs) != 1 {
+        return __go_macho_demo_fail();
+    };
+    if !__go_macho_demo_eq(__go_dsa_clone_u8(&lb.strs[0]), __go_macho_tables_str_dylib()) {
+        return __go_macho_demo_fail();
+    };
+    let r32 = go_debug_macho_new_file(__go_macho_tables_thin32());
+    if r32.err != go_errors_nil() {
+        return __go_macho_demo_fail_err(r32.err);
+    };
+    if r32.file.has_symtab {
+        return __go_macho_demo_fail();
+    };
+    let im32 = go_debug_macho_file_imported_symbols(&r32.file);
+    if im32.err == go_errors_nil() {
+        return __go_macho_demo_fail();
+    };
+    if go_errors_target_id(im32.err) != 900383 {
+        return __go_macho_demo_fail();
+    };
+    let dw = go_debug_macho_file_dwarf(&f);
+    if dw.err == go_errors_nil() {
+        return __go_macho_demo_fail();
+    };
+    return GosMachoDemoResult { n: 21, s: Vec::new(), err: go_errors_nil() };
+}
+
+// Demo 4: NewFatFile on the fat fixture (2 arches, both Exec), the
+// big-endian 32-bit fixture (reloc decode), and thin32 header facts.
+fn go_debug_macho_demo_fat_be32() -> GosMachoDemoResult {
+    let fr = go_debug_macho_new_fat_file(__go_macho_tables_fat());
+    if fr.err != go_errors_nil() {
+        return __go_macho_demo_fail_err(fr.err);
+    };
+    let fat = fr.fat;
+    if fat.magic != 3405691582u64 {
+        return __go_macho_demo_fail();
+    };
+    if len(fat.arches) != 2 {
+        return __go_macho_demo_fail();
+    };
+    let a0 = fat.arches[0];
+    if a0.header.cpu != 16777223 || a0.header.subcpu != 3 {
+        return __go_macho_demo_fail();
+    };
+    if a0.file.header.typ != 2 {
+        return __go_macho_demo_fail();
+    };
+    if a0.header.size != 4992 {
+        return __go_macho_demo_fail();
+    };
+    let a1 = fat.arches[1];
+    if a1.header.cpu != 7 {
+        return __go_macho_demo_fail();
+    };
+    if a1.file.header.typ != 2 {
+        return __go_macho_demo_fail();
+    };
+    if a1.header.size != 4112 {
+        return __go_macho_demo_fail();
+    };
+    let b32 = go_debug_macho_new_file(__go_macho_tables_be32());
+    if b32.err != go_errors_nil() {
+        return __go_macho_demo_fail_err(b32.err);
+    };
+    let bf = b32.file;
+    if !bf.big {
+        return __go_macho_demo_fail();
+    };
+    if bf.header.magic != 4277009102u64 {
+        return __go_macho_demo_fail();
+    };
+    if bf.header.cpu != 18 || bf.header.typ != 1 {
+        return __go_macho_demo_fail();
+    };
+    let rb = bf.sections[0].relocs[0];
+    if rb.addr != 4096u64 || rb.value != 385u64 || rb.typ != 1u8 || rb.len != 0u8 {
+        return __go_macho_demo_fail();
+    };
+    if rb.pcrel || rb.external || rb.scattered {
+        return __go_macho_demo_fail();
+    };
+    let t32 = go_debug_macho_new_file(__go_macho_tables_thin32());
+    if t32.err != go_errors_nil() {
+        return __go_macho_demo_fail_err(t32.err);
+    };
+    if t32.file.header.magic != 4277009102u64 {
+        return __go_macho_demo_fail();
+    };
+    if t32.file.header.cpu != 7 {
+        return __go_macho_demo_fail();
+    };
+    if !__go_macho_demo_eq(__go_dsa_clone_u8(&t32.file.segments[0].header.name), __go_macho_tables_str_text_seg()) {
+        return __go_macho_demo_fail();
+    };
+    return GosMachoDemoResult { n: 19, s: Vec::new(), err: go_errors_nil() };
+}
+
+// Demo 5: the Type/Cpu/LoadCmd/RelocType string and GoString tables.
+fn go_debug_macho_demo_strings() -> GosMachoDemoResult {
+    let e0: Vec<u8> = Vec::new();
+    e0.push(0x4fu8);
+    e0.push(0x62u8);
+    e0.push(0x6au8);
+    if !__go_macho_demo_eq(go_debug_macho_type_string(1), e0) {
+        return __go_macho_demo_fail();
+    };
+    let e1: Vec<u8> = Vec::new();
+    e1.push(0x45u8);
+    e1.push(0x78u8);
+    e1.push(0x65u8);
+    e1.push(0x63u8);
+    if !__go_macho_demo_eq(go_debug_macho_type_string(2), e1) {
+        return __go_macho_demo_fail();
+    };
+    let e2: Vec<u8> = Vec::new();
+    e2.push(0x39u8);
+    e2.push(0x39u8);
+    if !__go_macho_demo_eq(go_debug_macho_type_string(99), e2) {
+        return __go_macho_demo_fail();
+    };
+    let e3: Vec<u8> = Vec::new();
+    e3.push(0x6du8);
+    e3.push(0x61u8);
+    e3.push(0x63u8);
+    e3.push(0x68u8);
+    e3.push(0x6fu8);
+    e3.push(0x2eu8);
+    e3.push(0x44u8);
+    e3.push(0x79u8);
+    e3.push(0x6cu8);
+    e3.push(0x69u8);
+    e3.push(0x62u8);
+    if !__go_macho_demo_eq(go_debug_macho_type_go_string(6), e3) {
+        return __go_macho_demo_fail();
+    };
+    let e4: Vec<u8> = Vec::new();
+    e4.push(0x43u8);
+    e4.push(0x70u8);
+    e4.push(0x75u8);
+    e4.push(0x41u8);
+    e4.push(0x6du8);
+    e4.push(0x64u8);
+    e4.push(0x36u8);
+    e4.push(0x34u8);
+    if !__go_macho_demo_eq(go_debug_macho_cpu_string(16777223), e4) {
+        return __go_macho_demo_fail();
+    };
+    let e5: Vec<u8> = Vec::new();
+    e5.push(0x6du8);
+    e5.push(0x61u8);
+    e5.push(0x63u8);
+    e5.push(0x68u8);
+    e5.push(0x6fu8);
+    e5.push(0x2eu8);
+    e5.push(0x43u8);
+    e5.push(0x70u8);
+    e5.push(0x75u8);
+    e5.push(0x41u8);
+    e5.push(0x72u8);
+    e5.push(0x6du8);
+    if !__go_macho_demo_eq(go_debug_macho_cpu_go_string(12), e5) {
+        return __go_macho_demo_fail();
+    };
+    let e6: Vec<u8> = Vec::new();
+    e6.push(0x34u8);
+    e6.push(0x32u8);
+    if !__go_macho_demo_eq(go_debug_macho_cpu_string(42), e6) {
+        return __go_macho_demo_fail();
+    };
+    let e7: Vec<u8> = Vec::new();
+    e7.push(0x4cu8);
+    e7.push(0x6fu8);
+    e7.push(0x61u8);
+    e7.push(0x64u8);
+    e7.push(0x43u8);
+    e7.push(0x6du8);
+    e7.push(0x64u8);
+    e7.push(0x53u8);
+    e7.push(0x65u8);
+    e7.push(0x67u8);
+    e7.push(0x6du8);
+    e7.push(0x65u8);
+    e7.push(0x6eu8);
+    e7.push(0x74u8);
+    e7.push(0x36u8);
+    e7.push(0x34u8);
+    if !__go_macho_demo_eq(go_debug_macho_load_cmd_string(25), e7) {
+        return __go_macho_demo_fail();
+    };
+    let e8: Vec<u8> = Vec::new();
+    e8.push(0x32u8);
+    if !__go_macho_demo_eq(go_debug_macho_load_cmd_string(2), e8) {
+        return __go_macho_demo_fail();
+    };
+    let e9: Vec<u8> = Vec::new();
+    e9.push(0x4cu8);
+    e9.push(0x6fu8);
+    e9.push(0x61u8);
+    e9.push(0x64u8);
+    e9.push(0x43u8);
+    e9.push(0x6du8);
+    e9.push(0x64u8);
+    e9.push(0x52u8);
+    e9.push(0x70u8);
+    e9.push(0x61u8);
+    e9.push(0x74u8);
+    e9.push(0x68u8);
+    if !__go_macho_demo_eq(go_debug_macho_load_cmd_string(2147483676), e9) {
+        return __go_macho_demo_fail();
+    };
+    let e10: Vec<u8> = Vec::new();
+    e10.push(0x6du8);
+    e10.push(0x61u8);
+    e10.push(0x63u8);
+    e10.push(0x68u8);
+    e10.push(0x6fu8);
+    e10.push(0x2eu8);
+    e10.push(0x4cu8);
+    e10.push(0x6fu8);
+    e10.push(0x61u8);
+    e10.push(0x64u8);
+    e10.push(0x43u8);
+    e10.push(0x6du8);
+    e10.push(0x64u8);
+    e10.push(0x55u8);
+    e10.push(0x6eu8);
+    e10.push(0x69u8);
+    e10.push(0x78u8);
+    e10.push(0x54u8);
+    e10.push(0x68u8);
+    e10.push(0x72u8);
+    e10.push(0x65u8);
+    e10.push(0x61u8);
+    e10.push(0x64u8);
+    if !__go_macho_demo_eq(go_debug_macho_load_cmd_go_string(5), e10) {
+        return __go_macho_demo_fail();
+    };
+    let e11: Vec<u8> = Vec::new();
+    e11.push(0x47u8);
+    e11.push(0x45u8);
+    e11.push(0x4eu8);
+    e11.push(0x45u8);
+    e11.push(0x52u8);
+    e11.push(0x49u8);
+    e11.push(0x43u8);
+    e11.push(0x5fu8);
+    e11.push(0x52u8);
+    e11.push(0x45u8);
+    e11.push(0x4cu8);
+    e11.push(0x4fu8);
+    e11.push(0x43u8);
+    e11.push(0x5fu8);
+    e11.push(0x50u8);
+    e11.push(0x42u8);
+    e11.push(0x5fu8);
+    e11.push(0x4cu8);
+    e11.push(0x41u8);
+    e11.push(0x5fu8);
+    e11.push(0x50u8);
+    e11.push(0x54u8);
+    e11.push(0x52u8);
+    if !__go_macho_demo_eq(go_debug_macho_reloc_type_generic_string(3), e11) {
+        return __go_macho_demo_fail();
+    };
+    let e12: Vec<u8> = Vec::new();
+    e12.push(0x52u8);
+    e12.push(0x65u8);
+    e12.push(0x6cu8);
+    e12.push(0x6fu8);
+    e12.push(0x63u8);
+    e12.push(0x54u8);
+    e12.push(0x79u8);
+    e12.push(0x70u8);
+    e12.push(0x65u8);
+    e12.push(0x47u8);
+    e12.push(0x65u8);
+    e12.push(0x6eu8);
+    e12.push(0x65u8);
+    e12.push(0x72u8);
+    e12.push(0x69u8);
+    e12.push(0x63u8);
+    e12.push(0x28u8);
+    e12.push(0x39u8);
+    e12.push(0x29u8);
+    if !__go_macho_demo_eq(go_debug_macho_reloc_type_generic_string(9), e12) {
+        return __go_macho_demo_fail();
+    };
+    let e13: Vec<u8> = Vec::new();
+    e13.push(0x6du8);
+    e13.push(0x61u8);
+    e13.push(0x63u8);
+    e13.push(0x68u8);
+    e13.push(0x6fu8);
+    e13.push(0x2eu8);
+    e13.push(0x47u8);
+    e13.push(0x45u8);
+    e13.push(0x4eu8);
+    e13.push(0x45u8);
+    e13.push(0x52u8);
+    e13.push(0x49u8);
+    e13.push(0x43u8);
+    e13.push(0x5fu8);
+    e13.push(0x52u8);
+    e13.push(0x45u8);
+    e13.push(0x4cu8);
+    e13.push(0x4fu8);
+    e13.push(0x43u8);
+    e13.push(0x5fu8);
+    e13.push(0x56u8);
+    e13.push(0x41u8);
+    e13.push(0x4eu8);
+    e13.push(0x49u8);
+    e13.push(0x4cu8);
+    e13.push(0x4cu8);
+    e13.push(0x41u8);
+    if !__go_macho_demo_eq(go_debug_macho_reloc_type_generic_go_string(0), e13) {
+        return __go_macho_demo_fail();
+    };
+    let e14: Vec<u8> = Vec::new();
+    e14.push(0x58u8);
+    e14.push(0x38u8);
+    e14.push(0x36u8);
+    e14.push(0x5fu8);
+    e14.push(0x36u8);
+    e14.push(0x34u8);
+    e14.push(0x5fu8);
+    e14.push(0x52u8);
+    e14.push(0x45u8);
+    e14.push(0x4cu8);
+    e14.push(0x4fu8);
+    e14.push(0x43u8);
+    e14.push(0x5fu8);
+    e14.push(0x54u8);
+    e14.push(0x4cu8);
+    e14.push(0x56u8);
+    if !__go_macho_demo_eq(go_debug_macho_reloc_type_x86_64_string(9), e14) {
+        return __go_macho_demo_fail();
+    };
+    let e15: Vec<u8> = Vec::new();
+    e15.push(0x41u8);
+    e15.push(0x52u8);
+    e15.push(0x4du8);
+    e15.push(0x5fu8);
+    e15.push(0x54u8);
+    e15.push(0x48u8);
+    e15.push(0x55u8);
+    e15.push(0x4du8);
+    e15.push(0x42u8);
+    e15.push(0x5fu8);
+    e15.push(0x52u8);
+    e15.push(0x45u8);
+    e15.push(0x4cu8);
+    e15.push(0x4fu8);
+    e15.push(0x43u8);
+    e15.push(0x5fu8);
+    e15.push(0x42u8);
+    e15.push(0x52u8);
+    e15.push(0x32u8);
+    e15.push(0x32u8);
+    if !__go_macho_demo_eq(go_debug_macho_reloc_type_arm_string(6), e15) {
+        return __go_macho_demo_fail();
+    };
+    let e16: Vec<u8> = Vec::new();
+    e16.push(0x41u8);
+    e16.push(0x52u8);
+    e16.push(0x4du8);
+    e16.push(0x36u8);
+    e16.push(0x34u8);
+    e16.push(0x5fu8);
+    e16.push(0x52u8);
+    e16.push(0x45u8);
+    e16.push(0x4cu8);
+    e16.push(0x4fu8);
+    e16.push(0x43u8);
+    e16.push(0x5fu8);
+    e16.push(0x41u8);
+    e16.push(0x44u8);
+    e16.push(0x44u8);
+    e16.push(0x45u8);
+    e16.push(0x4eu8);
+    e16.push(0x44u8);
+    if !__go_macho_demo_eq(go_debug_macho_reloc_type_arm64_string(10), e16) {
+        return __go_macho_demo_fail();
+    };
+    let e17: Vec<u8> = Vec::new();
+    e17.push(0x52u8);
+    e17.push(0x65u8);
+    e17.push(0x6cu8);
+    e17.push(0x6fu8);
+    e17.push(0x63u8);
+    e17.push(0x54u8);
+    e17.push(0x79u8);
+    e17.push(0x70u8);
+    e17.push(0x65u8);
+    e17.push(0x41u8);
+    e17.push(0x52u8);
+    e17.push(0x4du8);
+    e17.push(0x36u8);
+    e17.push(0x34u8);
+    e17.push(0x28u8);
+    e17.push(0x31u8);
+    e17.push(0x31u8);
+    e17.push(0x29u8);
+    if !__go_macho_demo_eq(go_debug_macho_reloc_type_arm64_string(11), e17) {
+        return __go_macho_demo_fail();
+    };
+    let e18: Vec<u8> = Vec::new();
+    e18.push(0x6du8);
+    e18.push(0x61u8);
+    e18.push(0x63u8);
+    e18.push(0x68u8);
+    e18.push(0x6fu8);
+    e18.push(0x2eu8);
+    e18.push(0x41u8);
+    e18.push(0x52u8);
+    e18.push(0x4du8);
+    e18.push(0x36u8);
+    e18.push(0x34u8);
+    e18.push(0x5fu8);
+    e18.push(0x52u8);
+    e18.push(0x45u8);
+    e18.push(0x4cu8);
+    e18.push(0x4fu8);
+    e18.push(0x43u8);
+    e18.push(0x5fu8);
+    e18.push(0x42u8);
+    e18.push(0x52u8);
+    e18.push(0x41u8);
+    e18.push(0x4eu8);
+    e18.push(0x43u8);
+    e18.push(0x48u8);
+    e18.push(0x32u8);
+    e18.push(0x36u8);
+    if !__go_macho_demo_eq(go_debug_macho_reloc_type_arm64_go_string(2), e18) {
+        return __go_macho_demo_fail();
+    };
+    return GosMachoDemoResult { n: 19, s: Vec::new(), err: go_errors_nil() };
+}
+
+// Demo 6: error paths — bad magic, truncated file, not-a-fat, no-images,
+// and the Open/OpenFat no-file-IO admission errors plus Close no-ops.
+fn go_debug_macho_demo_errors() -> GosMachoDemoResult {
+    let bad: Vec<u8> = Vec::new();
+    bad.push(1u8);
+    bad.push(2u8);
+    bad.push(3u8);
+    bad.push(4u8);
+    let z = 0;
+    while z < 28 {
+        bad.push(0u8);
+        z = z + 1;
+    }
+    let rb = go_debug_macho_new_file(bad);
+    if rb.err == go_errors_nil() {
+        return __go_macho_demo_fail();
+    };
+    if go_errors_target_id(rb.err) != 900383 {
+        return __go_macho_demo_fail();
+    };
+    let tr: Vec<u8> = Vec::new();
+    tr.push(0xcfu8);
+    tr.push(0xfau8);
+    tr.push(0xedu8);
+    let rt = go_debug_macho_new_file(tr);
+    if rt.err == go_errors_nil() {
+        return __go_macho_demo_fail();
+    };
+    if go_errors_target_id(rt.err) != 900010 {
+        return __go_macho_demo_fail();
+    };
+    let nf = go_debug_macho_new_fat_file(__go_macho_tables_thin64());
+    if nf.err == go_errors_nil() {
+        return __go_macho_demo_fail();
+    };
+    if go_errors_target_id(nf.err) != 900384 {
+        return __go_macho_demo_fail();
+    };
+    let nfb = go_debug_macho_new_fat_file(bad);
+    if nfb.err == go_errors_nil() {
+        return __go_macho_demo_fail();
+    };
+    if go_errors_target_id(nfb.err) != 900383 {
+        return __go_macho_demo_fail();
+    };
+    let fh: Vec<u8> = Vec::new();
+    fh.push(0xcau8);
+    fh.push(0xfeu8);
+    fh.push(0xbau8);
+    fh.push(0xbeu8);
+    fh.push(0u8);
+    fh.push(0u8);
+    fh.push(0u8);
+    fh.push(0u8);
+    let ni = go_debug_macho_new_fat_file(fh);
+    if ni.err == go_errors_nil() {
+        return __go_macho_demo_fail();
+    };
+    if go_errors_target_id(ni.err) != 900383 {
+        return __go_macho_demo_fail();
+    };
+    let opn = go_debug_macho_open(__go_macho_tables_str_text_seg());
+    if opn.err == go_errors_nil() {
+        return __go_macho_demo_fail();
+    };
+    if go_errors_target_id(opn.err) != 900385 {
+        return __go_macho_demo_fail();
+    };
+    let opf = go_debug_macho_open_fat(__go_macho_tables_str_text_seg());
+    if opf.err == go_errors_nil() {
+        return __go_macho_demo_fail();
+    };
+    if go_errors_target_id(opf.err) != 900385 {
+        return __go_macho_demo_fail();
+    };
+    let r = go_debug_macho_new_file(__go_macho_tables_thin64());
+    if r.err != go_errors_nil() {
+        return __go_macho_demo_fail_err(r.err);
+    };
+    if go_debug_macho_file_close(r.file) != go_errors_nil() {
+        return __go_macho_demo_fail();
+    };
+    let fr = go_debug_macho_new_fat_file(__go_macho_tables_fat());
+    if fr.err != go_errors_nil() {
+        return __go_macho_demo_fail_err(fr.err);
+    };
+    if go_debug_macho_fat_file_close(fr.fat) != go_errors_nil() {
+        return __go_macho_demo_fail();
+    };
+    return GosMachoDemoResult { n: 18, s: Vec::new(), err: go_errors_nil() };
+}
+// macho_tables.sla — generated by gen_macho_tables.py (wave 2, splice 65).
+// Fixture byte arrays are byte-exact copies of the model fixtures
+// (macho_model.py); string fns mirror Go's stringName tables
+// (macho.go, reloctype_string.go). Do not hand-edit; regenerate.
+
+fn __go_macho_tables_thin64() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0xcfu8);
+    v.push(0xfau8);
+    v.push(0xedu8);
+    v.push(0xfeu8);
+    v.push(0x07u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x01u8);
+    v.push(0x03u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x02u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x05u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0xa4u8);
+    v.push(0x01u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x20u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x19u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0xe8u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x5fu8);
+    v.push(0x5fu8);
+    v.push(0x54u8);
+    v.push(0x45u8);
+    v.push(0x58u8);
+    v.push(0x54u8);
+    let z = 0;
+    while z < 14 {
+        v.push(0x00u8);
+        z = z + 1;
+    }
+    v.push(0x01u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x10u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x10u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x02u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x07u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x05u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x02u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x5fu8);
+    v.push(0x5fu8);
+    v.push(0x74u8);
+    v.push(0x65u8);
+    v.push(0x78u8);
+    v.push(0x74u8);
+    z = 0;
+    while z < 10 {
+        v.push(0x00u8);
+        z = z + 1;
+    }
+    v.push(0x5fu8);
+    v.push(0x5fu8);
+    v.push(0x54u8);
+    v.push(0x45u8);
+    v.push(0x58u8);
+    v.push(0x54u8);
+    z = 0;
+    while z < 14 {
+        v.push(0x00u8);
+        z = z + 1;
+    }
+    v.push(0x01u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x10u8);
+    z = 0;
+    while z < 8 {
+        v.push(0x00u8);
+        z = z + 1;
+    }
+    v.push(0x10u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x04u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x12u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x02u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x04u8);
+    v.push(0x00u8);
+    v.push(0x80u8);
+    z = 0;
+    while z < 12 {
+        v.push(0x00u8);
+        z = z + 1;
+    }
+    v.push(0x5fu8);
+    v.push(0x5fu8);
+    v.push(0x64u8);
+    v.push(0x65u8);
+    v.push(0x62u8);
+    v.push(0x75u8);
+    v.push(0x67u8);
+    v.push(0x5fu8);
+    v.push(0x69u8);
+    v.push(0x6eu8);
+    v.push(0x66u8);
+    v.push(0x6fu8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x5fu8);
+    v.push(0x5fu8);
+    v.push(0x54u8);
+    v.push(0x45u8);
+    v.push(0x58u8);
+    v.push(0x54u8);
+    z = 0;
+    while z < 10 {
+        v.push(0x00u8);
+        z = z + 1;
+    }
+    v.push(0x10u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x01u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x08u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x10u8);
+    v.push(0x10u8);
+    z = 0;
+    while z < 30 {
+        v.push(0x00u8);
+        z = z + 1;
+    }
+    v.push(0x02u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x18u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x13u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x05u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x50u8);
+    v.push(0x13u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x28u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x0bu8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x50u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x03u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x03u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x01u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x04u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x01u8);
+    z = 0;
+    while z < 27 {
+        v.push(0x00u8);
+        z = z + 1;
+    }
+    v.push(0x78u8);
+    v.push(0x13u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x02u8);
+    z = 0;
+    while z < 19 {
+        v.push(0x00u8);
+        z = z + 1;
+    }
+    v.push(0x0cu8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x30u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x18u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x34u8);
+    v.push(0x12u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x01u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x6cu8);
+    v.push(0x69u8);
+    v.push(0x62u8);
+    v.push(0x53u8);
+    v.push(0x79u8);
+    v.push(0x73u8);
+    v.push(0x74u8);
+    v.push(0x65u8);
+    v.push(0x6du8);
+    v.push(0x2eu8);
+    v.push(0x42u8);
+    v.push(0x2eu8);
+    v.push(0x64u8);
+    v.push(0x79u8);
+    v.push(0x6cu8);
+    v.push(0x69u8);
+    v.push(0x62u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x1cu8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x80u8);
+    v.push(0x24u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x0cu8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x40u8);
+    v.push(0x6cu8);
+    v.push(0x6fu8);
+    v.push(0x61u8);
+    v.push(0x64u8);
+    v.push(0x65u8);
+    v.push(0x72u8);
+    v.push(0x5fu8);
+    v.push(0x70u8);
+    v.push(0x61u8);
+    v.push(0x74u8);
+    v.push(0x68u8);
+    v.push(0x2fu8);
+    v.push(0x2eu8);
+    v.push(0x2eu8);
+    v.push(0x2fu8);
+    v.push(0x6cu8);
+    v.push(0x69u8);
+    v.push(0x62u8);
+    z = 0;
+    while z < 3649 {
+        v.push(0x00u8);
+        z = z + 1;
+    }
+    z = 0;
+    while z < 16 {
+        v.push(0x90u8);
+        z = z + 1;
+    }
+    v.push(0x01u8);
+    v.push(0x02u8);
+    v.push(0x03u8);
+    v.push(0x04u8);
+    v.push(0x05u8);
+    v.push(0x06u8);
+    v.push(0x07u8);
+    v.push(0x08u8);
+    z = 0;
+    while z < 488 {
+        v.push(0x00u8);
+        z = z + 1;
+    }
+    v.push(0x04u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x01u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x1cu8);
+    v.push(0x00u8);
+    v.push(0x01u8);
+    v.push(0x00u8);
+    v.push(0xd2u8);
+    v.push(0x78u8);
+    v.push(0x56u8);
+    v.push(0x34u8);
+    v.push(0x12u8);
+    z = 0;
+    while z < 240 {
+        v.push(0x00u8);
+        z = z + 1;
+    }
+    v.push(0x01u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x0fu8);
+    v.push(0x01u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x01u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x07u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x0fu8);
+    v.push(0x01u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x10u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x01u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x0fu8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x0fu8);
+    v.push(0x02u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x01u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x01u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x15u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x0fu8);
+    v.push(0x01u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x20u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x01u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x1eu8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x01u8);
+    z = 0;
+    while z < 12 {
+        v.push(0x00u8);
+        z = z + 1;
+    }
+    v.push(0x5fu8);
+    v.push(0x6du8);
+    v.push(0x61u8);
+    v.push(0x69u8);
+    v.push(0x6eu8);
+    v.push(0x00u8);
+    v.push(0x5fu8);
+    v.push(0x68u8);
+    v.push(0x65u8);
+    v.push(0x6cu8);
+    v.push(0x70u8);
+    v.push(0x65u8);
+    v.push(0x72u8);
+    v.push(0x00u8);
+    v.push(0x5fu8);
+    v.push(0x64u8);
+    v.push(0x61u8);
+    v.push(0x74u8);
+    v.push(0x61u8);
+    v.push(0x00u8);
+    v.push(0x5fu8);
+    v.push(0x66u8);
+    v.push(0x6fu8);
+    v.push(0x6fu8);
+    v.push(0x2eu8);
+    v.push(0x62u8);
+    v.push(0x61u8);
+    v.push(0x72u8);
+    v.push(0x00u8);
+    v.push(0x65u8);
+    v.push(0x78u8);
+    v.push(0x74u8);
+    v.push(0x5fu8);
+    v.push(0x75u8);
+    v.push(0x6eu8);
+    v.push(0x64u8);
+    v.push(0x65u8);
+    v.push(0x66u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x01u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    return v;
+}
+
+fn __go_macho_tables_thin32() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0xceu8);
+    v.push(0xfau8);
+    v.push(0xedu8);
+    v.push(0xfeu8);
+    v.push(0x07u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x03u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x02u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x01u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x7cu8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x01u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x7cu8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x5fu8);
+    v.push(0x5fu8);
+    v.push(0x54u8);
+    v.push(0x45u8);
+    v.push(0x58u8);
+    v.push(0x54u8);
+    let z = 0;
+    while z < 11 {
+        v.push(0x00u8);
+        z = z + 1;
+    }
+    v.push(0x10u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x10u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x10u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x01u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x07u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x05u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x01u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x5fu8);
+    v.push(0x5fu8);
+    v.push(0x74u8);
+    v.push(0x65u8);
+    v.push(0x78u8);
+    v.push(0x74u8);
+    z = 0;
+    while z < 10 {
+        v.push(0x00u8);
+        z = z + 1;
+    }
+    v.push(0x5fu8);
+    v.push(0x5fu8);
+    v.push(0x54u8);
+    v.push(0x45u8);
+    v.push(0x58u8);
+    v.push(0x54u8);
+    z = 0;
+    while z < 11 {
+        v.push(0x00u8);
+        z = z + 1;
+    }
+    v.push(0x10u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x10u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x10u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x04u8);
+    z = 0;
+    while z < 12 {
+        v.push(0x00u8);
+        z = z + 1;
+    }
+    v.push(0x04u8);
+    v.push(0x00u8);
+    v.push(0x80u8);
+    z = 0;
+    while z < 3952 {
+        v.push(0x00u8);
+        z = z + 1;
+    }
+    z = 0;
+    while z < 16 {
+        v.push(0x90u8);
+        z = z + 1;
+    }
+    return v;
+}
+
+fn __go_macho_tables_be32() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0xfeu8);
+    v.push(0xedu8);
+    v.push(0xfau8);
+    v.push(0xceu8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x12u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x03u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x01u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x01u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x7cu8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x01u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x7cu8);
+    v.push(0x5fu8);
+    v.push(0x5fu8);
+    v.push(0x54u8);
+    v.push(0x45u8);
+    v.push(0x58u8);
+    v.push(0x54u8);
+    let z = 0;
+    while z < 12 {
+        v.push(0x00u8);
+        z = z + 1;
+    }
+    v.push(0x10u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x10u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x10u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x01u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x07u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x05u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x01u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x5fu8);
+    v.push(0x5fu8);
+    v.push(0x74u8);
+    v.push(0x65u8);
+    v.push(0x78u8);
+    v.push(0x74u8);
+    z = 0;
+    while z < 10 {
+        v.push(0x00u8);
+        z = z + 1;
+    }
+    v.push(0x5fu8);
+    v.push(0x5fu8);
+    v.push(0x54u8);
+    v.push(0x45u8);
+    v.push(0x58u8);
+    v.push(0x54u8);
+    z = 0;
+    while z < 12 {
+        v.push(0x00u8);
+        z = z + 1;
+    }
+    v.push(0x10u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x10u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x10u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x04u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x12u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x01u8);
+    v.push(0x80u8);
+    v.push(0x00u8);
+    v.push(0x04u8);
+    z = 0;
+    while z < 3953 {
+        v.push(0x00u8);
+        z = z + 1;
+    }
+    z = 0;
+    while z < 16 {
+        v.push(0x90u8);
+        z = z + 1;
+    }
+    z = 0;
+    while z < 498 {
+        v.push(0x00u8);
+        z = z + 1;
+    }
+    v.push(0x10u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x01u8);
+    v.push(0x81u8);
+    v.push(0x01u8);
+    return v;
+}
+
+fn __go_macho_tables_fat() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0xcau8);
+    v.push(0xfeu8);
+    v.push(0xbau8);
+    v.push(0xbeu8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x02u8);
+    v.push(0x01u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x07u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x03u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x30u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x13u8);
+    v.push(0x80u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x0cu8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x07u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x03u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x13u8);
+    v.push(0xb0u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x10u8);
+    v.push(0x10u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x0cu8);
+    v.push(0xcfu8);
+    v.push(0xfau8);
+    v.push(0xedu8);
+    v.push(0xfeu8);
+    v.push(0x07u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x01u8);
+    v.push(0x03u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x02u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x05u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0xa4u8);
+    v.push(0x01u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x20u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x19u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0xe8u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x5fu8);
+    v.push(0x5fu8);
+    v.push(0x54u8);
+    v.push(0x45u8);
+    v.push(0x58u8);
+    v.push(0x54u8);
+    let z = 0;
+    while z < 14 {
+        v.push(0x00u8);
+        z = z + 1;
+    }
+    v.push(0x01u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x10u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x10u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x02u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x07u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x05u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x02u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x5fu8);
+    v.push(0x5fu8);
+    v.push(0x74u8);
+    v.push(0x65u8);
+    v.push(0x78u8);
+    v.push(0x74u8);
+    z = 0;
+    while z < 10 {
+        v.push(0x00u8);
+        z = z + 1;
+    }
+    v.push(0x5fu8);
+    v.push(0x5fu8);
+    v.push(0x54u8);
+    v.push(0x45u8);
+    v.push(0x58u8);
+    v.push(0x54u8);
+    z = 0;
+    while z < 14 {
+        v.push(0x00u8);
+        z = z + 1;
+    }
+    v.push(0x01u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x10u8);
+    z = 0;
+    while z < 8 {
+        v.push(0x00u8);
+        z = z + 1;
+    }
+    v.push(0x10u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x04u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x12u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x02u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x04u8);
+    v.push(0x00u8);
+    v.push(0x80u8);
+    z = 0;
+    while z < 12 {
+        v.push(0x00u8);
+        z = z + 1;
+    }
+    v.push(0x5fu8);
+    v.push(0x5fu8);
+    v.push(0x64u8);
+    v.push(0x65u8);
+    v.push(0x62u8);
+    v.push(0x75u8);
+    v.push(0x67u8);
+    v.push(0x5fu8);
+    v.push(0x69u8);
+    v.push(0x6eu8);
+    v.push(0x66u8);
+    v.push(0x6fu8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x5fu8);
+    v.push(0x5fu8);
+    v.push(0x54u8);
+    v.push(0x45u8);
+    v.push(0x58u8);
+    v.push(0x54u8);
+    z = 0;
+    while z < 10 {
+        v.push(0x00u8);
+        z = z + 1;
+    }
+    v.push(0x10u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x01u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x08u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x10u8);
+    v.push(0x10u8);
+    z = 0;
+    while z < 30 {
+        v.push(0x00u8);
+        z = z + 1;
+    }
+    v.push(0x02u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x18u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x13u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x05u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x50u8);
+    v.push(0x13u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x28u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x0bu8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x50u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x03u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x03u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x01u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x04u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x01u8);
+    z = 0;
+    while z < 27 {
+        v.push(0x00u8);
+        z = z + 1;
+    }
+    v.push(0x78u8);
+    v.push(0x13u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x02u8);
+    z = 0;
+    while z < 19 {
+        v.push(0x00u8);
+        z = z + 1;
+    }
+    v.push(0x0cu8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x30u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x18u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x34u8);
+    v.push(0x12u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x01u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x6cu8);
+    v.push(0x69u8);
+    v.push(0x62u8);
+    v.push(0x53u8);
+    v.push(0x79u8);
+    v.push(0x73u8);
+    v.push(0x74u8);
+    v.push(0x65u8);
+    v.push(0x6du8);
+    v.push(0x2eu8);
+    v.push(0x42u8);
+    v.push(0x2eu8);
+    v.push(0x64u8);
+    v.push(0x79u8);
+    v.push(0x6cu8);
+    v.push(0x69u8);
+    v.push(0x62u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x1cu8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x80u8);
+    v.push(0x24u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x0cu8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x40u8);
+    v.push(0x6cu8);
+    v.push(0x6fu8);
+    v.push(0x61u8);
+    v.push(0x64u8);
+    v.push(0x65u8);
+    v.push(0x72u8);
+    v.push(0x5fu8);
+    v.push(0x70u8);
+    v.push(0x61u8);
+    v.push(0x74u8);
+    v.push(0x68u8);
+    v.push(0x2fu8);
+    v.push(0x2eu8);
+    v.push(0x2eu8);
+    v.push(0x2fu8);
+    v.push(0x6cu8);
+    v.push(0x69u8);
+    v.push(0x62u8);
+    z = 0;
+    while z < 3649 {
+        v.push(0x00u8);
+        z = z + 1;
+    }
+    z = 0;
+    while z < 16 {
+        v.push(0x90u8);
+        z = z + 1;
+    }
+    v.push(0x01u8);
+    v.push(0x02u8);
+    v.push(0x03u8);
+    v.push(0x04u8);
+    v.push(0x05u8);
+    v.push(0x06u8);
+    v.push(0x07u8);
+    v.push(0x08u8);
+    z = 0;
+    while z < 488 {
+        v.push(0x00u8);
+        z = z + 1;
+    }
+    v.push(0x04u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x01u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x1cu8);
+    v.push(0x00u8);
+    v.push(0x01u8);
+    v.push(0x00u8);
+    v.push(0xd2u8);
+    v.push(0x78u8);
+    v.push(0x56u8);
+    v.push(0x34u8);
+    v.push(0x12u8);
+    z = 0;
+    while z < 240 {
+        v.push(0x00u8);
+        z = z + 1;
+    }
+    v.push(0x01u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x0fu8);
+    v.push(0x01u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x01u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x07u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x0fu8);
+    v.push(0x01u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x10u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x01u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x0fu8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x0fu8);
+    v.push(0x02u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x01u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x01u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x15u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x0fu8);
+    v.push(0x01u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x20u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x01u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x1eu8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x01u8);
+    z = 0;
+    while z < 12 {
+        v.push(0x00u8);
+        z = z + 1;
+    }
+    v.push(0x5fu8);
+    v.push(0x6du8);
+    v.push(0x61u8);
+    v.push(0x69u8);
+    v.push(0x6eu8);
+    v.push(0x00u8);
+    v.push(0x5fu8);
+    v.push(0x68u8);
+    v.push(0x65u8);
+    v.push(0x6cu8);
+    v.push(0x70u8);
+    v.push(0x65u8);
+    v.push(0x72u8);
+    v.push(0x00u8);
+    v.push(0x5fu8);
+    v.push(0x64u8);
+    v.push(0x61u8);
+    v.push(0x74u8);
+    v.push(0x61u8);
+    v.push(0x00u8);
+    v.push(0x5fu8);
+    v.push(0x66u8);
+    v.push(0x6fu8);
+    v.push(0x6fu8);
+    v.push(0x2eu8);
+    v.push(0x62u8);
+    v.push(0x61u8);
+    v.push(0x72u8);
+    v.push(0x00u8);
+    v.push(0x65u8);
+    v.push(0x78u8);
+    v.push(0x74u8);
+    v.push(0x5fu8);
+    v.push(0x75u8);
+    v.push(0x6eu8);
+    v.push(0x64u8);
+    v.push(0x65u8);
+    v.push(0x66u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x01u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0xceu8);
+    v.push(0xfau8);
+    v.push(0xedu8);
+    v.push(0xfeu8);
+    v.push(0x07u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x03u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x02u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x01u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x7cu8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x01u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x7cu8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x5fu8);
+    v.push(0x5fu8);
+    v.push(0x54u8);
+    v.push(0x45u8);
+    v.push(0x58u8);
+    v.push(0x54u8);
+    z = 0;
+    while z < 11 {
+        v.push(0x00u8);
+        z = z + 1;
+    }
+    v.push(0x10u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x10u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x10u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x01u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x07u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x05u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x01u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x5fu8);
+    v.push(0x5fu8);
+    v.push(0x74u8);
+    v.push(0x65u8);
+    v.push(0x78u8);
+    v.push(0x74u8);
+    z = 0;
+    while z < 10 {
+        v.push(0x00u8);
+        z = z + 1;
+    }
+    v.push(0x5fu8);
+    v.push(0x5fu8);
+    v.push(0x54u8);
+    v.push(0x45u8);
+    v.push(0x58u8);
+    v.push(0x54u8);
+    z = 0;
+    while z < 11 {
+        v.push(0x00u8);
+        z = z + 1;
+    }
+    v.push(0x10u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x10u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x10u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x04u8);
+    z = 0;
+    while z < 12 {
+        v.push(0x00u8);
+        z = z + 1;
+    }
+    v.push(0x04u8);
+    v.push(0x00u8);
+    v.push(0x80u8);
+    z = 0;
+    while z < 3952 {
+        v.push(0x00u8);
+        z = z + 1;
+    }
+    z = 0;
+    while z < 16 {
+        v.push(0x90u8);
+        z = z + 1;
+    }
+    return v;
+}
+
+fn __go_macho_tables_str_text_seg() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x5fu8);
+    v.push(0x5fu8);
+    v.push(0x54u8);
+    v.push(0x45u8);
+    v.push(0x58u8);
+    v.push(0x54u8);
+    return v;
+}
+
+fn __go_macho_tables_str_text_sect() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x5fu8);
+    v.push(0x5fu8);
+    v.push(0x74u8);
+    v.push(0x65u8);
+    v.push(0x78u8);
+    v.push(0x74u8);
+    return v;
+}
+
+fn __go_macho_tables_str_debug_info() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x5fu8);
+    v.push(0x5fu8);
+    v.push(0x64u8);
+    v.push(0x65u8);
+    v.push(0x62u8);
+    v.push(0x75u8);
+    v.push(0x67u8);
+    v.push(0x5fu8);
+    v.push(0x69u8);
+    v.push(0x6eu8);
+    v.push(0x66u8);
+    v.push(0x6fu8);
+    return v;
+}
+
+fn __go_macho_tables_str_main() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x5fu8);
+    v.push(0x6du8);
+    v.push(0x61u8);
+    v.push(0x69u8);
+    v.push(0x6eu8);
+    return v;
+}
+
+fn __go_macho_tables_str_helper() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x5fu8);
+    v.push(0x68u8);
+    v.push(0x65u8);
+    v.push(0x6cu8);
+    v.push(0x70u8);
+    v.push(0x65u8);
+    v.push(0x72u8);
+    return v;
+}
+
+fn __go_macho_tables_str_foo_bar() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x66u8);
+    v.push(0x6fu8);
+    v.push(0x6fu8);
+    v.push(0x2eu8);
+    v.push(0x62u8);
+    v.push(0x61u8);
+    v.push(0x72u8);
+    return v;
+}
+
+fn __go_macho_tables_str_ext_undef() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x65u8);
+    v.push(0x78u8);
+    v.push(0x74u8);
+    v.push(0x5fu8);
+    v.push(0x75u8);
+    v.push(0x6eu8);
+    v.push(0x64u8);
+    v.push(0x65u8);
+    v.push(0x66u8);
+    return v;
+}
+
+fn __go_macho_tables_str_dylib() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x6cu8);
+    v.push(0x69u8);
+    v.push(0x62u8);
+    v.push(0x53u8);
+    v.push(0x79u8);
+    v.push(0x73u8);
+    v.push(0x74u8);
+    v.push(0x65u8);
+    v.push(0x6du8);
+    v.push(0x2eu8);
+    v.push(0x42u8);
+    v.push(0x2eu8);
+    v.push(0x64u8);
+    v.push(0x79u8);
+    v.push(0x6cu8);
+    v.push(0x69u8);
+    v.push(0x62u8);
+    return v;
+}
+
+fn __go_macho_tables_str_rpath() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x40u8);
+    v.push(0x6cu8);
+    v.push(0x6fu8);
+    v.push(0x61u8);
+    v.push(0x64u8);
+    v.push(0x65u8);
+    v.push(0x72u8);
+    v.push(0x5fu8);
+    v.push(0x70u8);
+    v.push(0x61u8);
+    v.push(0x74u8);
+    v.push(0x68u8);
+    v.push(0x2fu8);
+    v.push(0x2eu8);
+    v.push(0x2eu8);
+    v.push(0x2fu8);
+    v.push(0x6cu8);
+    v.push(0x69u8);
+    v.push(0x62u8);
+    return v;
+}
+
+fn __go_macho_tables_str_data_sect() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x5fu8);
+    v.push(0x5fu8);
+    v.push(0x64u8);
+    v.push(0x61u8);
+    v.push(0x74u8);
+    v.push(0x61u8);
+    return v;
+}
+
+fn go_debug_macho_type_string(v: i64) -> Vec<u8> {
+    if v == 1 {
+        let r: Vec<u8> = Vec::new();
+        r.push(0x4fu8);
+        r.push(0x62u8);
+        r.push(0x6au8);
+        return r;
+    };
+    if v == 2 {
+        let r: Vec<u8> = Vec::new();
+        r.push(0x45u8);
+        r.push(0x78u8);
+        r.push(0x65u8);
+        r.push(0x63u8);
+        return r;
+    };
+    if v == 6 {
+        let r: Vec<u8> = Vec::new();
+        r.push(0x44u8);
+        r.push(0x79u8);
+        r.push(0x6cu8);
+        r.push(0x69u8);
+        r.push(0x62u8);
+        return r;
+    };
+    if v == 8 {
+        let r: Vec<u8> = Vec::new();
+        r.push(0x42u8);
+        r.push(0x75u8);
+        r.push(0x6eu8);
+        r.push(0x64u8);
+        r.push(0x6cu8);
+        r.push(0x65u8);
+        return r;
+    };
+    return go_strconv_format_int(v, 10);
+}
+
+fn go_debug_macho_type_go_string(v: i64) -> Vec<u8> {
+    let r: Vec<u8> = Vec::new();
+    r.push(0x6du8);
+    r.push(0x61u8);
+    r.push(0x63u8);
+    r.push(0x68u8);
+    r.push(0x6fu8);
+    r.push(0x2eu8);
+    __go_b_append(r, go_debug_macho_type_string(v));
+    return r;
+}
+
+fn go_debug_macho_cpu_string(v: i64) -> Vec<u8> {
+    if v == 7 {
+        let r: Vec<u8> = Vec::new();
+        r.push(0x43u8);
+        r.push(0x70u8);
+        r.push(0x75u8);
+        r.push(0x33u8);
+        r.push(0x38u8);
+        r.push(0x36u8);
+        return r;
+    };
+    if v == 16777223 {
+        let r: Vec<u8> = Vec::new();
+        r.push(0x43u8);
+        r.push(0x70u8);
+        r.push(0x75u8);
+        r.push(0x41u8);
+        r.push(0x6du8);
+        r.push(0x64u8);
+        r.push(0x36u8);
+        r.push(0x34u8);
+        return r;
+    };
+    if v == 12 {
+        let r: Vec<u8> = Vec::new();
+        r.push(0x43u8);
+        r.push(0x70u8);
+        r.push(0x75u8);
+        r.push(0x41u8);
+        r.push(0x72u8);
+        r.push(0x6du8);
+        return r;
+    };
+    if v == 16777228 {
+        let r: Vec<u8> = Vec::new();
+        r.push(0x43u8);
+        r.push(0x70u8);
+        r.push(0x75u8);
+        r.push(0x41u8);
+        r.push(0x72u8);
+        r.push(0x6du8);
+        r.push(0x36u8);
+        r.push(0x34u8);
+        return r;
+    };
+    if v == 18 {
+        let r: Vec<u8> = Vec::new();
+        r.push(0x43u8);
+        r.push(0x70u8);
+        r.push(0x75u8);
+        r.push(0x50u8);
+        r.push(0x70u8);
+        r.push(0x63u8);
+        return r;
+    };
+    if v == 16777234 {
+        let r: Vec<u8> = Vec::new();
+        r.push(0x43u8);
+        r.push(0x70u8);
+        r.push(0x75u8);
+        r.push(0x50u8);
+        r.push(0x70u8);
+        r.push(0x63u8);
+        r.push(0x36u8);
+        r.push(0x34u8);
+        return r;
+    };
+    return go_strconv_format_int(v, 10);
+}
+
+fn go_debug_macho_cpu_go_string(v: i64) -> Vec<u8> {
+    let r: Vec<u8> = Vec::new();
+    r.push(0x6du8);
+    r.push(0x61u8);
+    r.push(0x63u8);
+    r.push(0x68u8);
+    r.push(0x6fu8);
+    r.push(0x2eu8);
+    __go_b_append(r, go_debug_macho_cpu_string(v));
+    return r;
+}
+
+fn go_debug_macho_load_cmd_string(v: i64) -> Vec<u8> {
+    if v == 1 {
+        let r: Vec<u8> = Vec::new();
+        r.push(0x4cu8);
+        r.push(0x6fu8);
+        r.push(0x61u8);
+        r.push(0x64u8);
+        r.push(0x43u8);
+        r.push(0x6du8);
+        r.push(0x64u8);
+        r.push(0x53u8);
+        r.push(0x65u8);
+        r.push(0x67u8);
+        r.push(0x6du8);
+        r.push(0x65u8);
+        r.push(0x6eu8);
+        r.push(0x74u8);
+        return r;
+    };
+    if v == 4 {
+        let r: Vec<u8> = Vec::new();
+        r.push(0x4cu8);
+        r.push(0x6fu8);
+        r.push(0x61u8);
+        r.push(0x64u8);
+        r.push(0x43u8);
+        r.push(0x6du8);
+        r.push(0x64u8);
+        r.push(0x54u8);
+        r.push(0x68u8);
+        r.push(0x72u8);
+        r.push(0x65u8);
+        r.push(0x61u8);
+        r.push(0x64u8);
+        return r;
+    };
+    if v == 5 {
+        let r: Vec<u8> = Vec::new();
+        r.push(0x4cu8);
+        r.push(0x6fu8);
+        r.push(0x61u8);
+        r.push(0x64u8);
+        r.push(0x43u8);
+        r.push(0x6du8);
+        r.push(0x64u8);
+        r.push(0x55u8);
+        r.push(0x6eu8);
+        r.push(0x69u8);
+        r.push(0x78u8);
+        r.push(0x54u8);
+        r.push(0x68u8);
+        r.push(0x72u8);
+        r.push(0x65u8);
+        r.push(0x61u8);
+        r.push(0x64u8);
+        return r;
+    };
+    if v == 12 {
+        let r: Vec<u8> = Vec::new();
+        r.push(0x4cu8);
+        r.push(0x6fu8);
+        r.push(0x61u8);
+        r.push(0x64u8);
+        r.push(0x43u8);
+        r.push(0x6du8);
+        r.push(0x64u8);
+        r.push(0x44u8);
+        r.push(0x79u8);
+        r.push(0x6cu8);
+        r.push(0x69u8);
+        r.push(0x62u8);
+        return r;
+    };
+    if v == 25 {
+        let r: Vec<u8> = Vec::new();
+        r.push(0x4cu8);
+        r.push(0x6fu8);
+        r.push(0x61u8);
+        r.push(0x64u8);
+        r.push(0x43u8);
+        r.push(0x6du8);
+        r.push(0x64u8);
+        r.push(0x53u8);
+        r.push(0x65u8);
+        r.push(0x67u8);
+        r.push(0x6du8);
+        r.push(0x65u8);
+        r.push(0x6eu8);
+        r.push(0x74u8);
+        r.push(0x36u8);
+        r.push(0x34u8);
+        return r;
+    };
+    if v == 2147483676 {
+        let r: Vec<u8> = Vec::new();
+        r.push(0x4cu8);
+        r.push(0x6fu8);
+        r.push(0x61u8);
+        r.push(0x64u8);
+        r.push(0x43u8);
+        r.push(0x6du8);
+        r.push(0x64u8);
+        r.push(0x52u8);
+        r.push(0x70u8);
+        r.push(0x61u8);
+        r.push(0x74u8);
+        r.push(0x68u8);
+        return r;
+    };
+    return go_strconv_format_int(v, 10);
+}
+
+fn go_debug_macho_load_cmd_go_string(v: i64) -> Vec<u8> {
+    let r: Vec<u8> = Vec::new();
+    r.push(0x6du8);
+    r.push(0x61u8);
+    r.push(0x63u8);
+    r.push(0x68u8);
+    r.push(0x6fu8);
+    r.push(0x2eu8);
+    __go_b_append(r, go_debug_macho_load_cmd_string(v));
+    return r;
+}
+
+fn go_debug_macho_reloc_type_generic_string(v: i64) -> Vec<u8> {
+    if v == 0 {
+        let r: Vec<u8> = Vec::new();
+        r.push(0x47u8);
+        r.push(0x45u8);
+        r.push(0x4eu8);
+        r.push(0x45u8);
+        r.push(0x52u8);
+        r.push(0x49u8);
+        r.push(0x43u8);
+        r.push(0x5fu8);
+        r.push(0x52u8);
+        r.push(0x45u8);
+        r.push(0x4cu8);
+        r.push(0x4fu8);
+        r.push(0x43u8);
+        r.push(0x5fu8);
+        r.push(0x56u8);
+        r.push(0x41u8);
+        r.push(0x4eu8);
+        r.push(0x49u8);
+        r.push(0x4cu8);
+        r.push(0x4cu8);
+        r.push(0x41u8);
+        return r;
+    };
+    if v == 1 {
+        let r: Vec<u8> = Vec::new();
+        r.push(0x47u8);
+        r.push(0x45u8);
+        r.push(0x4eu8);
+        r.push(0x45u8);
+        r.push(0x52u8);
+        r.push(0x49u8);
+        r.push(0x43u8);
+        r.push(0x5fu8);
+        r.push(0x52u8);
+        r.push(0x45u8);
+        r.push(0x4cu8);
+        r.push(0x4fu8);
+        r.push(0x43u8);
+        r.push(0x5fu8);
+        r.push(0x50u8);
+        r.push(0x41u8);
+        r.push(0x49u8);
+        r.push(0x52u8);
+        return r;
+    };
+    if v == 2 {
+        let r: Vec<u8> = Vec::new();
+        r.push(0x47u8);
+        r.push(0x45u8);
+        r.push(0x4eu8);
+        r.push(0x45u8);
+        r.push(0x52u8);
+        r.push(0x49u8);
+        r.push(0x43u8);
+        r.push(0x5fu8);
+        r.push(0x52u8);
+        r.push(0x45u8);
+        r.push(0x4cu8);
+        r.push(0x4fu8);
+        r.push(0x43u8);
+        r.push(0x5fu8);
+        r.push(0x53u8);
+        r.push(0x45u8);
+        r.push(0x43u8);
+        r.push(0x54u8);
+        r.push(0x44u8);
+        r.push(0x49u8);
+        r.push(0x46u8);
+        r.push(0x46u8);
+        return r;
+    };
+    if v == 3 {
+        let r: Vec<u8> = Vec::new();
+        r.push(0x47u8);
+        r.push(0x45u8);
+        r.push(0x4eu8);
+        r.push(0x45u8);
+        r.push(0x52u8);
+        r.push(0x49u8);
+        r.push(0x43u8);
+        r.push(0x5fu8);
+        r.push(0x52u8);
+        r.push(0x45u8);
+        r.push(0x4cu8);
+        r.push(0x4fu8);
+        r.push(0x43u8);
+        r.push(0x5fu8);
+        r.push(0x50u8);
+        r.push(0x42u8);
+        r.push(0x5fu8);
+        r.push(0x4cu8);
+        r.push(0x41u8);
+        r.push(0x5fu8);
+        r.push(0x50u8);
+        r.push(0x54u8);
+        r.push(0x52u8);
+        return r;
+    };
+    if v == 4 {
+        let r: Vec<u8> = Vec::new();
+        r.push(0x47u8);
+        r.push(0x45u8);
+        r.push(0x4eu8);
+        r.push(0x45u8);
+        r.push(0x52u8);
+        r.push(0x49u8);
+        r.push(0x43u8);
+        r.push(0x5fu8);
+        r.push(0x52u8);
+        r.push(0x45u8);
+        r.push(0x4cu8);
+        r.push(0x4fu8);
+        r.push(0x43u8);
+        r.push(0x5fu8);
+        r.push(0x4cu8);
+        r.push(0x4fu8);
+        r.push(0x43u8);
+        r.push(0x41u8);
+        r.push(0x4cu8);
+        r.push(0x5fu8);
+        r.push(0x53u8);
+        r.push(0x45u8);
+        r.push(0x43u8);
+        r.push(0x54u8);
+        r.push(0x44u8);
+        r.push(0x49u8);
+        r.push(0x46u8);
+        r.push(0x46u8);
+        return r;
+    };
+    if v == 5 {
+        let r: Vec<u8> = Vec::new();
+        r.push(0x47u8);
+        r.push(0x45u8);
+        r.push(0x4eu8);
+        r.push(0x45u8);
+        r.push(0x52u8);
+        r.push(0x49u8);
+        r.push(0x43u8);
+        r.push(0x5fu8);
+        r.push(0x52u8);
+        r.push(0x45u8);
+        r.push(0x4cu8);
+        r.push(0x4fu8);
+        r.push(0x43u8);
+        r.push(0x5fu8);
+        r.push(0x54u8);
+        r.push(0x4cu8);
+        r.push(0x56u8);
+        return r;
+    };
+    let r: Vec<u8> = Vec::new();
+    r.push(0x52u8);
+    r.push(0x65u8);
+    r.push(0x6cu8);
+    r.push(0x6fu8);
+    r.push(0x63u8);
+    r.push(0x54u8);
+    r.push(0x79u8);
+    r.push(0x70u8);
+    r.push(0x65u8);
+    r.push(0x47u8);
+    r.push(0x65u8);
+    r.push(0x6eu8);
+    r.push(0x65u8);
+    r.push(0x72u8);
+    r.push(0x69u8);
+    r.push(0x63u8);
+    r.push(0x28u8);
+    __go_b_append(r, go_strconv_format_int(v, 10));
+    r.push(0x29u8);
+    return r;
+}
+
+fn go_debug_macho_reloc_type_generic_go_string(v: i64) -> Vec<u8> {
+    let r: Vec<u8> = Vec::new();
+    r.push(0x6du8);
+    r.push(0x61u8);
+    r.push(0x63u8);
+    r.push(0x68u8);
+    r.push(0x6fu8);
+    r.push(0x2eu8);
+    __go_b_append(r, go_debug_macho_reloc_type_generic_string(v));
+    return r;
+}
+
+fn go_debug_macho_reloc_type_x86_64_string(v: i64) -> Vec<u8> {
+    if v == 0 {
+        let r: Vec<u8> = Vec::new();
+        r.push(0x58u8);
+        r.push(0x38u8);
+        r.push(0x36u8);
+        r.push(0x5fu8);
+        r.push(0x36u8);
+        r.push(0x34u8);
+        r.push(0x5fu8);
+        r.push(0x52u8);
+        r.push(0x45u8);
+        r.push(0x4cu8);
+        r.push(0x4fu8);
+        r.push(0x43u8);
+        r.push(0x5fu8);
+        r.push(0x55u8);
+        r.push(0x4eu8);
+        r.push(0x53u8);
+        r.push(0x49u8);
+        r.push(0x47u8);
+        r.push(0x4eu8);
+        r.push(0x45u8);
+        r.push(0x44u8);
+        return r;
+    };
+    if v == 1 {
+        let r: Vec<u8> = Vec::new();
+        r.push(0x58u8);
+        r.push(0x38u8);
+        r.push(0x36u8);
+        r.push(0x5fu8);
+        r.push(0x36u8);
+        r.push(0x34u8);
+        r.push(0x5fu8);
+        r.push(0x52u8);
+        r.push(0x45u8);
+        r.push(0x4cu8);
+        r.push(0x4fu8);
+        r.push(0x43u8);
+        r.push(0x5fu8);
+        r.push(0x53u8);
+        r.push(0x49u8);
+        r.push(0x47u8);
+        r.push(0x4eu8);
+        r.push(0x45u8);
+        r.push(0x44u8);
+        return r;
+    };
+    if v == 2 {
+        let r: Vec<u8> = Vec::new();
+        r.push(0x58u8);
+        r.push(0x38u8);
+        r.push(0x36u8);
+        r.push(0x5fu8);
+        r.push(0x36u8);
+        r.push(0x34u8);
+        r.push(0x5fu8);
+        r.push(0x52u8);
+        r.push(0x45u8);
+        r.push(0x4cu8);
+        r.push(0x4fu8);
+        r.push(0x43u8);
+        r.push(0x5fu8);
+        r.push(0x42u8);
+        r.push(0x52u8);
+        r.push(0x41u8);
+        r.push(0x4eu8);
+        r.push(0x43u8);
+        r.push(0x48u8);
+        return r;
+    };
+    if v == 3 {
+        let r: Vec<u8> = Vec::new();
+        r.push(0x58u8);
+        r.push(0x38u8);
+        r.push(0x36u8);
+        r.push(0x5fu8);
+        r.push(0x36u8);
+        r.push(0x34u8);
+        r.push(0x5fu8);
+        r.push(0x52u8);
+        r.push(0x45u8);
+        r.push(0x4cu8);
+        r.push(0x4fu8);
+        r.push(0x43u8);
+        r.push(0x5fu8);
+        r.push(0x47u8);
+        r.push(0x4fu8);
+        r.push(0x54u8);
+        r.push(0x5fu8);
+        r.push(0x4cu8);
+        r.push(0x4fu8);
+        r.push(0x41u8);
+        r.push(0x44u8);
+        return r;
+    };
+    if v == 4 {
+        let r: Vec<u8> = Vec::new();
+        r.push(0x58u8);
+        r.push(0x38u8);
+        r.push(0x36u8);
+        r.push(0x5fu8);
+        r.push(0x36u8);
+        r.push(0x34u8);
+        r.push(0x5fu8);
+        r.push(0x52u8);
+        r.push(0x45u8);
+        r.push(0x4cu8);
+        r.push(0x4fu8);
+        r.push(0x43u8);
+        r.push(0x5fu8);
+        r.push(0x47u8);
+        r.push(0x4fu8);
+        r.push(0x54u8);
+        return r;
+    };
+    if v == 5 {
+        let r: Vec<u8> = Vec::new();
+        r.push(0x58u8);
+        r.push(0x38u8);
+        r.push(0x36u8);
+        r.push(0x5fu8);
+        r.push(0x36u8);
+        r.push(0x34u8);
+        r.push(0x5fu8);
+        r.push(0x52u8);
+        r.push(0x45u8);
+        r.push(0x4cu8);
+        r.push(0x4fu8);
+        r.push(0x43u8);
+        r.push(0x5fu8);
+        r.push(0x53u8);
+        r.push(0x55u8);
+        r.push(0x42u8);
+        r.push(0x54u8);
+        r.push(0x52u8);
+        r.push(0x41u8);
+        r.push(0x43u8);
+        r.push(0x54u8);
+        r.push(0x4fu8);
+        r.push(0x52u8);
+        return r;
+    };
+    if v == 6 {
+        let r: Vec<u8> = Vec::new();
+        r.push(0x58u8);
+        r.push(0x38u8);
+        r.push(0x36u8);
+        r.push(0x5fu8);
+        r.push(0x36u8);
+        r.push(0x34u8);
+        r.push(0x5fu8);
+        r.push(0x52u8);
+        r.push(0x45u8);
+        r.push(0x4cu8);
+        r.push(0x4fu8);
+        r.push(0x43u8);
+        r.push(0x5fu8);
+        r.push(0x53u8);
+        r.push(0x49u8);
+        r.push(0x47u8);
+        r.push(0x4eu8);
+        r.push(0x45u8);
+        r.push(0x44u8);
+        r.push(0x5fu8);
+        r.push(0x31u8);
+        return r;
+    };
+    if v == 7 {
+        let r: Vec<u8> = Vec::new();
+        r.push(0x58u8);
+        r.push(0x38u8);
+        r.push(0x36u8);
+        r.push(0x5fu8);
+        r.push(0x36u8);
+        r.push(0x34u8);
+        r.push(0x5fu8);
+        r.push(0x52u8);
+        r.push(0x45u8);
+        r.push(0x4cu8);
+        r.push(0x4fu8);
+        r.push(0x43u8);
+        r.push(0x5fu8);
+        r.push(0x53u8);
+        r.push(0x49u8);
+        r.push(0x47u8);
+        r.push(0x4eu8);
+        r.push(0x45u8);
+        r.push(0x44u8);
+        r.push(0x5fu8);
+        r.push(0x32u8);
+        return r;
+    };
+    if v == 8 {
+        let r: Vec<u8> = Vec::new();
+        r.push(0x58u8);
+        r.push(0x38u8);
+        r.push(0x36u8);
+        r.push(0x5fu8);
+        r.push(0x36u8);
+        r.push(0x34u8);
+        r.push(0x5fu8);
+        r.push(0x52u8);
+        r.push(0x45u8);
+        r.push(0x4cu8);
+        r.push(0x4fu8);
+        r.push(0x43u8);
+        r.push(0x5fu8);
+        r.push(0x53u8);
+        r.push(0x49u8);
+        r.push(0x47u8);
+        r.push(0x4eu8);
+        r.push(0x45u8);
+        r.push(0x44u8);
+        r.push(0x5fu8);
+        r.push(0x34u8);
+        return r;
+    };
+    if v == 9 {
+        let r: Vec<u8> = Vec::new();
+        r.push(0x58u8);
+        r.push(0x38u8);
+        r.push(0x36u8);
+        r.push(0x5fu8);
+        r.push(0x36u8);
+        r.push(0x34u8);
+        r.push(0x5fu8);
+        r.push(0x52u8);
+        r.push(0x45u8);
+        r.push(0x4cu8);
+        r.push(0x4fu8);
+        r.push(0x43u8);
+        r.push(0x5fu8);
+        r.push(0x54u8);
+        r.push(0x4cu8);
+        r.push(0x56u8);
+        return r;
+    };
+    let r: Vec<u8> = Vec::new();
+    r.push(0x52u8);
+    r.push(0x65u8);
+    r.push(0x6cu8);
+    r.push(0x6fu8);
+    r.push(0x63u8);
+    r.push(0x54u8);
+    r.push(0x79u8);
+    r.push(0x70u8);
+    r.push(0x65u8);
+    r.push(0x58u8);
+    r.push(0x38u8);
+    r.push(0x36u8);
+    r.push(0x5fu8);
+    r.push(0x36u8);
+    r.push(0x34u8);
+    r.push(0x28u8);
+    __go_b_append(r, go_strconv_format_int(v, 10));
+    r.push(0x29u8);
+    return r;
+}
+
+fn go_debug_macho_reloc_type_x86_64_go_string(v: i64) -> Vec<u8> {
+    let r: Vec<u8> = Vec::new();
+    r.push(0x6du8);
+    r.push(0x61u8);
+    r.push(0x63u8);
+    r.push(0x68u8);
+    r.push(0x6fu8);
+    r.push(0x2eu8);
+    __go_b_append(r, go_debug_macho_reloc_type_x86_64_string(v));
+    return r;
+}
+
+fn go_debug_macho_reloc_type_arm_string(v: i64) -> Vec<u8> {
+    if v == 0 {
+        let r: Vec<u8> = Vec::new();
+        r.push(0x41u8);
+        r.push(0x52u8);
+        r.push(0x4du8);
+        r.push(0x5fu8);
+        r.push(0x52u8);
+        r.push(0x45u8);
+        r.push(0x4cu8);
+        r.push(0x4fu8);
+        r.push(0x43u8);
+        r.push(0x5fu8);
+        r.push(0x56u8);
+        r.push(0x41u8);
+        r.push(0x4eu8);
+        r.push(0x49u8);
+        r.push(0x4cu8);
+        r.push(0x4cu8);
+        r.push(0x41u8);
+        return r;
+    };
+    if v == 1 {
+        let r: Vec<u8> = Vec::new();
+        r.push(0x41u8);
+        r.push(0x52u8);
+        r.push(0x4du8);
+        r.push(0x5fu8);
+        r.push(0x52u8);
+        r.push(0x45u8);
+        r.push(0x4cu8);
+        r.push(0x4fu8);
+        r.push(0x43u8);
+        r.push(0x5fu8);
+        r.push(0x50u8);
+        r.push(0x41u8);
+        r.push(0x49u8);
+        r.push(0x52u8);
+        return r;
+    };
+    if v == 2 {
+        let r: Vec<u8> = Vec::new();
+        r.push(0x41u8);
+        r.push(0x52u8);
+        r.push(0x4du8);
+        r.push(0x5fu8);
+        r.push(0x52u8);
+        r.push(0x45u8);
+        r.push(0x4cu8);
+        r.push(0x4fu8);
+        r.push(0x43u8);
+        r.push(0x5fu8);
+        r.push(0x53u8);
+        r.push(0x45u8);
+        r.push(0x43u8);
+        r.push(0x54u8);
+        r.push(0x44u8);
+        r.push(0x49u8);
+        r.push(0x46u8);
+        r.push(0x46u8);
+        return r;
+    };
+    if v == 3 {
+        let r: Vec<u8> = Vec::new();
+        r.push(0x41u8);
+        r.push(0x52u8);
+        r.push(0x4du8);
+        r.push(0x5fu8);
+        r.push(0x52u8);
+        r.push(0x45u8);
+        r.push(0x4cu8);
+        r.push(0x4fu8);
+        r.push(0x43u8);
+        r.push(0x5fu8);
+        r.push(0x4cu8);
+        r.push(0x4fu8);
+        r.push(0x43u8);
+        r.push(0x41u8);
+        r.push(0x4cu8);
+        r.push(0x5fu8);
+        r.push(0x53u8);
+        r.push(0x45u8);
+        r.push(0x43u8);
+        r.push(0x54u8);
+        r.push(0x44u8);
+        r.push(0x49u8);
+        r.push(0x46u8);
+        r.push(0x46u8);
+        return r;
+    };
+    if v == 4 {
+        let r: Vec<u8> = Vec::new();
+        r.push(0x41u8);
+        r.push(0x52u8);
+        r.push(0x4du8);
+        r.push(0x5fu8);
+        r.push(0x52u8);
+        r.push(0x45u8);
+        r.push(0x4cu8);
+        r.push(0x4fu8);
+        r.push(0x43u8);
+        r.push(0x5fu8);
+        r.push(0x50u8);
+        r.push(0x42u8);
+        r.push(0x5fu8);
+        r.push(0x4cu8);
+        r.push(0x41u8);
+        r.push(0x5fu8);
+        r.push(0x50u8);
+        r.push(0x54u8);
+        r.push(0x52u8);
+        return r;
+    };
+    if v == 5 {
+        let r: Vec<u8> = Vec::new();
+        r.push(0x41u8);
+        r.push(0x52u8);
+        r.push(0x4du8);
+        r.push(0x5fu8);
+        r.push(0x52u8);
+        r.push(0x45u8);
+        r.push(0x4cu8);
+        r.push(0x4fu8);
+        r.push(0x43u8);
+        r.push(0x5fu8);
+        r.push(0x42u8);
+        r.push(0x52u8);
+        r.push(0x32u8);
+        r.push(0x34u8);
+        return r;
+    };
+    if v == 6 {
+        let r: Vec<u8> = Vec::new();
+        r.push(0x41u8);
+        r.push(0x52u8);
+        r.push(0x4du8);
+        r.push(0x5fu8);
+        r.push(0x54u8);
+        r.push(0x48u8);
+        r.push(0x55u8);
+        r.push(0x4du8);
+        r.push(0x42u8);
+        r.push(0x5fu8);
+        r.push(0x52u8);
+        r.push(0x45u8);
+        r.push(0x4cu8);
+        r.push(0x4fu8);
+        r.push(0x43u8);
+        r.push(0x5fu8);
+        r.push(0x42u8);
+        r.push(0x52u8);
+        r.push(0x32u8);
+        r.push(0x32u8);
+        return r;
+    };
+    if v == 7 {
+        let r: Vec<u8> = Vec::new();
+        r.push(0x41u8);
+        r.push(0x52u8);
+        r.push(0x4du8);
+        r.push(0x5fu8);
+        r.push(0x54u8);
+        r.push(0x48u8);
+        r.push(0x55u8);
+        r.push(0x4du8);
+        r.push(0x42u8);
+        r.push(0x5fu8);
+        r.push(0x33u8);
+        r.push(0x32u8);
+        r.push(0x42u8);
+        r.push(0x49u8);
+        r.push(0x54u8);
+        r.push(0x5fu8);
+        r.push(0x42u8);
+        r.push(0x52u8);
+        r.push(0x41u8);
+        r.push(0x4eu8);
+        r.push(0x43u8);
+        r.push(0x48u8);
+        return r;
+    };
+    if v == 8 {
+        let r: Vec<u8> = Vec::new();
+        r.push(0x41u8);
+        r.push(0x52u8);
+        r.push(0x4du8);
+        r.push(0x5fu8);
+        r.push(0x52u8);
+        r.push(0x45u8);
+        r.push(0x4cu8);
+        r.push(0x4fu8);
+        r.push(0x43u8);
+        r.push(0x5fu8);
+        r.push(0x48u8);
+        r.push(0x41u8);
+        r.push(0x4cu8);
+        r.push(0x46u8);
+        return r;
+    };
+    if v == 9 {
+        let r: Vec<u8> = Vec::new();
+        r.push(0x41u8);
+        r.push(0x52u8);
+        r.push(0x4du8);
+        r.push(0x5fu8);
+        r.push(0x52u8);
+        r.push(0x45u8);
+        r.push(0x4cu8);
+        r.push(0x4fu8);
+        r.push(0x43u8);
+        r.push(0x5fu8);
+        r.push(0x48u8);
+        r.push(0x41u8);
+        r.push(0x4cu8);
+        r.push(0x46u8);
+        r.push(0x5fu8);
+        r.push(0x53u8);
+        r.push(0x45u8);
+        r.push(0x43u8);
+        r.push(0x54u8);
+        r.push(0x44u8);
+        r.push(0x49u8);
+        r.push(0x46u8);
+        r.push(0x46u8);
+        return r;
+    };
+    let r: Vec<u8> = Vec::new();
+    r.push(0x52u8);
+    r.push(0x65u8);
+    r.push(0x6cu8);
+    r.push(0x6fu8);
+    r.push(0x63u8);
+    r.push(0x54u8);
+    r.push(0x79u8);
+    r.push(0x70u8);
+    r.push(0x65u8);
+    r.push(0x41u8);
+    r.push(0x52u8);
+    r.push(0x4du8);
+    r.push(0x28u8);
+    __go_b_append(r, go_strconv_format_int(v, 10));
+    r.push(0x29u8);
+    return r;
+}
+
+fn go_debug_macho_reloc_type_arm_go_string(v: i64) -> Vec<u8> {
+    let r: Vec<u8> = Vec::new();
+    r.push(0x6du8);
+    r.push(0x61u8);
+    r.push(0x63u8);
+    r.push(0x68u8);
+    r.push(0x6fu8);
+    r.push(0x2eu8);
+    __go_b_append(r, go_debug_macho_reloc_type_arm_string(v));
+    return r;
+}
+
+fn go_debug_macho_reloc_type_arm64_string(v: i64) -> Vec<u8> {
+    if v == 0 {
+        let r: Vec<u8> = Vec::new();
+        r.push(0x41u8);
+        r.push(0x52u8);
+        r.push(0x4du8);
+        r.push(0x36u8);
+        r.push(0x34u8);
+        r.push(0x5fu8);
+        r.push(0x52u8);
+        r.push(0x45u8);
+        r.push(0x4cu8);
+        r.push(0x4fu8);
+        r.push(0x43u8);
+        r.push(0x5fu8);
+        r.push(0x55u8);
+        r.push(0x4eu8);
+        r.push(0x53u8);
+        r.push(0x49u8);
+        r.push(0x47u8);
+        r.push(0x4eu8);
+        r.push(0x45u8);
+        r.push(0x44u8);
+        return r;
+    };
+    if v == 1 {
+        let r: Vec<u8> = Vec::new();
+        r.push(0x41u8);
+        r.push(0x52u8);
+        r.push(0x4du8);
+        r.push(0x36u8);
+        r.push(0x34u8);
+        r.push(0x5fu8);
+        r.push(0x52u8);
+        r.push(0x45u8);
+        r.push(0x4cu8);
+        r.push(0x4fu8);
+        r.push(0x43u8);
+        r.push(0x5fu8);
+        r.push(0x53u8);
+        r.push(0x55u8);
+        r.push(0x42u8);
+        r.push(0x54u8);
+        r.push(0x52u8);
+        r.push(0x41u8);
+        r.push(0x43u8);
+        r.push(0x54u8);
+        r.push(0x4fu8);
+        r.push(0x52u8);
+        return r;
+    };
+    if v == 2 {
+        let r: Vec<u8> = Vec::new();
+        r.push(0x41u8);
+        r.push(0x52u8);
+        r.push(0x4du8);
+        r.push(0x36u8);
+        r.push(0x34u8);
+        r.push(0x5fu8);
+        r.push(0x52u8);
+        r.push(0x45u8);
+        r.push(0x4cu8);
+        r.push(0x4fu8);
+        r.push(0x43u8);
+        r.push(0x5fu8);
+        r.push(0x42u8);
+        r.push(0x52u8);
+        r.push(0x41u8);
+        r.push(0x4eu8);
+        r.push(0x43u8);
+        r.push(0x48u8);
+        r.push(0x32u8);
+        r.push(0x36u8);
+        return r;
+    };
+    if v == 3 {
+        let r: Vec<u8> = Vec::new();
+        r.push(0x41u8);
+        r.push(0x52u8);
+        r.push(0x4du8);
+        r.push(0x36u8);
+        r.push(0x34u8);
+        r.push(0x5fu8);
+        r.push(0x52u8);
+        r.push(0x45u8);
+        r.push(0x4cu8);
+        r.push(0x4fu8);
+        r.push(0x43u8);
+        r.push(0x5fu8);
+        r.push(0x50u8);
+        r.push(0x41u8);
+        r.push(0x47u8);
+        r.push(0x45u8);
+        r.push(0x32u8);
+        r.push(0x31u8);
+        return r;
+    };
+    if v == 4 {
+        let r: Vec<u8> = Vec::new();
+        r.push(0x41u8);
+        r.push(0x52u8);
+        r.push(0x4du8);
+        r.push(0x36u8);
+        r.push(0x34u8);
+        r.push(0x5fu8);
+        r.push(0x52u8);
+        r.push(0x45u8);
+        r.push(0x4cu8);
+        r.push(0x4fu8);
+        r.push(0x43u8);
+        r.push(0x5fu8);
+        r.push(0x50u8);
+        r.push(0x41u8);
+        r.push(0x47u8);
+        r.push(0x45u8);
+        r.push(0x4fu8);
+        r.push(0x46u8);
+        r.push(0x46u8);
+        r.push(0x31u8);
+        r.push(0x32u8);
+        return r;
+    };
+    if v == 5 {
+        let r: Vec<u8> = Vec::new();
+        r.push(0x41u8);
+        r.push(0x52u8);
+        r.push(0x4du8);
+        r.push(0x36u8);
+        r.push(0x34u8);
+        r.push(0x5fu8);
+        r.push(0x52u8);
+        r.push(0x45u8);
+        r.push(0x4cu8);
+        r.push(0x4fu8);
+        r.push(0x43u8);
+        r.push(0x5fu8);
+        r.push(0x47u8);
+        r.push(0x4fu8);
+        r.push(0x54u8);
+        r.push(0x5fu8);
+        r.push(0x4cu8);
+        r.push(0x4fu8);
+        r.push(0x41u8);
+        r.push(0x44u8);
+        r.push(0x5fu8);
+        r.push(0x50u8);
+        r.push(0x41u8);
+        r.push(0x47u8);
+        r.push(0x45u8);
+        r.push(0x32u8);
+        r.push(0x31u8);
+        return r;
+    };
+    if v == 6 {
+        let r: Vec<u8> = Vec::new();
+        r.push(0x41u8);
+        r.push(0x52u8);
+        r.push(0x4du8);
+        r.push(0x36u8);
+        r.push(0x34u8);
+        r.push(0x5fu8);
+        r.push(0x52u8);
+        r.push(0x45u8);
+        r.push(0x4cu8);
+        r.push(0x4fu8);
+        r.push(0x43u8);
+        r.push(0x5fu8);
+        r.push(0x47u8);
+        r.push(0x4fu8);
+        r.push(0x54u8);
+        r.push(0x5fu8);
+        r.push(0x4cu8);
+        r.push(0x4fu8);
+        r.push(0x41u8);
+        r.push(0x44u8);
+        r.push(0x5fu8);
+        r.push(0x50u8);
+        r.push(0x41u8);
+        r.push(0x47u8);
+        r.push(0x45u8);
+        r.push(0x4fu8);
+        r.push(0x46u8);
+        r.push(0x46u8);
+        r.push(0x31u8);
+        r.push(0x32u8);
+        return r;
+    };
+    if v == 7 {
+        let r: Vec<u8> = Vec::new();
+        r.push(0x41u8);
+        r.push(0x52u8);
+        r.push(0x4du8);
+        r.push(0x36u8);
+        r.push(0x34u8);
+        r.push(0x5fu8);
+        r.push(0x52u8);
+        r.push(0x45u8);
+        r.push(0x4cu8);
+        r.push(0x4fu8);
+        r.push(0x43u8);
+        r.push(0x5fu8);
+        r.push(0x50u8);
+        r.push(0x4fu8);
+        r.push(0x49u8);
+        r.push(0x4eu8);
+        r.push(0x54u8);
+        r.push(0x45u8);
+        r.push(0x52u8);
+        r.push(0x5fu8);
+        r.push(0x54u8);
+        r.push(0x4fu8);
+        r.push(0x5fu8);
+        r.push(0x47u8);
+        r.push(0x4fu8);
+        r.push(0x54u8);
+        return r;
+    };
+    if v == 8 {
+        let r: Vec<u8> = Vec::new();
+        r.push(0x41u8);
+        r.push(0x52u8);
+        r.push(0x4du8);
+        r.push(0x36u8);
+        r.push(0x34u8);
+        r.push(0x5fu8);
+        r.push(0x52u8);
+        r.push(0x45u8);
+        r.push(0x4cu8);
+        r.push(0x4fu8);
+        r.push(0x43u8);
+        r.push(0x5fu8);
+        r.push(0x54u8);
+        r.push(0x4cu8);
+        r.push(0x56u8);
+        r.push(0x50u8);
+        r.push(0x5fu8);
+        r.push(0x4cu8);
+        r.push(0x4fu8);
+        r.push(0x41u8);
+        r.push(0x44u8);
+        r.push(0x5fu8);
+        r.push(0x50u8);
+        r.push(0x41u8);
+        r.push(0x47u8);
+        r.push(0x45u8);
+        r.push(0x32u8);
+        r.push(0x31u8);
+        return r;
+    };
+    if v == 9 {
+        let r: Vec<u8> = Vec::new();
+        r.push(0x41u8);
+        r.push(0x52u8);
+        r.push(0x4du8);
+        r.push(0x36u8);
+        r.push(0x34u8);
+        r.push(0x5fu8);
+        r.push(0x52u8);
+        r.push(0x45u8);
+        r.push(0x4cu8);
+        r.push(0x4fu8);
+        r.push(0x43u8);
+        r.push(0x5fu8);
+        r.push(0x54u8);
+        r.push(0x4cu8);
+        r.push(0x56u8);
+        r.push(0x50u8);
+        r.push(0x5fu8);
+        r.push(0x4cu8);
+        r.push(0x4fu8);
+        r.push(0x41u8);
+        r.push(0x44u8);
+        r.push(0x5fu8);
+        r.push(0x50u8);
+        r.push(0x41u8);
+        r.push(0x47u8);
+        r.push(0x45u8);
+        r.push(0x4fu8);
+        r.push(0x46u8);
+        r.push(0x46u8);
+        r.push(0x31u8);
+        r.push(0x32u8);
+        return r;
+    };
+    if v == 10 {
+        let r: Vec<u8> = Vec::new();
+        r.push(0x41u8);
+        r.push(0x52u8);
+        r.push(0x4du8);
+        r.push(0x36u8);
+        r.push(0x34u8);
+        r.push(0x5fu8);
+        r.push(0x52u8);
+        r.push(0x45u8);
+        r.push(0x4cu8);
+        r.push(0x4fu8);
+        r.push(0x43u8);
+        r.push(0x5fu8);
+        r.push(0x41u8);
+        r.push(0x44u8);
+        r.push(0x44u8);
+        r.push(0x45u8);
+        r.push(0x4eu8);
+        r.push(0x44u8);
+        return r;
+    };
+    let r: Vec<u8> = Vec::new();
+    r.push(0x52u8);
+    r.push(0x65u8);
+    r.push(0x6cu8);
+    r.push(0x6fu8);
+    r.push(0x63u8);
+    r.push(0x54u8);
+    r.push(0x79u8);
+    r.push(0x70u8);
+    r.push(0x65u8);
+    r.push(0x41u8);
+    r.push(0x52u8);
+    r.push(0x4du8);
+    r.push(0x36u8);
+    r.push(0x34u8);
+    r.push(0x28u8);
+    __go_b_append(r, go_strconv_format_int(v, 10));
+    r.push(0x29u8);
+    return r;
+}
+
+fn go_debug_macho_reloc_type_arm64_go_string(v: i64) -> Vec<u8> {
+    let r: Vec<u8> = Vec::new();
+    r.push(0x6du8);
+    r.push(0x61u8);
+    r.push(0x63u8);
+    r.push(0x68u8);
+    r.push(0x6fu8);
+    r.push(0x2eu8);
+    __go_b_append(r, go_debug_macho_reloc_type_arm64_string(v));
+    return r;
+}
+
