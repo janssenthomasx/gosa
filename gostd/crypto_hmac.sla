@@ -1,0 +1,984 @@
+// crypto/hmac (Go 1.27.2 crypto/hmac, hmac.go, 65 lines):
+// Keyed-Hash Message Authentication Code (HMAC, RFC 2104 /
+// FIPS 198). New(hash, key) -> hash.Hash, Equal (constant-time
+// compare). The Go package delegates to crypto/internal/fips140/hmac;
+// this file implements the RFC 2104 algorithm by reusing the landed
+// generic HMAC (__go_hkdf_hmac over SHA-1/SHA-256/SHA-512, the same
+// fn HKDF uses) and adds the hash.Hash streaming shape on top.
+//
+// Hash selection: the hash is a Go crypto.Hash id (crypto.sla
+// consts GO_CRYPTO_SHA1 = 3, GO_CRYPTO_SHA256 = 5,
+// GO_CRYPTO_SHA512 = 7, matching Go's crypto.Hash values).
+// Supported: SHA-1, SHA-256, SHA-512. SHA-256 runs through the
+// landed ecdsa SHA-256 (__go_ecdsa_sha256), SHA-512 through the
+// landed ed25519 SHA-512 (__go_ed25519_sha512), SHA-1 through the
+// landed hkdf in-file SHA-1 (__go_hkdf_sha1) — all via the landed
+// __go_hkdf_hmac / __go_hkdf_hash_size / __go_hkdf_block_size.
+// An unsupported hash id returns error 900251 on New and Compute;
+// Go's HMAC has no such error (it takes a hash constructor), so
+// this is a corpus-side admission error, not a Go error.
+//
+// Streaming shape: Go's HMAC is a hash.Hash — Write appends,
+// Sum returns the tag, Reset clears the message. The corpus has
+// no incremental hash state (the landed SHA-1/SHA-256/SHA-512
+// are one-shot fns), so GosHmac BUFFERS the message: Write
+// appends to h.msg, Sum runs the one-shot HMAC over the whole
+// buffer. The observable result is identical to Go's streaming
+// HMAC (HMAC is defined over the whole message); the demos
+// assert chunked-Write == one-shot, Sum-twice, and Reset.
+// This buffering is a deliberate, stated deviation from Go's
+// incremental evaluation, not a change in output.
+//
+// FIPS-only-mode gates are not ported (build-time switches, no
+// SLA equivalent): Go panics in FIPS 140-only mode for keys
+// shorter than 112 bits or non-SHA-2/SHA-3 hashes; the corpus
+// accepts any key length (including empty) and SHA-1/SHA-256/
+// SHA-512, as the non-FIPS Go code does.
+//
+// Codes: panics 77564-77567 reserved (none live); error target
+// id 900251 (unsupported hash) live; 900252-900255 reserved.
+// No test doubles in the HMAC path: every public fn runs the
+// real RFC 2104 algorithm via __go_hkdf_hmac. Every demo vector
+// is a Go oracle value (gohmac-mimic.out).
+
+// ---------- Codes ----------
+
+const GO_HMAC_ERR_UNSUPPORTED_HASH: i64 = 900251;
+
+// ---------- Structs ----------
+
+struct GosHmac {
+    hash_id: i64,
+    key: Vec<u8>,
+    msg: Vec<u8>,
+    err: ptr,
+}
+
+struct GosHmacResult {
+    hmac: GosHmac,
+    err: ptr,
+}
+
+struct GosHmacBytesResult {
+    out: Vec<u8>,
+    err: ptr,
+}
+
+// ---------- Error messages ----------
+
+fn __go_hmac_msg_unsupported_hash() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x68u8); v.push(0x6du8); v.push(0x61u8); v.push(0x63u8); v.push(0x3au8); v.push(0x20u8); v.push(0x75u8); v.push(0x6eu8);
+    v.push(0x73u8); v.push(0x75u8); v.push(0x70u8); v.push(0x70u8); v.push(0x6fu8); v.push(0x72u8); v.push(0x74u8); v.push(0x65u8);
+    v.push(0x64u8); v.push(0x20u8); v.push(0x68u8); v.push(0x61u8); v.push(0x73u8); v.push(0x68u8);
+    return v;
+}
+
+fn __go_hmac_err_unsupported_hash() -> ptr {
+    return go_errors_new_with_id(__go_hmac_msg_unsupported_hash(), GO_HMAC_ERR_UNSUPPORTED_HASH);
+}
+
+// ---------- Hash selection ----------
+
+fn __go_hmac_is_supported(hash_id: i64) -> bool {
+    if hash_id == GO_CRYPTO_SHA1 {
+        return true;
+    };
+    if hash_id == GO_CRYPTO_SHA256 {
+        return true;
+    };
+    if hash_id == GO_CRYPTO_SHA512 {
+        return true;
+    };
+    return false;
+}
+
+// ---------- Public API ----------
+
+// New returns a new HMAC state for the given hash id and key
+// (Go: hmac.New(h, key)). An unsupported hash id returns
+// error 900251; the returned state carries the error.
+fn go_crypto_hmac_new(hash_id: i64, key: &Vec<u8>) -> GosHmacResult {
+    if !__go_hmac_is_supported(hash_id) {
+        let empty_key = Vec::new();
+        let empty_msg = Vec::new();
+        let h = GosHmac { hash_id: 0, key: empty_key, msg: empty_msg, err: __go_hmac_err_unsupported_hash() };
+        return GosHmacResult { hmac: h, err: __go_hmac_err_unsupported_hash() };
+    };
+    let k = __go_dsa_clone_u8(key);
+    let empty = Vec::new();
+    let h = GosHmac { hash_id: hash_id, key: k, msg: empty, err: go_errors_nil() };
+    return GosHmacResult { hmac: h, err: go_errors_nil() };
+}
+
+// Write appends data to the buffered message (Go: h.Write).
+// Returns the state's stored error, or nil. The gzip-writer
+// idiom: mutate the state through the borrow.
+fn go_crypto_hmac_write(h: &GosHmac, data: &Vec<u8>) -> ptr {
+    if h.err != go_errors_nil() {
+        return h.err;
+    };
+    let old = __go_dsa_clone_u8(&h.msg);
+    let i = 0;
+    while i < len(data) {
+        old.push(data[i]);
+        i = i + 1;
+    }
+    h.msg = old;
+    return go_errors_nil();
+}
+
+// Sum returns the HMAC tag of the buffered message
+// (Go: h.Sum(nil)). Returns the state's stored error, or nil.
+fn go_crypto_hmac_sum(h: &GosHmac) -> GosHmacBytesResult {
+    if h.err != go_errors_nil() {
+        let empty = Vec::new();
+        return GosHmacBytesResult { out: empty, err: h.err };
+    };
+    let key = __go_dsa_clone_u8(&h.key);
+    let msg = __go_dsa_clone_u8(&h.msg);
+    let out = __go_hkdf_hmac(h.hash_id, &key, &msg);
+    return GosHmacBytesResult { out: out, err: go_errors_nil() };
+}
+
+// Reset clears the buffered message, keeping hash and key
+// (Go: h.Reset).
+fn go_crypto_hmac_reset(h: &GosHmac) -> void {
+    let empty = Vec::new();
+    h.msg = empty;
+}
+
+// Size returns the HMAC tag length in bytes for the hash id
+// (Go: h.Size()), or -1 for an unsupported hash id.
+fn go_crypto_hmac_size(hash_id: i64) -> i64 {
+    if !__go_hmac_is_supported(hash_id) {
+        return -1;
+    };
+    return __go_hkdf_hash_size(hash_id);
+}
+
+// BlockSize returns the hash block size in bytes for the hash
+// id (Go: h.BlockSize()), or -1 for an unsupported hash id.
+fn go_crypto_hmac_block_size(hash_id: i64) -> i64 {
+    if !__go_hmac_is_supported(hash_id) {
+        return -1;
+    };
+    return __go_hkdf_block_size(hash_id);
+}
+
+// Compute is the one-shot convenience: HMAC(hash, key, msg)
+// in a single call (New + Write + Sum). An unsupported hash
+// id returns error 900251 with an empty output.
+fn go_crypto_hmac_compute(hash_id: i64, key: &Vec<u8>, msg: &Vec<u8>) -> GosHmacBytesResult {
+    if !__go_hmac_is_supported(hash_id) {
+        let empty = Vec::new();
+        return GosHmacBytesResult { out: empty, err: __go_hmac_err_unsupported_hash() };
+    };
+    let out = __go_hkdf_hmac(hash_id, key, msg);
+    return GosHmacBytesResult { out: out, err: go_errors_nil() };
+}
+
+// Equal compares two MACs for equality without leaking timing
+// information (Go: hmac.Equal, subtle.ConstantTimeCompare
+// shape from crypto/cipher: length mismatch is unequal, the
+// full length is always scanned).
+fn go_crypto_hmac_equal(a: &Vec<u8>, b: &Vec<u8>) -> bool {
+    if len(a) != len(b) {
+        return false;
+    };
+    let diff = 0;
+    let i = 0;
+    while i < len(a) {
+        diff = diff | ((a[i] as i64) ^ (b[i] as i64));
+        i = i + 1;
+    }
+    return diff == 0;
+}
+
+// ---------- Demo helpers ----------
+
+fn __go_hmac_demo_compute_eq(hash_id: i64, key: &Vec<u8>, msg: &Vec<u8>, expected: &Vec<u8>) -> bool {
+    let res = go_crypto_hmac_compute(hash_id, key, msg);
+    if res.err != go_errors_nil() {
+        return false;
+    };
+    let got = __go_dsa_clone_u8(&res.out);
+    let exp = __go_dsa_clone_u8(expected);
+    return go_bytes_equal(got, exp);
+}
+
+fn __go_hmac_demo_sum_eq(h: &GosHmac, expected: &Vec<u8>) -> bool {
+    let res = go_crypto_hmac_sum(h);
+    if res.err != go_errors_nil() {
+        return false;
+    };
+    let got = __go_dsa_clone_u8(&res.out);
+    let exp = __go_dsa_clone_u8(expected);
+    return go_bytes_equal(got, exp);
+}
+
+// Chunk builders for the streaming demos ("Hi " + "There" and
+// n bytes of 0xdd for the 3-chunk case-3 split).
+fn __go_hmac_chunk_hi() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x48u8); v.push(0x69u8); v.push(0x20u8);
+    return v;
+}
+
+fn __go_hmac_chunk_there() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x54u8); v.push(0x68u8); v.push(0x65u8); v.push(0x72u8); v.push(0x65u8);
+    return v;
+}
+
+fn __go_hmac_chunk_dd(n: i64) -> Vec<u8> {
+    let v = Vec::new();
+    let i = 0;
+    while i < n {
+        v.push(0xddu8);
+        i = i + 1;
+    }
+    return v;
+}
+
+// ---------- Demos (all return bool, all assert Go oracle values) ----------
+
+// RFC 2202 test cases 1-7, HMAC-SHA1 (one-shot Compute).
+// Case 1 is also checked through the streaming API
+// (New + Write("Hi ") + Write("There") + Sum).
+fn go_crypto_hmac_demo_rfc2202() -> bool {
+    let key1 = __go_hmac_vec_key1();
+    let data1 = __go_hmac_vec_data1();
+    let mac1 = __go_hmac_vec_mac_sha1_1();
+    if !__go_hmac_demo_compute_eq(GO_CRYPTO_SHA1, &key1, &data1, &mac1) {
+        return false;
+    };
+    let r1 = go_crypto_hmac_new(GO_CRYPTO_SHA1, &key1);
+    if r1.err != go_errors_nil() {
+        return false;
+    };
+    let hi = __go_hmac_chunk_hi();
+    let there = __go_hmac_chunk_there();
+    let w1 = go_crypto_hmac_write(&r1.hmac, &hi);
+    if w1 != go_errors_nil() {
+        return false;
+    };
+    let w2 = go_crypto_hmac_write(&r1.hmac, &there);
+    if w2 != go_errors_nil() {
+        return false;
+    };
+    if !__go_hmac_demo_sum_eq(&r1.hmac, &mac1) {
+        return false;
+    };
+    let key2 = __go_hmac_vec_key2();
+    let data2 = __go_hmac_vec_data2();
+    let mac2 = __go_hmac_vec_mac_sha1_2();
+    if !__go_hmac_demo_compute_eq(GO_CRYPTO_SHA1, &key2, &data2, &mac2) {
+        return false;
+    };
+    let key3 = __go_hmac_vec_key3();
+    let data3 = __go_hmac_vec_data3();
+    let mac3 = __go_hmac_vec_mac_sha1_3();
+    if !__go_hmac_demo_compute_eq(GO_CRYPTO_SHA1, &key3, &data3, &mac3) {
+        return false;
+    };
+    let key4 = __go_hmac_vec_key4();
+    let data4 = __go_hmac_vec_data4();
+    let mac4 = __go_hmac_vec_mac_sha1_4();
+    if !__go_hmac_demo_compute_eq(GO_CRYPTO_SHA1, &key4, &data4, &mac4) {
+        return false;
+    };
+    let key5 = __go_hmac_vec_key5();
+    let data5 = __go_hmac_vec_data5();
+    let mac5 = __go_hmac_vec_mac_sha1_5();
+    if !__go_hmac_demo_compute_eq(GO_CRYPTO_SHA1, &key5, &data5, &mac5) {
+        return false;
+    };
+    let key6 = __go_hmac_vec_key6_80();
+    let data6 = __go_hmac_vec_data6();
+    let mac6 = __go_hmac_vec_mac_sha1_6();
+    if !__go_hmac_demo_compute_eq(GO_CRYPTO_SHA1, &key6, &data6, &mac6) {
+        return false;
+    };
+    let key7 = __go_hmac_vec_key7_80();
+    let data7 = __go_hmac_vec_data7();
+    let mac7 = __go_hmac_vec_mac_sha1_7();
+    if !__go_hmac_demo_compute_eq(GO_CRYPTO_SHA1, &key7, &data7, &mac7) {
+        return false;
+    };
+    return true;
+}
+
+// RFC 4231 test cases 1-7, HMAC-SHA256 (one-shot Compute).
+fn go_crypto_hmac_demo_rfc4231_256() -> bool {
+    let key1 = __go_hmac_vec_key1();
+    let data1 = __go_hmac_vec_data1();
+    let mac1 = __go_hmac_vec_mac_sha256_1();
+    if !__go_hmac_demo_compute_eq(GO_CRYPTO_SHA256, &key1, &data1, &mac1) {
+        return false;
+    };
+    let key2 = __go_hmac_vec_key2();
+    let data2 = __go_hmac_vec_data2();
+    let mac2 = __go_hmac_vec_mac_sha256_2();
+    if !__go_hmac_demo_compute_eq(GO_CRYPTO_SHA256, &key2, &data2, &mac2) {
+        return false;
+    };
+    let key3 = __go_hmac_vec_key3();
+    let data3 = __go_hmac_vec_data3();
+    let mac3 = __go_hmac_vec_mac_sha256_3();
+    if !__go_hmac_demo_compute_eq(GO_CRYPTO_SHA256, &key3, &data3, &mac3) {
+        return false;
+    };
+    let key4 = __go_hmac_vec_key4();
+    let data4 = __go_hmac_vec_data4();
+    let mac4 = __go_hmac_vec_mac_sha256_4();
+    if !__go_hmac_demo_compute_eq(GO_CRYPTO_SHA256, &key4, &data4, &mac4) {
+        return false;
+    };
+    let key5 = __go_hmac_vec_key5();
+    let data5 = __go_hmac_vec_data5();
+    let mac5 = __go_hmac_vec_mac_sha256_5();
+    if !__go_hmac_demo_compute_eq(GO_CRYPTO_SHA256, &key5, &data5, &mac5) {
+        return false;
+    };
+    let key6 = __go_hmac_vec_key6_131();
+    let data6 = __go_hmac_vec_data6();
+    let mac6 = __go_hmac_vec_mac_sha256_6();
+    if !__go_hmac_demo_compute_eq(GO_CRYPTO_SHA256, &key6, &data6, &mac6) {
+        return false;
+    };
+    let key7 = __go_hmac_vec_key7_131();
+    let data7 = __go_hmac_vec_data7();
+    let mac7 = __go_hmac_vec_mac_sha256_7();
+    if !__go_hmac_demo_compute_eq(GO_CRYPTO_SHA256, &key7, &data7, &mac7) {
+        return false;
+    };
+    return true;
+}
+
+// RFC 4231 test cases 1-7, HMAC-SHA512 (one-shot Compute).
+fn go_crypto_hmac_demo_rfc4231_512() -> bool {
+    let key1 = __go_hmac_vec_key1();
+    let data1 = __go_hmac_vec_data1();
+    let mac1 = __go_hmac_vec_mac_sha512_1();
+    if !__go_hmac_demo_compute_eq(GO_CRYPTO_SHA512, &key1, &data1, &mac1) {
+        return false;
+    };
+    let key2 = __go_hmac_vec_key2();
+    let data2 = __go_hmac_vec_data2();
+    let mac2 = __go_hmac_vec_mac_sha512_2();
+    if !__go_hmac_demo_compute_eq(GO_CRYPTO_SHA512, &key2, &data2, &mac2) {
+        return false;
+    };
+    let key3 = __go_hmac_vec_key3();
+    let data3 = __go_hmac_vec_data3();
+    let mac3 = __go_hmac_vec_mac_sha512_3();
+    if !__go_hmac_demo_compute_eq(GO_CRYPTO_SHA512, &key3, &data3, &mac3) {
+        return false;
+    };
+    let key4 = __go_hmac_vec_key4();
+    let data4 = __go_hmac_vec_data4();
+    let mac4 = __go_hmac_vec_mac_sha512_4();
+    if !__go_hmac_demo_compute_eq(GO_CRYPTO_SHA512, &key4, &data4, &mac4) {
+        return false;
+    };
+    let key5 = __go_hmac_vec_key5();
+    let data5 = __go_hmac_vec_data5();
+    let mac5 = __go_hmac_vec_mac_sha512_5();
+    if !__go_hmac_demo_compute_eq(GO_CRYPTO_SHA512, &key5, &data5, &mac5) {
+        return false;
+    };
+    let key6 = __go_hmac_vec_key6_131();
+    let data6 = __go_hmac_vec_data6();
+    let mac6 = __go_hmac_vec_mac_sha512_6();
+    if !__go_hmac_demo_compute_eq(GO_CRYPTO_SHA512, &key6, &data6, &mac6) {
+        return false;
+    };
+    let key7 = __go_hmac_vec_key7_131();
+    let data7 = __go_hmac_vec_data7();
+    let mac7 = __go_hmac_vec_mac_sha512_7();
+    if !__go_hmac_demo_compute_eq(GO_CRYPTO_SHA512, &key7, &data7, &mac7) {
+        return false;
+    };
+    return true;
+}
+
+// Streaming: chunked Write == one-shot, Sum twice, Reset,
+// 3-chunk split, sizes, empty key / empty message / both.
+fn go_crypto_hmac_demo_streaming() -> bool {
+    let key1 = __go_hmac_vec_key1();
+    let mac1 = __go_hmac_vec_mac_sha256_1();
+    let r1 = go_crypto_hmac_new(GO_CRYPTO_SHA256, &key1);
+    if r1.err != go_errors_nil() {
+        return false;
+    };
+    let hi = __go_hmac_chunk_hi();
+    let there = __go_hmac_chunk_there();
+    let w1 = go_crypto_hmac_write(&r1.hmac, &hi);
+    if w1 != go_errors_nil() {
+        return false;
+    };
+    let w2 = go_crypto_hmac_write(&r1.hmac, &there);
+    if w2 != go_errors_nil() {
+        return false;
+    };
+    if !__go_hmac_demo_sum_eq(&r1.hmac, &mac1) {
+        return false;
+    };
+    if !__go_hmac_demo_sum_eq(&r1.hmac, &mac1) {
+        return false;
+    };
+    go_crypto_hmac_reset(&r1.hmac);
+    let data1 = __go_hmac_vec_data1();
+    let w3 = go_crypto_hmac_write(&r1.hmac, &data1);
+    if w3 != go_errors_nil() {
+        return false;
+    };
+    if !__go_hmac_demo_sum_eq(&r1.hmac, &mac1) {
+        return false;
+    };
+    let key3 = __go_hmac_vec_key3();
+    let mac3 = __go_hmac_vec_mac_sha256_3();
+    let r3 = go_crypto_hmac_new(GO_CRYPTO_SHA256, &key3);
+    if r3.err != go_errors_nil() {
+        return false;
+    };
+    let c1 = __go_hmac_chunk_dd(17);
+    let c2 = __go_hmac_chunk_dd(16);
+    let c3 = __go_hmac_chunk_dd(17);
+    let w4 = go_crypto_hmac_write(&r3.hmac, &c1);
+    if w4 != go_errors_nil() {
+        return false;
+    };
+    let w5 = go_crypto_hmac_write(&r3.hmac, &c2);
+    if w5 != go_errors_nil() {
+        return false;
+    };
+    let w6 = go_crypto_hmac_write(&r3.hmac, &c3);
+    if w6 != go_errors_nil() {
+        return false;
+    };
+    if !__go_hmac_demo_sum_eq(&r3.hmac, &mac3) {
+        return false;
+    };
+    if go_crypto_hmac_size(GO_CRYPTO_SHA1) != 20 {
+        return false;
+    };
+    if go_crypto_hmac_size(GO_CRYPTO_SHA256) != 32 {
+        return false;
+    };
+    if go_crypto_hmac_size(GO_CRYPTO_SHA512) != 64 {
+        return false;
+    };
+    if go_crypto_hmac_block_size(GO_CRYPTO_SHA1) != 64 {
+        return false;
+    };
+    if go_crypto_hmac_block_size(GO_CRYPTO_SHA256) != 64 {
+        return false;
+    };
+    if go_crypto_hmac_block_size(GO_CRYPTO_SHA512) != 128 {
+        return false;
+    };
+    let empty = Vec::new();
+    let empty2 = Vec::new();
+    let mac_ek = __go_hmac_vec_mac_empty_key_sha256();
+    if !__go_hmac_demo_compute_eq(GO_CRYPTO_SHA256, &empty, &data1, &mac_ek) {
+        return false;
+    };
+    let mac_em = __go_hmac_vec_mac_empty_msg_sha256();
+    if !__go_hmac_demo_compute_eq(GO_CRYPTO_SHA256, &key1, &empty2, &mac_em) {
+        return false;
+    };
+    let empty3 = Vec::new();
+    let empty4 = Vec::new();
+    let mac_eb = __go_hmac_vec_mac_empty_both_sha256();
+    if !__go_hmac_demo_compute_eq(GO_CRYPTO_SHA256, &empty3, &empty4, &mac_eb) {
+        return false;
+    };
+    return true;
+}
+
+// Errors: unsupported hash on New and Compute (MD5, SHA-224,
+// SHA-384); Equal true / false / different-length.
+fn go_crypto_hmac_demo_errors() -> bool {
+    let key1 = __go_hmac_vec_key1();
+    let data1 = __go_hmac_vec_data1();
+    let r_md5 = go_crypto_hmac_new(GO_CRYPTO_MD5, &key1);
+    if r_md5.err == go_errors_nil() {
+        return false;
+    };
+    if go_errors_target_id(r_md5.err) != GO_HMAC_ERR_UNSUPPORTED_HASH {
+        return false;
+    };
+    let r_224 = go_crypto_hmac_new(GO_CRYPTO_SHA224, &key1);
+    if r_224.err == go_errors_nil() {
+        return false;
+    };
+    if go_errors_target_id(r_224.err) != GO_HMAC_ERR_UNSUPPORTED_HASH {
+        return false;
+    };
+    let r_384 = go_crypto_hmac_new(GO_CRYPTO_SHA384, &key1);
+    if r_384.err == go_errors_nil() {
+        return false;
+    };
+    if go_errors_target_id(r_384.err) != GO_HMAC_ERR_UNSUPPORTED_HASH {
+        return false;
+    };
+    let c_md5 = go_crypto_hmac_compute(GO_CRYPTO_MD5, &key1, &data1);
+    if c_md5.err == go_errors_nil() {
+        return false;
+    };
+    if go_errors_target_id(c_md5.err) != GO_HMAC_ERR_UNSUPPORTED_HASH {
+        return false;
+    };
+    if go_crypto_hmac_size(GO_CRYPTO_MD5) != -1 {
+        return false;
+    };
+    if go_crypto_hmac_block_size(GO_CRYPTO_MD5) != -1 {
+        return false;
+    };
+    let mac1 = __go_hmac_vec_mac_sha256_1();
+    let mac1b = __go_dsa_clone_u8(&mac1);
+    let mac2 = __go_hmac_vec_mac_sha256_2();
+    if !go_crypto_hmac_equal(&mac1, &mac1b) {
+        return false;
+    };
+    if go_crypto_hmac_equal(&mac1, &mac2) {
+        return false;
+    };
+    let mac1_sha1 = __go_hmac_vec_mac_sha1_1();
+    if go_crypto_hmac_equal(&mac1, &mac1_sha1) {
+        return false;
+    };
+    return true;
+}
+// ---- Generated by hmac_model.py (do not hand-edit) ----
+// Demo vectors from gohmac-mimic.out (Go 1.27.2):
+// RFC 2202 test cases 1-7 (HMAC-SHA1), RFC 4231 test
+// cases 1-7 (HMAC-SHA256, HMAC-SHA512), the streaming
+// checks (chunked Write, Sum twice, Reset) and the
+// empty-key / empty-message cases.
+
+fn __go_hmac_vec_key1() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x0bu8); v.push(0x0bu8); v.push(0x0bu8); v.push(0x0bu8); v.push(0x0bu8); v.push(0x0bu8); v.push(0x0bu8); v.push(0x0bu8);
+    v.push(0x0bu8); v.push(0x0bu8); v.push(0x0bu8); v.push(0x0bu8); v.push(0x0bu8); v.push(0x0bu8); v.push(0x0bu8); v.push(0x0bu8);
+    v.push(0x0bu8); v.push(0x0bu8); v.push(0x0bu8); v.push(0x0bu8);
+    return v;
+}
+
+fn __go_hmac_vec_key2() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x4au8); v.push(0x65u8); v.push(0x66u8); v.push(0x65u8);
+    return v;
+}
+
+fn __go_hmac_vec_key3() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8);
+    v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8);
+    v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8);
+    return v;
+}
+
+fn __go_hmac_vec_key4() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x01u8); v.push(0x02u8); v.push(0x03u8); v.push(0x04u8); v.push(0x05u8); v.push(0x06u8); v.push(0x07u8); v.push(0x08u8);
+    v.push(0x09u8); v.push(0x0au8); v.push(0x0bu8); v.push(0x0cu8); v.push(0x0du8); v.push(0x0eu8); v.push(0x0fu8); v.push(0x10u8);
+    v.push(0x11u8); v.push(0x12u8); v.push(0x13u8); v.push(0x14u8); v.push(0x15u8); v.push(0x16u8); v.push(0x17u8); v.push(0x18u8);
+    v.push(0x19u8);
+    return v;
+}
+
+fn __go_hmac_vec_key5() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x0cu8); v.push(0x0cu8); v.push(0x0cu8); v.push(0x0cu8); v.push(0x0cu8); v.push(0x0cu8); v.push(0x0cu8); v.push(0x0cu8);
+    v.push(0x0cu8); v.push(0x0cu8); v.push(0x0cu8); v.push(0x0cu8); v.push(0x0cu8); v.push(0x0cu8); v.push(0x0cu8); v.push(0x0cu8);
+    v.push(0x0cu8); v.push(0x0cu8); v.push(0x0cu8); v.push(0x0cu8);
+    return v;
+}
+
+fn __go_hmac_vec_key6_80() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8);
+    v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8);
+    v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8);
+    v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8);
+    v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8);
+    v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8);
+    v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8);
+    v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8);
+    v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8);
+    v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8);
+    return v;
+}
+
+fn __go_hmac_vec_key6_131() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8);
+    v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8);
+    v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8);
+    v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8);
+    v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8);
+    v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8);
+    v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8);
+    v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8);
+    v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8);
+    v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8);
+    v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8);
+    v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8);
+    v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8);
+    v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8);
+    v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8);
+    v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8);
+    v.push(0xaau8); v.push(0xaau8); v.push(0xaau8);
+    return v;
+}
+
+fn __go_hmac_vec_key7_80() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8);
+    v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8);
+    v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8);
+    v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8);
+    v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8);
+    v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8);
+    v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8);
+    v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8);
+    v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8);
+    v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8);
+    return v;
+}
+
+fn __go_hmac_vec_key7_131() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8);
+    v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8);
+    v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8);
+    v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8);
+    v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8);
+    v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8);
+    v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8);
+    v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8);
+    v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8);
+    v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8);
+    v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8);
+    v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8);
+    v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8);
+    v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8);
+    v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8);
+    v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8); v.push(0xaau8);
+    v.push(0xaau8); v.push(0xaau8); v.push(0xaau8);
+    return v;
+}
+
+fn __go_hmac_vec_data1() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x48u8); v.push(0x69u8); v.push(0x20u8); v.push(0x54u8); v.push(0x68u8); v.push(0x65u8); v.push(0x72u8); v.push(0x65u8);
+    return v;
+}
+
+fn __go_hmac_vec_data2() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x77u8); v.push(0x68u8); v.push(0x61u8); v.push(0x74u8); v.push(0x20u8); v.push(0x64u8); v.push(0x6fu8); v.push(0x20u8);
+    v.push(0x79u8); v.push(0x61u8); v.push(0x20u8); v.push(0x77u8); v.push(0x61u8); v.push(0x6eu8); v.push(0x74u8); v.push(0x20u8);
+    v.push(0x66u8); v.push(0x6fu8); v.push(0x72u8); v.push(0x20u8); v.push(0x6eu8); v.push(0x6fu8); v.push(0x74u8); v.push(0x68u8);
+    v.push(0x69u8); v.push(0x6eu8); v.push(0x67u8); v.push(0x3fu8);
+    return v;
+}
+
+fn __go_hmac_vec_data3() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0xddu8); v.push(0xddu8); v.push(0xddu8); v.push(0xddu8); v.push(0xddu8); v.push(0xddu8); v.push(0xddu8); v.push(0xddu8);
+    v.push(0xddu8); v.push(0xddu8); v.push(0xddu8); v.push(0xddu8); v.push(0xddu8); v.push(0xddu8); v.push(0xddu8); v.push(0xddu8);
+    v.push(0xddu8); v.push(0xddu8); v.push(0xddu8); v.push(0xddu8); v.push(0xddu8); v.push(0xddu8); v.push(0xddu8); v.push(0xddu8);
+    v.push(0xddu8); v.push(0xddu8); v.push(0xddu8); v.push(0xddu8); v.push(0xddu8); v.push(0xddu8); v.push(0xddu8); v.push(0xddu8);
+    v.push(0xddu8); v.push(0xddu8); v.push(0xddu8); v.push(0xddu8); v.push(0xddu8); v.push(0xddu8); v.push(0xddu8); v.push(0xddu8);
+    v.push(0xddu8); v.push(0xddu8); v.push(0xddu8); v.push(0xddu8); v.push(0xddu8); v.push(0xddu8); v.push(0xddu8); v.push(0xddu8);
+    v.push(0xddu8); v.push(0xddu8);
+    return v;
+}
+
+fn __go_hmac_vec_data4() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0xcdu8); v.push(0xcdu8); v.push(0xcdu8); v.push(0xcdu8); v.push(0xcdu8); v.push(0xcdu8); v.push(0xcdu8); v.push(0xcdu8);
+    v.push(0xcdu8); v.push(0xcdu8); v.push(0xcdu8); v.push(0xcdu8); v.push(0xcdu8); v.push(0xcdu8); v.push(0xcdu8); v.push(0xcdu8);
+    v.push(0xcdu8); v.push(0xcdu8); v.push(0xcdu8); v.push(0xcdu8); v.push(0xcdu8); v.push(0xcdu8); v.push(0xcdu8); v.push(0xcdu8);
+    v.push(0xcdu8); v.push(0xcdu8); v.push(0xcdu8); v.push(0xcdu8); v.push(0xcdu8); v.push(0xcdu8); v.push(0xcdu8); v.push(0xcdu8);
+    v.push(0xcdu8); v.push(0xcdu8); v.push(0xcdu8); v.push(0xcdu8); v.push(0xcdu8); v.push(0xcdu8); v.push(0xcdu8); v.push(0xcdu8);
+    v.push(0xcdu8); v.push(0xcdu8); v.push(0xcdu8); v.push(0xcdu8); v.push(0xcdu8); v.push(0xcdu8); v.push(0xcdu8); v.push(0xcdu8);
+    v.push(0xcdu8); v.push(0xcdu8);
+    return v;
+}
+
+fn __go_hmac_vec_data5() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x54u8); v.push(0x65u8); v.push(0x73u8); v.push(0x74u8); v.push(0x20u8); v.push(0x57u8); v.push(0x69u8); v.push(0x74u8);
+    v.push(0x68u8); v.push(0x20u8); v.push(0x54u8); v.push(0x72u8); v.push(0x75u8); v.push(0x6eu8); v.push(0x63u8); v.push(0x61u8);
+    v.push(0x74u8); v.push(0x69u8); v.push(0x6fu8); v.push(0x6eu8);
+    return v;
+}
+
+fn __go_hmac_vec_data6() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x54u8); v.push(0x65u8); v.push(0x73u8); v.push(0x74u8); v.push(0x20u8); v.push(0x55u8); v.push(0x73u8); v.push(0x69u8);
+    v.push(0x6eu8); v.push(0x67u8); v.push(0x20u8); v.push(0x4cu8); v.push(0x61u8); v.push(0x72u8); v.push(0x67u8); v.push(0x65u8);
+    v.push(0x72u8); v.push(0x20u8); v.push(0x54u8); v.push(0x68u8); v.push(0x61u8); v.push(0x6eu8); v.push(0x20u8); v.push(0x42u8);
+    v.push(0x6cu8); v.push(0x6fu8); v.push(0x63u8); v.push(0x6bu8); v.push(0x2du8); v.push(0x53u8); v.push(0x69u8); v.push(0x7au8);
+    v.push(0x65u8); v.push(0x20u8); v.push(0x4bu8); v.push(0x65u8); v.push(0x79u8); v.push(0x20u8); v.push(0x2du8); v.push(0x20u8);
+    v.push(0x48u8); v.push(0x61u8); v.push(0x73u8); v.push(0x68u8); v.push(0x20u8); v.push(0x4bu8); v.push(0x65u8); v.push(0x79u8);
+    v.push(0x20u8); v.push(0x46u8); v.push(0x69u8); v.push(0x72u8); v.push(0x73u8); v.push(0x74u8);
+    return v;
+}
+
+fn __go_hmac_vec_data7() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x54u8); v.push(0x65u8); v.push(0x73u8); v.push(0x74u8); v.push(0x20u8); v.push(0x55u8); v.push(0x73u8); v.push(0x69u8);
+    v.push(0x6eu8); v.push(0x67u8); v.push(0x20u8); v.push(0x4cu8); v.push(0x61u8); v.push(0x72u8); v.push(0x67u8); v.push(0x65u8);
+    v.push(0x72u8); v.push(0x20u8); v.push(0x54u8); v.push(0x68u8); v.push(0x61u8); v.push(0x6eu8); v.push(0x20u8); v.push(0x42u8);
+    v.push(0x6cu8); v.push(0x6fu8); v.push(0x63u8); v.push(0x6bu8); v.push(0x2du8); v.push(0x53u8); v.push(0x69u8); v.push(0x7au8);
+    v.push(0x65u8); v.push(0x20u8); v.push(0x4bu8); v.push(0x65u8); v.push(0x79u8); v.push(0x20u8); v.push(0x61u8); v.push(0x6eu8);
+    v.push(0x64u8); v.push(0x20u8); v.push(0x4cu8); v.push(0x61u8); v.push(0x72u8); v.push(0x67u8); v.push(0x65u8); v.push(0x72u8);
+    v.push(0x20u8); v.push(0x54u8); v.push(0x68u8); v.push(0x61u8); v.push(0x6eu8); v.push(0x20u8); v.push(0x4fu8); v.push(0x6eu8);
+    v.push(0x65u8); v.push(0x20u8); v.push(0x42u8); v.push(0x6cu8); v.push(0x6fu8); v.push(0x63u8); v.push(0x6bu8); v.push(0x2du8);
+    v.push(0x53u8); v.push(0x69u8); v.push(0x7au8); v.push(0x65u8); v.push(0x20u8); v.push(0x44u8); v.push(0x61u8); v.push(0x74u8);
+    v.push(0x61u8);
+    return v;
+}
+
+fn __go_hmac_vec_mac_sha1_1() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0xb6u8); v.push(0x17u8); v.push(0x31u8); v.push(0x86u8); v.push(0x55u8); v.push(0x05u8); v.push(0x72u8); v.push(0x64u8);
+    v.push(0xe2u8); v.push(0x8bu8); v.push(0xc0u8); v.push(0xb6u8); v.push(0xfbu8); v.push(0x37u8); v.push(0x8cu8); v.push(0x8eu8);
+    v.push(0xf1u8); v.push(0x46u8); v.push(0xbeu8); v.push(0x00u8);
+    return v;
+}
+
+fn __go_hmac_vec_mac_sha1_2() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0xefu8); v.push(0xfcu8); v.push(0xdfu8); v.push(0x6au8); v.push(0xe5u8); v.push(0xebu8); v.push(0x2fu8); v.push(0xa2u8);
+    v.push(0xd2u8); v.push(0x74u8); v.push(0x16u8); v.push(0xd5u8); v.push(0xf1u8); v.push(0x84u8); v.push(0xdfu8); v.push(0x9cu8);
+    v.push(0x25u8); v.push(0x9au8); v.push(0x7cu8); v.push(0x79u8);
+    return v;
+}
+
+fn __go_hmac_vec_mac_sha1_3() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x12u8); v.push(0x5du8); v.push(0x73u8); v.push(0x42u8); v.push(0xb9u8); v.push(0xacu8); v.push(0x11u8); v.push(0xcdu8);
+    v.push(0x91u8); v.push(0xa3u8); v.push(0x9au8); v.push(0xf4u8); v.push(0x8au8); v.push(0xa1u8); v.push(0x7bu8); v.push(0x4fu8);
+    v.push(0x63u8); v.push(0xf1u8); v.push(0x75u8); v.push(0xd3u8);
+    return v;
+}
+
+fn __go_hmac_vec_mac_sha1_4() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x4cu8); v.push(0x90u8); v.push(0x07u8); v.push(0xf4u8); v.push(0x02u8); v.push(0x62u8); v.push(0x50u8); v.push(0xc6u8);
+    v.push(0xbcu8); v.push(0x84u8); v.push(0x14u8); v.push(0xf9u8); v.push(0xbfu8); v.push(0x50u8); v.push(0xc8u8); v.push(0x6cu8);
+    v.push(0x2du8); v.push(0x72u8); v.push(0x35u8); v.push(0xdau8);
+    return v;
+}
+
+fn __go_hmac_vec_mac_sha1_5() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x4cu8); v.push(0x1au8); v.push(0x03u8); v.push(0x42u8); v.push(0x4bu8); v.push(0x55u8); v.push(0xe0u8); v.push(0x7fu8);
+    v.push(0xe7u8); v.push(0xf2u8); v.push(0x7bu8); v.push(0xe1u8); v.push(0xd5u8); v.push(0x8bu8); v.push(0xb9u8); v.push(0x32u8);
+    v.push(0x4au8); v.push(0x9au8); v.push(0x5au8); v.push(0x04u8);
+    return v;
+}
+
+fn __go_hmac_vec_mac_sha1_6() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0xaau8); v.push(0x4au8); v.push(0xe5u8); v.push(0xe1u8); v.push(0x52u8); v.push(0x72u8); v.push(0xd0u8); v.push(0x0eu8);
+    v.push(0x95u8); v.push(0x70u8); v.push(0x56u8); v.push(0x37u8); v.push(0xceu8); v.push(0x8au8); v.push(0x3bu8); v.push(0x55u8);
+    v.push(0xedu8); v.push(0x40u8); v.push(0x21u8); v.push(0x12u8);
+    return v;
+}
+
+fn __go_hmac_vec_mac_sha1_7() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0xe8u8); v.push(0xe9u8); v.push(0x9du8); v.push(0x0fu8); v.push(0x45u8); v.push(0x23u8); v.push(0x7du8); v.push(0x78u8);
+    v.push(0x6du8); v.push(0x6bu8); v.push(0xbau8); v.push(0xa7u8); v.push(0x96u8); v.push(0x5cu8); v.push(0x78u8); v.push(0x08u8);
+    v.push(0xbbu8); v.push(0xffu8); v.push(0x1au8); v.push(0x91u8);
+    return v;
+}
+
+fn __go_hmac_vec_mac_sha256_1() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0xb0u8); v.push(0x34u8); v.push(0x4cu8); v.push(0x61u8); v.push(0xd8u8); v.push(0xdbu8); v.push(0x38u8); v.push(0x53u8);
+    v.push(0x5cu8); v.push(0xa8u8); v.push(0xafu8); v.push(0xceu8); v.push(0xafu8); v.push(0x0bu8); v.push(0xf1u8); v.push(0x2bu8);
+    v.push(0x88u8); v.push(0x1du8); v.push(0xc2u8); v.push(0x00u8); v.push(0xc9u8); v.push(0x83u8); v.push(0x3du8); v.push(0xa7u8);
+    v.push(0x26u8); v.push(0xe9u8); v.push(0x37u8); v.push(0x6cu8); v.push(0x2eu8); v.push(0x32u8); v.push(0xcfu8); v.push(0xf7u8);
+    return v;
+}
+
+fn __go_hmac_vec_mac_sha256_2() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x5bu8); v.push(0xdcu8); v.push(0xc1u8); v.push(0x46u8); v.push(0xbfu8); v.push(0x60u8); v.push(0x75u8); v.push(0x4eu8);
+    v.push(0x6au8); v.push(0x04u8); v.push(0x24u8); v.push(0x26u8); v.push(0x08u8); v.push(0x95u8); v.push(0x75u8); v.push(0xc7u8);
+    v.push(0x5au8); v.push(0x00u8); v.push(0x3fu8); v.push(0x08u8); v.push(0x9du8); v.push(0x27u8); v.push(0x39u8); v.push(0x83u8);
+    v.push(0x9du8); v.push(0xecu8); v.push(0x58u8); v.push(0xb9u8); v.push(0x64u8); v.push(0xecu8); v.push(0x38u8); v.push(0x43u8);
+    return v;
+}
+
+fn __go_hmac_vec_mac_sha256_3() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x77u8); v.push(0x3eu8); v.push(0xa9u8); v.push(0x1eu8); v.push(0x36u8); v.push(0x80u8); v.push(0x0eu8); v.push(0x46u8);
+    v.push(0x85u8); v.push(0x4du8); v.push(0xb8u8); v.push(0xebu8); v.push(0xd0u8); v.push(0x91u8); v.push(0x81u8); v.push(0xa7u8);
+    v.push(0x29u8); v.push(0x59u8); v.push(0x09u8); v.push(0x8bu8); v.push(0x3eu8); v.push(0xf8u8); v.push(0xc1u8); v.push(0x22u8);
+    v.push(0xd9u8); v.push(0x63u8); v.push(0x55u8); v.push(0x14u8); v.push(0xceu8); v.push(0xd5u8); v.push(0x65u8); v.push(0xfeu8);
+    return v;
+}
+
+fn __go_hmac_vec_mac_sha256_4() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x82u8); v.push(0x55u8); v.push(0x8au8); v.push(0x38u8); v.push(0x9au8); v.push(0x44u8); v.push(0x3cu8); v.push(0x0eu8);
+    v.push(0xa4u8); v.push(0xccu8); v.push(0x81u8); v.push(0x98u8); v.push(0x99u8); v.push(0xf2u8); v.push(0x08u8); v.push(0x3au8);
+    v.push(0x85u8); v.push(0xf0u8); v.push(0xfau8); v.push(0xa3u8); v.push(0xe5u8); v.push(0x78u8); v.push(0xf8u8); v.push(0x07u8);
+    v.push(0x7au8); v.push(0x2eu8); v.push(0x3fu8); v.push(0xf4u8); v.push(0x67u8); v.push(0x29u8); v.push(0x66u8); v.push(0x5bu8);
+    return v;
+}
+
+fn __go_hmac_vec_mac_sha256_5() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0xa3u8); v.push(0xb6u8); v.push(0x16u8); v.push(0x74u8); v.push(0x73u8); v.push(0x10u8); v.push(0x0eu8); v.push(0xe0u8);
+    v.push(0x6eu8); v.push(0x0cu8); v.push(0x79u8); v.push(0x6cu8); v.push(0x29u8); v.push(0x55u8); v.push(0x55u8); v.push(0x2bu8);
+    v.push(0xfau8); v.push(0x6fu8); v.push(0x7cu8); v.push(0x0au8); v.push(0x6au8); v.push(0x8au8); v.push(0xefu8); v.push(0x8bu8);
+    v.push(0x93u8); v.push(0xf8u8); v.push(0x60u8); v.push(0xaau8); v.push(0xb0u8); v.push(0xcdu8); v.push(0x20u8); v.push(0xc5u8);
+    return v;
+}
+
+fn __go_hmac_vec_mac_sha256_6() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x60u8); v.push(0xe4u8); v.push(0x31u8); v.push(0x59u8); v.push(0x1eu8); v.push(0xe0u8); v.push(0xb6u8); v.push(0x7fu8);
+    v.push(0x0du8); v.push(0x8au8); v.push(0x26u8); v.push(0xaau8); v.push(0xcbu8); v.push(0xf5u8); v.push(0xb7u8); v.push(0x7fu8);
+    v.push(0x8eu8); v.push(0x0bu8); v.push(0xc6u8); v.push(0x21u8); v.push(0x37u8); v.push(0x28u8); v.push(0xc5u8); v.push(0x14u8);
+    v.push(0x05u8); v.push(0x46u8); v.push(0x04u8); v.push(0x0fu8); v.push(0x0eu8); v.push(0xe3u8); v.push(0x7fu8); v.push(0x54u8);
+    return v;
+}
+
+fn __go_hmac_vec_mac_sha256_7() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0xc9u8); v.push(0x73u8); v.push(0x1fu8); v.push(0x25u8); v.push(0x66u8); v.push(0x57u8); v.push(0x06u8); v.push(0xdau8);
+    v.push(0xb8u8); v.push(0x20u8); v.push(0x0du8); v.push(0x9cu8); v.push(0xe6u8); v.push(0x8fu8); v.push(0xadu8); v.push(0x2cu8);
+    v.push(0xbau8); v.push(0xc4u8); v.push(0x8eu8); v.push(0xfcu8); v.push(0x4au8); v.push(0x5fu8); v.push(0x72u8); v.push(0x29u8);
+    v.push(0x2eu8); v.push(0x4eu8); v.push(0xebu8); v.push(0x81u8); v.push(0xe7u8); v.push(0xd2u8); v.push(0x92u8); v.push(0x98u8);
+    return v;
+}
+
+fn __go_hmac_vec_mac_sha512_1() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x87u8); v.push(0xaau8); v.push(0x7cu8); v.push(0xdeu8); v.push(0xa5u8); v.push(0xefu8); v.push(0x61u8); v.push(0x9du8);
+    v.push(0x4fu8); v.push(0xf0u8); v.push(0xb4u8); v.push(0x24u8); v.push(0x1au8); v.push(0x1du8); v.push(0x6cu8); v.push(0xb0u8);
+    v.push(0x23u8); v.push(0x79u8); v.push(0xf4u8); v.push(0xe2u8); v.push(0xceu8); v.push(0x4eu8); v.push(0xc2u8); v.push(0x78u8);
+    v.push(0x7au8); v.push(0xd0u8); v.push(0xb3u8); v.push(0x05u8); v.push(0x45u8); v.push(0xe1u8); v.push(0x7cu8); v.push(0xdeu8);
+    v.push(0xdau8); v.push(0xa8u8); v.push(0x33u8); v.push(0xb7u8); v.push(0xd6u8); v.push(0xb8u8); v.push(0xa7u8); v.push(0x02u8);
+    v.push(0x03u8); v.push(0x8bu8); v.push(0x27u8); v.push(0x4eu8); v.push(0xaeu8); v.push(0xa3u8); v.push(0xf4u8); v.push(0xe4u8);
+    v.push(0xbeu8); v.push(0x9du8); v.push(0x91u8); v.push(0x4eu8); v.push(0xebu8); v.push(0x61u8); v.push(0xf1u8); v.push(0x70u8);
+    v.push(0x2eu8); v.push(0x69u8); v.push(0x6cu8); v.push(0x20u8); v.push(0x3au8); v.push(0x12u8); v.push(0x68u8); v.push(0x54u8);
+    return v;
+}
+
+fn __go_hmac_vec_mac_sha512_2() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x16u8); v.push(0x4bu8); v.push(0x7au8); v.push(0x7bu8); v.push(0xfcu8); v.push(0xf8u8); v.push(0x19u8); v.push(0xe2u8);
+    v.push(0xe3u8); v.push(0x95u8); v.push(0xfbu8); v.push(0xe7u8); v.push(0x3bu8); v.push(0x56u8); v.push(0xe0u8); v.push(0xa3u8);
+    v.push(0x87u8); v.push(0xbdu8); v.push(0x64u8); v.push(0x22u8); v.push(0x2eu8); v.push(0x83u8); v.push(0x1fu8); v.push(0xd6u8);
+    v.push(0x10u8); v.push(0x27u8); v.push(0x0cu8); v.push(0xd7u8); v.push(0xeau8); v.push(0x25u8); v.push(0x05u8); v.push(0x54u8);
+    v.push(0x97u8); v.push(0x58u8); v.push(0xbfu8); v.push(0x75u8); v.push(0xc0u8); v.push(0x5au8); v.push(0x99u8); v.push(0x4au8);
+    v.push(0x6du8); v.push(0x03u8); v.push(0x4fu8); v.push(0x65u8); v.push(0xf8u8); v.push(0xf0u8); v.push(0xe6u8); v.push(0xfdu8);
+    v.push(0xcau8); v.push(0xeau8); v.push(0xb1u8); v.push(0xa3u8); v.push(0x4du8); v.push(0x4au8); v.push(0x6bu8); v.push(0x4bu8);
+    v.push(0x63u8); v.push(0x6eu8); v.push(0x07u8); v.push(0x0au8); v.push(0x38u8); v.push(0xbcu8); v.push(0xe7u8); v.push(0x37u8);
+    return v;
+}
+
+fn __go_hmac_vec_mac_sha512_3() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0xfau8); v.push(0x73u8); v.push(0xb0u8); v.push(0x08u8); v.push(0x9du8); v.push(0x56u8); v.push(0xa2u8); v.push(0x84u8);
+    v.push(0xefu8); v.push(0xb0u8); v.push(0xf0u8); v.push(0x75u8); v.push(0x6cu8); v.push(0x89u8); v.push(0x0bu8); v.push(0xe9u8);
+    v.push(0xb1u8); v.push(0xb5u8); v.push(0xdbu8); v.push(0xddu8); v.push(0x8eu8); v.push(0xe8u8); v.push(0x1au8); v.push(0x36u8);
+    v.push(0x55u8); v.push(0xf8u8); v.push(0x3eu8); v.push(0x33u8); v.push(0xb2u8); v.push(0x27u8); v.push(0x9du8); v.push(0x39u8);
+    v.push(0xbfu8); v.push(0x3eu8); v.push(0x84u8); v.push(0x82u8); v.push(0x79u8); v.push(0xa7u8); v.push(0x22u8); v.push(0xc8u8);
+    v.push(0x06u8); v.push(0xb4u8); v.push(0x85u8); v.push(0xa4u8); v.push(0x7eu8); v.push(0x67u8); v.push(0xc8u8); v.push(0x07u8);
+    v.push(0xb9u8); v.push(0x46u8); v.push(0xa3u8); v.push(0x37u8); v.push(0xbeu8); v.push(0xe8u8); v.push(0x94u8); v.push(0x26u8);
+    v.push(0x74u8); v.push(0x27u8); v.push(0x88u8); v.push(0x59u8); v.push(0xe1u8); v.push(0x32u8); v.push(0x92u8); v.push(0xfbu8);
+    return v;
+}
+
+fn __go_hmac_vec_mac_sha512_4() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0xb0u8); v.push(0xbau8); v.push(0x46u8); v.push(0x56u8); v.push(0x37u8); v.push(0x45u8); v.push(0x8cu8); v.push(0x69u8);
+    v.push(0x90u8); v.push(0xe5u8); v.push(0xa8u8); v.push(0xc5u8); v.push(0xf6u8); v.push(0x1du8); v.push(0x4au8); v.push(0xf7u8);
+    v.push(0xe5u8); v.push(0x76u8); v.push(0xd9u8); v.push(0x7fu8); v.push(0xf9u8); v.push(0x4bu8); v.push(0x87u8); v.push(0x2du8);
+    v.push(0xe7u8); v.push(0x6fu8); v.push(0x80u8); v.push(0x50u8); v.push(0x36u8); v.push(0x1eu8); v.push(0xe3u8); v.push(0xdbu8);
+    v.push(0xa9u8); v.push(0x1cu8); v.push(0xa5u8); v.push(0xc1u8); v.push(0x1au8); v.push(0xa2u8); v.push(0x5eu8); v.push(0xb4u8);
+    v.push(0xd6u8); v.push(0x79u8); v.push(0x27u8); v.push(0x5cu8); v.push(0xc5u8); v.push(0x78u8); v.push(0x80u8); v.push(0x63u8);
+    v.push(0xa5u8); v.push(0xf1u8); v.push(0x97u8); v.push(0x41u8); v.push(0x12u8); v.push(0x0cu8); v.push(0x4fu8); v.push(0x2du8);
+    v.push(0xe2u8); v.push(0xadu8); v.push(0xebu8); v.push(0xebu8); v.push(0x10u8); v.push(0xa2u8); v.push(0x98u8); v.push(0xddu8);
+    return v;
+}
+
+fn __go_hmac_vec_mac_sha512_5() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x41u8); v.push(0x5fu8); v.push(0xadu8); v.push(0x62u8); v.push(0x71u8); v.push(0x58u8); v.push(0x0au8); v.push(0x53u8);
+    v.push(0x1du8); v.push(0x41u8); v.push(0x79u8); v.push(0xbcu8); v.push(0x89u8); v.push(0x1du8); v.push(0x87u8); v.push(0xa6u8);
+    v.push(0x50u8); v.push(0x18u8); v.push(0x87u8); v.push(0x07u8); v.push(0x92u8); v.push(0x2au8); v.push(0x4fu8); v.push(0xbbu8);
+    v.push(0x36u8); v.push(0x66u8); v.push(0x3au8); v.push(0x1eu8); v.push(0xb1u8); v.push(0x6du8); v.push(0xa0u8); v.push(0x08u8);
+    v.push(0x71u8); v.push(0x1cu8); v.push(0x5bu8); v.push(0x50u8); v.push(0xddu8); v.push(0xd0u8); v.push(0xfcu8); v.push(0x23u8);
+    v.push(0x50u8); v.push(0x84u8); v.push(0xebu8); v.push(0x9du8); v.push(0x33u8); v.push(0x64u8); v.push(0xa1u8); v.push(0x45u8);
+    v.push(0x4fu8); v.push(0xb2u8); v.push(0xefu8); v.push(0x67u8); v.push(0xcdu8); v.push(0x1du8); v.push(0x29u8); v.push(0xfeu8);
+    v.push(0x67u8); v.push(0x73u8); v.push(0x06u8); v.push(0x8eu8); v.push(0xa2u8); v.push(0x66u8); v.push(0xe9u8); v.push(0x6bu8);
+    return v;
+}
+
+fn __go_hmac_vec_mac_sha512_6() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x80u8); v.push(0xb2u8); v.push(0x42u8); v.push(0x63u8); v.push(0xc7u8); v.push(0xc1u8); v.push(0xa3u8); v.push(0xebu8);
+    v.push(0xb7u8); v.push(0x14u8); v.push(0x93u8); v.push(0xc1u8); v.push(0xddu8); v.push(0x7bu8); v.push(0xe8u8); v.push(0xb4u8);
+    v.push(0x9bu8); v.push(0x46u8); v.push(0xd1u8); v.push(0xf4u8); v.push(0x1bu8); v.push(0x4au8); v.push(0xeeu8); v.push(0xc1u8);
+    v.push(0x12u8); v.push(0x1bu8); v.push(0x01u8); v.push(0x37u8); v.push(0x83u8); v.push(0xf8u8); v.push(0xf3u8); v.push(0x52u8);
+    v.push(0x6bu8); v.push(0x56u8); v.push(0xd0u8); v.push(0x37u8); v.push(0xe0u8); v.push(0x5fu8); v.push(0x25u8); v.push(0x98u8);
+    v.push(0xbdu8); v.push(0x0fu8); v.push(0xd2u8); v.push(0x21u8); v.push(0x5du8); v.push(0x6au8); v.push(0x1eu8); v.push(0x52u8);
+    v.push(0x95u8); v.push(0xe6u8); v.push(0x4fu8); v.push(0x73u8); v.push(0xf6u8); v.push(0x3fu8); v.push(0x0au8); v.push(0xecu8);
+    v.push(0x8bu8); v.push(0x91u8); v.push(0x5au8); v.push(0x98u8); v.push(0x5du8); v.push(0x78u8); v.push(0x65u8); v.push(0x98u8);
+    return v;
+}
+
+fn __go_hmac_vec_mac_sha512_7() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x3fu8); v.push(0xf4u8); v.push(0x9au8); v.push(0xcdu8); v.push(0x86u8); v.push(0x6bu8); v.push(0x4cu8); v.push(0xe9u8);
+    v.push(0xeau8); v.push(0xc7u8); v.push(0x0du8); v.push(0x4au8); v.push(0xfbu8); v.push(0xdcu8); v.push(0xbau8); v.push(0x1bu8);
+    v.push(0x93u8); v.push(0x02u8); v.push(0x5eu8); v.push(0x79u8); v.push(0xf5u8); v.push(0xbcu8); v.push(0x57u8); v.push(0x48u8);
+    v.push(0xbcu8); v.push(0xe7u8); v.push(0x0du8); v.push(0x09u8); v.push(0x79u8); v.push(0x39u8); v.push(0xd4u8); v.push(0xa7u8);
+    v.push(0xf8u8); v.push(0x3bu8); v.push(0xe5u8); v.push(0x2du8); v.push(0xfcu8); v.push(0x0cu8); v.push(0xd0u8); v.push(0xbcu8);
+    v.push(0x43u8); v.push(0xd6u8); v.push(0x0eu8); v.push(0x6du8); v.push(0x54u8); v.push(0x2eu8); v.push(0x8du8); v.push(0x33u8);
+    v.push(0xcfu8); v.push(0xf7u8); v.push(0x60u8); v.push(0x1du8); v.push(0xfau8); v.push(0xc3u8); v.push(0x1du8); v.push(0x36u8);
+    v.push(0xc7u8); v.push(0x3cu8); v.push(0x54u8); v.push(0x28u8); v.push(0x36u8); v.push(0xd7u8); v.push(0xe1u8); v.push(0x5cu8);
+    return v;
+}
+
+fn __go_hmac_vec_mac_empty_key_sha256() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0xe4u8); v.push(0x84u8); v.push(0x11u8); v.push(0x26u8); v.push(0x27u8); v.push(0x15u8); v.push(0xc8u8); v.push(0x37u8);
+    v.push(0x0cu8); v.push(0xd5u8); v.push(0xe7u8); v.push(0xbfu8); v.push(0x8eu8); v.push(0x82u8); v.push(0xbeu8); v.push(0xf5u8);
+    v.push(0x3bu8); v.push(0xd5u8); v.push(0x37u8); v.push(0x12u8); v.push(0xd0u8); v.push(0x07u8); v.push(0xf3u8); v.push(0x42u8);
+    v.push(0x93u8); v.push(0x51u8); v.push(0x84u8); v.push(0x3bu8); v.push(0x77u8); v.push(0xc7u8); v.push(0xbbu8); v.push(0x9bu8);
+    return v;
+}
+
+fn __go_hmac_vec_mac_empty_msg_sha256() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x99u8); v.push(0x9au8); v.push(0x90u8); v.push(0x12u8); v.push(0x19u8); v.push(0xf0u8); v.push(0x32u8); v.push(0xcdu8);
+    v.push(0x49u8); v.push(0x7cu8); v.push(0xadu8); v.push(0xb5u8); v.push(0xe6u8); v.push(0x05u8); v.push(0x1eu8); v.push(0x97u8);
+    v.push(0xb6u8); v.push(0xa2u8); v.push(0x9au8); v.push(0xb2u8); v.push(0x97u8); v.push(0xbdu8); v.push(0x6au8); v.push(0xe7u8);
+    v.push(0x22u8); v.push(0xbdu8); v.push(0x60u8); v.push(0x62u8); v.push(0xa2u8); v.push(0xf5u8); v.push(0x95u8); v.push(0x42u8);
+    return v;
+}
+
+fn __go_hmac_vec_mac_empty_both_sha256() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0xb6u8); v.push(0x13u8); v.push(0x67u8); v.push(0x9au8); v.push(0x08u8); v.push(0x14u8); v.push(0xd9u8); v.push(0xecu8);
+    v.push(0x77u8); v.push(0x2fu8); v.push(0x95u8); v.push(0xd7u8); v.push(0x78u8); v.push(0xc3u8); v.push(0x5fu8); v.push(0xc5u8);
+    v.push(0xffu8); v.push(0x16u8); v.push(0x97u8); v.push(0xc4u8); v.push(0x93u8); v.push(0x71u8); v.push(0x56u8); v.push(0x53u8);
+    v.push(0xc6u8); v.push(0xc7u8); v.push(0x12u8); v.push(0x14u8); v.push(0x42u8); v.push(0x92u8); v.push(0xc5u8); v.push(0xadu8);
+    return v;
+}

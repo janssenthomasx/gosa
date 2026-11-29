@@ -58,6 +58,8 @@ af484cc9a4c2c78c6f76704cac043ac8538bef23ebeab8ddf28f77493e4f892a  gostd/crypto_e
 b4d2956c9114b896ea3d64ca17c12c69d3f0774debe2b83676d8be0002b2532a  gostd/crypto_ed25519.sla
 4e0039de2d56201f8872521346ddefa07f47685f732fa4be4ce1f6eab52db6ed  gostd/crypto_elliptic.sla
 3c0b0a981be3b33e8f952a1d9f3b39914aef3670067c116d0158e247f7408b87  gostd/crypto_hkdf.sla
+cd1c0bb2dfe0006155274efd624877152f4201e24af3e5bd18d2ec7ac6ea454f  gostd/crypto_hmac.sla
+04fa46117546374f8d72d0775ed020980082873badc66a656f3b0c21a619c8a8  gostd/MANIFEST-crypto_hmac.md
 26a8e063d8dea9a5658a9679ce8deb4cb51cd50093cb305d7892d826bebedc1e  gostd/MANIFEST-crypto_hkdf.md
 6ad5b2c7af4a2ad71f95d5b914e36cc9ca4e7711e79515cbe1be06fe438c1a2c  gostd/MANIFEST-crypto_elliptic.md
 f57fa29d79824080c6f3270afaeac37f81c2e8a14c03d31fca061ad91813259d  gostd/MANIFEST-crypto_ed25519.md
@@ -124,3 +126,4 @@ Updated 2026-11-29 ~08:0x CST per Muse relay 22153 (crypto/ecdsa batch, same ter
 Updated 2026-11-29 ~09:1x CST per Muse relay 22271 (crypto/ed25519 batch, same terms as crypto/ecdsa): added the 2 crypto/ed25519 files landing with this batch; the other 71 lines unchanged. Total 73 files. Pushed to gosa main in the same commit as the crypto/ed25519 files.
 Updated 2026-11-29 ~10:0x CST per Muse relay 22384 (crypto/elliptic batch, same terms as crypto/ed25519): added the 2 crypto/elliptic files landing with this batch; the other 73 lines unchanged. Total 75 files. Pushed to gosa main in the same commit as the crypto/elliptic files.
 Updated 2026-11-29 ~10:49 CST per Muse relay 22501 (crypto/hkdf batch, same terms as crypto/elliptic): added the 2 crypto/hkdf files landing with this batch; the other 75 lines unchanged. Total 77 files. Pushed to gosa main in the same commit as the crypto/hkdf files.
+Updated 2026-11-29 ~11:06 CST per Muse relay 22590 (crypto/hmac batch, same terms as crypto/hkdf): added the 2 crypto/hmac files landing with this batch; the other 77 lines unchanged. Total 79 files. Pushed to gosa main in the same commit as the crypto/hmac files.
