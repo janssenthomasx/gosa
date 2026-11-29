@@ -1,0 +1,653 @@
+// crypto/rc4 (Go 1.27.2 crypto/rc4, rc4.go, 83 lines):
+// RC4 encryption, as defined in Bruce Schneier's Applied
+// Cryptography. RC4 is cryptographically broken and should not
+// be used for secure applications (Go's doc comment, kept
+// verbatim). The Go package is a single file (rc4.go) plus the
+// test file (rc4_test.go, 171 lines, 6 golden vectors); both are
+// mirrored under wave2-oracle/crypto_rc4/ and sha-verified
+// identical to the box Go tree (/usr/local/go/src/crypto/rc4/,
+// box 25027) on 2026-11-29. The pure-Python first-principles
+// model in rc4_model.py reproduces every Go vector
+// (MODEL-ALL-OK, 29 checks) and this file is a direct
+// translation of that model. The error message builder
+// (rc4_errs.sla) and the demo vectors (rc4_vecs.sla) are
+// generated, never hand-transcribed.
+//
+// Shape: the Go Cipher is s [256]uint32 plus i, j uint8. The
+// corpus keeps s as Vec<u64> (values 0..255) and i, j as i64
+// (the md5 batch's u64-state / i64-index discipline; u8 has no
+// bitwise ops, so all arithmetic goes through u64/i64 with
+// explicit casts). NewCipher runs the KSA; XORKeyStream runs
+// the PRGA. Go's XORKeyStream writes into a caller dst in
+// place; the corpus returns a fresh output Vec instead (the
+// md5 Sum shape), so dst/src aliasing cannot occur — the
+// overlap panic is unreachable by construction (see below).
+// Mutation goes through &GosRc4Cipher field stores (the md5
+// write/reset shape: clone the s Vec, mutate the local, store
+// back; i/j are stored back at the end, mirroring Go's
+// "i, j := c.i, c.j ... c.i, c.j = i, j").
+//
+// Deliberate deviations, stated plainly:
+// - Go's XORKeyStream(dst, src) writes into dst; the corpus
+//   go_crypto_rc4_xor_key_stream(c, src) returns a fresh
+//   GosRc4BytesResult instead. The keystream bytes are
+//   identical; the only difference is that the caller does
+//   not supply the output buffer, so Go's inexact-overlap
+//   panic ("crypto/rc4: invalid buffer overlap") cannot be
+//   triggered through this API — the panic code 77588 is
+//   reserved for it and documented as unreachable.
+// - Go's Reset zeroes the state and makes the cipher
+//   unusable; it does NOT restore the KSA state. The corpus
+//   mirrors this exactly (the mimic's RESET line proves it:
+//   after Reset the keystream is 16 zero bytes, and a fresh
+//   cipher differs). The demo asserts the zero keystream.
+// - FIPS 140-only-mode gates are not ported (non-FIPS path,
+//   as the other batches); fips140only.Enforced() is a
+//   build-time switch with no SLA equivalent.
+// - KeySizeError's message ("crypto/rc4: invalid key size N")
+//   is built at runtime: the constant prefix is generated
+//   byte pushes and the decimal N is appended by a loop
+//   (rc4_errs.sla); the demo compares the built message
+//   against literal expected messages for k=0 and k=257.
+//
+// Codes claimed (collision-checked against the staging dir + wave2):
+// panics LIVE: none. Reserved: 77588-77591 (77588 = the
+// overlap panic, unreachable by construction; see above).
+// Error target ids LIVE: 900304 (invalid key size).
+// Reserved: 900305.
+const GO_RC4_ERR_KEY_SIZE: i64 = 900304;
+
+// ---------- Structs ----------
+
+struct GosRc4Cipher {
+    s: Vec<u64>,
+    i: i64,
+    j: i64,
+}
+
+struct GosRc4NewResult {
+    cipher: GosRc4Cipher,
+    err: ptr,
+}
+
+struct GosRc4BytesResult {
+    out: Vec<u8>,
+    err: ptr,
+}
+
+struct GosRc4Vector {
+    key: Vec<u8>,
+    keystream: Vec<u8>,
+}
+
+// ---------- Self-contained helpers ----------
+
+fn __go_rc4_clone_u64(v: &Vec<u64>) -> Vec<u64> {
+    let out = Vec::new();
+    let i = 0;
+    while i < len(v) {
+        out.push(v[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn __go_rc4_clone_u8(v: &Vec<u8>) -> Vec<u8> {
+    let out = Vec::new();
+    let i = 0;
+    while i < len(v) {
+        out.push(v[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn __go_rc4_zeros_u64(n: i64) -> Vec<u64> {
+    let v = Vec::new();
+    let i = 0;
+    while i < n {
+        v.push(0u64);
+        i = i + 1;
+    }
+    return v;
+}
+
+fn __go_rc4_zeros_u8(n: i64) -> Vec<u8> {
+    let v = Vec::new();
+    let i = 0;
+    while i < n {
+        v.push(0u8);
+        i = i + 1;
+    }
+    return v;
+}
+
+fn __go_rc4_bytes_equal(a: &Vec<u8>, b: &Vec<u8>) -> bool {
+    if len(a) != len(b) {
+        return false;
+    };
+    let i = 0;
+    while i < len(a) {
+        if a[i] != b[i] {
+            return false;
+        };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn __go_rc4_slice(data: &Vec<u8>, from: i64, to: i64) -> Vec<u8> {
+    let v = Vec::new();
+    let i = from;
+    while i < to {
+        v.push(data[i]);
+        i = i + 1;
+    }
+    return v;
+}
+
+// [0, 1, ..., n-1] as bytes (the golden test's data[i] = i).
+fn __go_rc4_seq_u8(n: i64) -> Vec<u8> {
+    let v = Vec::new();
+    let i = 0;
+    while i < n {
+        v.push(i as u8);
+        i = i + 1;
+    }
+    return v;
+}
+
+// keystream[i] ^ i per byte (the golden test's expect[i]).
+fn __go_rc4_xor_seq(ks: &Vec<u8>) -> Vec<u8> {
+    let out = __go_rc4_clone_u8(ks);
+    let i = 0;
+    while i < len(out) {
+        out[i] = ((out[i] as u64) ^ (i as u64)) as u8;
+        i = i + 1;
+    }
+    return out;
+}
+
+fn __go_rc4_zero_cipher() -> GosRc4Cipher {
+    return GosRc4Cipher { s: __go_rc4_zeros_u64(256), i: 0, j: 0 };
+}
+
+// ---------- Public API ----------
+
+// NewCipher creates a new Cipher (Go: rc4.NewCipher). The key
+// must be 1..256 bytes; otherwise KeySizeError (900304) is
+// returned with the Go-verbatim message.
+fn go_crypto_rc4_new(key: &Vec<u8>) -> GosRc4NewResult {
+    let k = len(key);
+    if k < 1 || k > 256 {
+        return GosRc4NewResult { cipher: __go_rc4_zero_cipher(), err: __go_rc4_err_key_size(k) };
+    };
+    let s = Vec::new();
+    let si = 0;
+    while si < 256 {
+        s.push(si as u64);
+        si = si + 1;
+    }
+    let j = 0;
+    let ki = 0;
+    while ki < 256 {
+        j = (j + (s[ki] as i64) + (key[ki % k] as i64)) % 256;
+        let tmp = s[ki];
+        s[ki] = s[j];
+        s[j] = tmp;
+        ki = ki + 1;
+    }
+    return GosRc4NewResult { cipher: GosRc4Cipher { s: s, i: 0, j: 0 }, err: go_errors_nil() };
+}
+
+// Reset zeros the key data and makes the Cipher unusable
+// (Go: rc4.Reset). It does NOT restore the KSA state.
+fn go_crypto_rc4_reset(c: &GosRc4Cipher) -> void {
+    c.s = __go_rc4_zeros_u64(256);
+    c.i = 0;
+    c.j = 0;
+}
+
+// XORKeyStream XORs src with the key stream and returns the
+// result (Go: rc4.XORKeyStream, which writes into a caller dst;
+// the corpus returns a fresh Vec instead, so dst/src aliasing
+// cannot occur). The cipher state advances, as in Go.
+fn go_crypto_rc4_xor_key_stream(c: &GosRc4Cipher, src: &Vec<u8>) -> GosRc4BytesResult {
+    let s = __go_rc4_clone_u64(&c.s);
+    let i = c.i;
+    let j = c.j;
+    let out = Vec::new();
+    let k = 0;
+    while k < len(src) {
+        i = (i + 1) % 256;
+        let x = s[i];
+        j = (j + (x as i64)) % 256;
+        let y = s[j];
+        s[i] = y;
+        s[j] = x;
+        let z = s[((x + y) % 256u64) as i64];
+        out.push(((src[k] as u64) ^ z) as u8);
+        k = k + 1;
+    }
+    c.s = s;
+    c.i = i;
+    c.j = j;
+    return GosRc4BytesResult { out: out, err: go_errors_nil() };
+}
+
+// ---------- Demo helpers ----------
+
+// Run one golden vector whole-buffer: src[i] = i, expect[i] =
+// keystream[i] ^ i (Go's TestGolden data/expect construction).
+// Fields are cloned to locals first (two borrows of fields of
+// the same struct in one call are unproven).
+fn __go_rc4_demo_case(v: &GosRc4Vector) -> bool {
+    let key = __go_rc4_clone_u8(&v.key);
+    let ks = __go_rc4_clone_u8(&v.keystream);
+    let r = go_crypto_rc4_new(&key);
+    if r.err != go_errors_nil() {
+        return false;
+    };
+    let n = len(ks);
+    let src = __go_rc4_seq_u8(n);
+    let o = go_crypto_rc4_xor_key_stream(&r.cipher, &src);
+    if o.err != go_errors_nil() {
+        return false;
+    };
+    let want = __go_rc4_xor_seq(&ks);
+    return __go_rc4_bytes_equal(&o.out, &want);
+}
+
+// One golden vector, chunked exactly like Go's TestGolden: for
+// every chunk size 1..len, a fresh cipher encrypts src in
+// chunks and each chunk is compared against the matching
+// expect slice.
+fn __go_rc4_demo_chunked_case(v: &GosRc4Vector) -> bool {
+    let key = __go_rc4_clone_u8(&v.key);
+    let ks = __go_rc4_clone_u8(&v.keystream);
+    let n = len(ks);
+    let src = __go_rc4_seq_u8(n);
+    let want = __go_rc4_xor_seq(&ks);
+    let size = 1;
+    while size <= n {
+        let r = go_crypto_rc4_new(&key);
+        if r.err != go_errors_nil() {
+            return false;
+        };
+        let off = 0;
+        while off < n {
+            let rem = n - off;
+            let m = rem;
+            if m > size {
+                m = size;
+            };
+            let chunk = __go_rc4_slice(&src, off, off + m);
+            let o = go_crypto_rc4_xor_key_stream(&r.cipher, &chunk);
+            if o.err != go_errors_nil() {
+                return false;
+            };
+            let wchunk = __go_rc4_slice(&want, off, off + m);
+            if !__go_rc4_bytes_equal(&o.out, &wchunk) {
+                return false;
+            };
+            off = off + m;
+        }
+        size = size + 1;
+    }
+    return true;
+}
+
+// The 6 golden vectors (rc4_test.go), whole-buffer.
+fn go_crypto_rc4_demo_golden() -> bool {
+    let v00 = __go_rc4_vec_00();
+    if !__go_rc4_demo_case(&v00) {
+        return false;
+    };
+    let v01 = __go_rc4_vec_01();
+    if !__go_rc4_demo_case(&v01) {
+        return false;
+    };
+    let v02 = __go_rc4_vec_02();
+    if !__go_rc4_demo_case(&v02) {
+        return false;
+    };
+    let v03 = __go_rc4_vec_03();
+    if !__go_rc4_demo_case(&v03) {
+        return false;
+    };
+    let v04 = __go_rc4_vec_04();
+    if !__go_rc4_demo_case(&v04) {
+        return false;
+    };
+    let v05 = __go_rc4_vec_05();
+    if !__go_rc4_demo_case(&v05) {
+        return false;
+    };
+    return true;
+}
+
+// The 6 golden vectors, chunked (Go's TestGolden chunking).
+fn go_crypto_rc4_demo_chunked() -> bool {
+    let v00 = __go_rc4_vec_00();
+    if !__go_rc4_demo_chunked_case(&v00) {
+        return false;
+    };
+    let v01 = __go_rc4_vec_01();
+    if !__go_rc4_demo_chunked_case(&v01) {
+        return false;
+    };
+    let v02 = __go_rc4_vec_02();
+    if !__go_rc4_demo_chunked_case(&v02) {
+        return false;
+    };
+    let v03 = __go_rc4_vec_03();
+    if !__go_rc4_demo_chunked_case(&v03) {
+        return false;
+    };
+    let v04 = __go_rc4_vec_04();
+    if !__go_rc4_demo_chunked_case(&v04) {
+        return false;
+    };
+    let v05 = __go_rc4_vec_05();
+    if !__go_rc4_demo_chunked_case(&v05) {
+        return false;
+    };
+    return true;
+}
+
+// 1MB byte-at-a-time vs whole-buffer (Go's TestBlock).
+fn go_crypto_rc4_demo_block() -> bool {
+    let v0 = __go_rc4_vec_00();
+    let key = __go_rc4_clone_u8(&v0.key);
+    let n = 1048576;
+    let data = __go_rc4_zeros_u8(n);
+    let r1 = go_crypto_rc4_new(&key);
+    if r1.err != go_errors_nil() {
+        return false;
+    };
+    let out1 = Vec::new();
+    let i = 0;
+    while i < n {
+        let one = __go_rc4_slice(&data, i, i + 1);
+        let o1 = go_crypto_rc4_xor_key_stream(&r1.cipher, &one);
+        if o1.err != go_errors_nil() {
+            return false;
+        };
+        let b1 = __go_rc4_clone_u8(&o1.out);
+        out1.push(b1[0]);
+        i = i + 1;
+    }
+    let r2 = go_crypto_rc4_new(&key);
+    if r2.err != go_errors_nil() {
+        return false;
+    };
+    let o2 = go_crypto_rc4_xor_key_stream(&r2.cipher, &data);
+    if o2.err != go_errors_nil() {
+        return false;
+    };
+    return __go_rc4_bytes_equal(&out1, &o2.out);
+}
+
+// Reset: after Reset the keystream is all zeros (the cipher
+// is unusable, not restored); a fresh cipher differs.
+fn go_crypto_rc4_demo_reset() -> bool {
+    let v0 = __go_rc4_vec_00();
+    let key = __go_rc4_clone_u8(&v0.key);
+    let r = go_crypto_rc4_new(&key);
+    if r.err != go_errors_nil() {
+        return false;
+    };
+    let z16 = __go_rc4_zeros_u8(16);
+    let a = go_crypto_rc4_xor_key_stream(&r.cipher, &z16);
+    if a.err != go_errors_nil() {
+        return false;
+    };
+    go_crypto_rc4_reset(&r.cipher);
+    let b = go_crypto_rc4_xor_key_stream(&r.cipher, &z16);
+    if b.err != go_errors_nil() {
+        return false;
+    };
+    if !__go_rc4_bytes_equal(&b.out, &z16) {
+        return false;
+    };
+    let rf = go_crypto_rc4_new(&key);
+    if rf.err != go_errors_nil() {
+        return false;
+    };
+    let d = go_crypto_rc4_xor_key_stream(&rf.cipher, &z16);
+    if d.err != go_errors_nil() {
+        return false;
+    };
+    if __go_rc4_bytes_equal(&b.out, &d.out) {
+        return false;
+    };
+    return true;
+}
+
+// Error cases: key length 0 and 257 return 900304 with the
+// Go-verbatim message; 256 and 1 are accepted.
+fn go_crypto_rc4_demo_errors() -> bool {
+    let empty = __go_rc4_zeros_u8(0);
+    let r0 = go_crypto_rc4_new(&empty);
+    if go_errors_target_id(r0.err) != GO_RC4_ERR_KEY_SIZE {
+        return false;
+    };
+    let m0 = go_errors_error_string(r0.err);
+    let e0 = __go_rc4_expected_msg_key_size_0();
+    if !__go_rc4_bytes_equal(&m0, &e0) {
+        return false;
+    };
+    let big = __go_rc4_zeros_u8(257);
+    let r257 = go_crypto_rc4_new(&big);
+    if go_errors_target_id(r257.err) != GO_RC4_ERR_KEY_SIZE {
+        return false;
+    };
+    let m257 = go_errors_error_string(r257.err);
+    let e257 = __go_rc4_expected_msg_key_size_257();
+    if !__go_rc4_bytes_equal(&m257, &e257) {
+        return false;
+    };
+    let k256 = __go_rc4_zeros_u8(256);
+    let r256 = go_crypto_rc4_new(&k256);
+    if r256.err != go_errors_nil() {
+        return false;
+    };
+    let one = Vec::new();
+    one.push(0x01u8);
+    let r1 = go_crypto_rc4_new(&one);
+    if r1.err != go_errors_nil() {
+        return false;
+    };
+    return true;
+}
+// ---- Generated by gen_rc4_errs.py (do not hand-edit) ----
+// Go's exact error string for crypto/rc4 (KeySizeError).
+
+fn __go_rc4_msg_key_size_prefix() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x63u8); v.push(0x72u8); v.push(0x79u8); v.push(0x70u8); v.push(0x74u8); v.push(0x6fu8); v.push(0x2fu8); v.push(0x72u8);
+    v.push(0x63u8); v.push(0x34u8); v.push(0x3au8); v.push(0x20u8); v.push(0x69u8); v.push(0x6eu8); v.push(0x76u8); v.push(0x61u8);
+    v.push(0x6cu8); v.push(0x69u8); v.push(0x64u8); v.push(0x20u8); v.push(0x6bu8); v.push(0x65u8); v.push(0x79u8); v.push(0x20u8);
+    v.push(0x73u8); v.push(0x69u8); v.push(0x7au8); v.push(0x65u8); v.push(0x20u8);
+    return v;
+}
+
+fn __go_rc4_expected_msg_key_size_0() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x63u8); v.push(0x72u8); v.push(0x79u8); v.push(0x70u8); v.push(0x74u8); v.push(0x6fu8); v.push(0x2fu8); v.push(0x72u8);
+    v.push(0x63u8); v.push(0x34u8); v.push(0x3au8); v.push(0x20u8); v.push(0x69u8); v.push(0x6eu8); v.push(0x76u8); v.push(0x61u8);
+    v.push(0x6cu8); v.push(0x69u8); v.push(0x64u8); v.push(0x20u8); v.push(0x6bu8); v.push(0x65u8); v.push(0x79u8); v.push(0x20u8);
+    v.push(0x73u8); v.push(0x69u8); v.push(0x7au8); v.push(0x65u8); v.push(0x20u8); v.push(0x30u8);
+    return v;
+}
+
+fn __go_rc4_expected_msg_key_size_257() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x63u8); v.push(0x72u8); v.push(0x79u8); v.push(0x70u8); v.push(0x74u8); v.push(0x6fu8); v.push(0x2fu8); v.push(0x72u8);
+    v.push(0x63u8); v.push(0x34u8); v.push(0x3au8); v.push(0x20u8); v.push(0x69u8); v.push(0x6eu8); v.push(0x76u8); v.push(0x61u8);
+    v.push(0x6cu8); v.push(0x69u8); v.push(0x64u8); v.push(0x20u8); v.push(0x6bu8); v.push(0x65u8); v.push(0x79u8); v.push(0x20u8);
+    v.push(0x73u8); v.push(0x69u8); v.push(0x7au8); v.push(0x65u8); v.push(0x20u8); v.push(0x32u8); v.push(0x35u8); v.push(0x37u8);
+    return v;
+}
+
+// Build the KeySizeError for key length k: prefix + decimal k.
+fn __go_rc4_err_key_size(k: i64) -> ptr {
+    let v = __go_rc4_msg_key_size_prefix();
+    let digits = Vec::new();
+    let n = k;
+    if n == 0 {
+        digits.push(0x30u8);
+    };
+    while n > 0 {
+        digits.push(((n % 10) + 48) as u8);
+        n = n / 10;
+    }
+    let d = len(digits);
+    while d > 0 {
+        d = d - 1;
+        v.push(digits[d]);
+    }
+    return go_errors_new_with_id(v, GO_RC4_ERR_KEY_SIZE);
+}
+// ---- Generated by gen_rc4_vecs.py (do not hand-edit) ----
+// Demo vectors from gorc4-mimic.out (Go 1.27.2 oracle record).
+// Case order matches the mimic (= the golden table order in
+// rc4_test.go): 0-5, the last (208-byte keystream) from the
+// all-zero 8-byte key.
+
+fn __go_rc4_bytes_00_key() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x01u8); v.push(0x23u8); v.push(0x45u8); v.push(0x67u8); v.push(0x89u8); v.push(0xabu8); v.push(0xcdu8); v.push(0xefu8);
+    return v;
+}
+
+fn __go_rc4_bytes_00_ks() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x74u8); v.push(0x94u8); v.push(0xc2u8); v.push(0xe7u8); v.push(0x10u8); v.push(0x4bu8); v.push(0x08u8); v.push(0x79u8);
+    return v;
+}
+
+fn __go_rc4_vec_00() -> GosRc4Vector {
+    let key = __go_rc4_bytes_00_key();
+    let ks = __go_rc4_bytes_00_ks();
+    return GosRc4Vector { key: key, keystream: ks };
+}
+
+fn __go_rc4_bytes_01_key() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8);
+    return v;
+}
+
+fn __go_rc4_bytes_01_ks() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0xdeu8); v.push(0x18u8); v.push(0x89u8); v.push(0x41u8); v.push(0xa3u8); v.push(0x37u8); v.push(0x5du8); v.push(0x3au8);
+    return v;
+}
+
+fn __go_rc4_vec_01() -> GosRc4Vector {
+    let key = __go_rc4_bytes_01_key();
+    let ks = __go_rc4_bytes_01_ks();
+    return GosRc4Vector { key: key, keystream: ks };
+}
+
+fn __go_rc4_bytes_02_key() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0xefu8); v.push(0x01u8); v.push(0x23u8); v.push(0x45u8);
+    return v;
+}
+
+fn __go_rc4_bytes_02_ks() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0xd6u8); v.push(0xa1u8); v.push(0x41u8); v.push(0xa7u8); v.push(0xecu8); v.push(0x3cu8); v.push(0x38u8); v.push(0xdfu8);
+    v.push(0xbdu8); v.push(0x61u8);
+    return v;
+}
+
+fn __go_rc4_vec_02() -> GosRc4Vector {
+    let key = __go_rc4_bytes_02_key();
+    let ks = __go_rc4_bytes_02_ks();
+    return GosRc4Vector { key: key, keystream: ks };
+}
+
+fn __go_rc4_bytes_03_key() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x4bu8); v.push(0x65u8); v.push(0x79u8);
+    return v;
+}
+
+fn __go_rc4_bytes_03_ks() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0xebu8); v.push(0x9fu8); v.push(0x77u8); v.push(0x81u8); v.push(0xb7u8); v.push(0x34u8); v.push(0xcau8); v.push(0x72u8);
+    v.push(0xa7u8); v.push(0x19u8);
+    return v;
+}
+
+fn __go_rc4_vec_03() -> GosRc4Vector {
+    let key = __go_rc4_bytes_03_key();
+    let ks = __go_rc4_bytes_03_ks();
+    return GosRc4Vector { key: key, keystream: ks };
+}
+
+fn __go_rc4_bytes_04_key() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x57u8); v.push(0x69u8); v.push(0x6bu8); v.push(0x69u8);
+    return v;
+}
+
+fn __go_rc4_bytes_04_ks() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x60u8); v.push(0x44u8); v.push(0xdbu8); v.push(0x6du8); v.push(0x41u8); v.push(0xb7u8);
+    return v;
+}
+
+fn __go_rc4_vec_04() -> GosRc4Vector {
+    let key = __go_rc4_bytes_04_key();
+    let ks = __go_rc4_bytes_04_ks();
+    return GosRc4Vector { key: key, keystream: ks };
+}
+
+fn __go_rc4_bytes_05_key() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8); v.push(0x00u8);
+    return v;
+}
+
+fn __go_rc4_bytes_05_ks() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0xdeu8); v.push(0x18u8); v.push(0x89u8); v.push(0x41u8); v.push(0xa3u8); v.push(0x37u8); v.push(0x5du8); v.push(0x3au8);
+    v.push(0x8au8); v.push(0x06u8); v.push(0x1eu8); v.push(0x67u8); v.push(0x57u8); v.push(0x6eu8); v.push(0x92u8); v.push(0x6du8);
+    v.push(0xc7u8); v.push(0x1au8); v.push(0x7fu8); v.push(0xa3u8); v.push(0xf0u8); v.push(0xccu8); v.push(0xebu8); v.push(0x97u8);
+    v.push(0x45u8); v.push(0x2bu8); v.push(0x4du8); v.push(0x32u8); v.push(0x27u8); v.push(0x96u8); v.push(0x5fu8); v.push(0x9eu8);
+    v.push(0xa8u8); v.push(0xccu8); v.push(0x75u8); v.push(0x07u8); v.push(0x6du8); v.push(0x9fu8); v.push(0xb9u8); v.push(0xc5u8);
+    v.push(0x41u8); v.push(0x7au8); v.push(0xa5u8); v.push(0xcbu8); v.push(0x30u8); v.push(0xfcu8); v.push(0x22u8); v.push(0x19u8);
+    v.push(0x8bu8); v.push(0x34u8); v.push(0x98u8); v.push(0x2du8); v.push(0xbbu8); v.push(0x62u8); v.push(0x9eu8); v.push(0xc0u8);
+    v.push(0x4bu8); v.push(0x4fu8); v.push(0x8bu8); v.push(0x05u8); v.push(0xa0u8); v.push(0x71u8); v.push(0x08u8); v.push(0x50u8);
+    v.push(0x92u8); v.push(0xa0u8); v.push(0xc3u8); v.push(0x58u8); v.push(0x4au8); v.push(0x48u8); v.push(0xe4u8); v.push(0xa3u8);
+    v.push(0x0au8); v.push(0x39u8); v.push(0x7bu8); v.push(0x8au8); v.push(0xcdu8); v.push(0x1du8); v.push(0x00u8); v.push(0x9eu8);
+    v.push(0xc8u8); v.push(0x7du8); v.push(0x68u8); v.push(0x11u8); v.push(0xf2u8); v.push(0x2cu8); v.push(0xf4u8); v.push(0x9cu8);
+    v.push(0xa3u8); v.push(0xe5u8); v.push(0x93u8); v.push(0x54u8); v.push(0xb9u8); v.push(0x45u8); v.push(0x15u8); v.push(0x35u8);
+    v.push(0xa2u8); v.push(0x18u8); v.push(0x7au8); v.push(0x86u8); v.push(0x42u8); v.push(0x6cu8); v.push(0xcau8); v.push(0x7du8);
+    v.push(0x5eu8); v.push(0x82u8); v.push(0x3eu8); v.push(0xbau8); v.push(0x00u8); v.push(0x44u8); v.push(0x12u8); v.push(0x67u8);
+    v.push(0x12u8); v.push(0x57u8); v.push(0xb8u8); v.push(0xd8u8); v.push(0x60u8); v.push(0xaeu8); v.push(0x4cu8); v.push(0xbdu8);
+    v.push(0x4cu8); v.push(0x49u8); v.push(0x06u8); v.push(0xbbu8); v.push(0xc5u8); v.push(0x35u8); v.push(0xefu8); v.push(0xe1u8);
+    v.push(0x58u8); v.push(0x7fu8); v.push(0x08u8); v.push(0xdbu8); v.push(0x33u8); v.push(0x95u8); v.push(0x5cu8); v.push(0xdbu8);
+    v.push(0xcbu8); v.push(0xadu8); v.push(0x9bu8); v.push(0x10u8); v.push(0xf5u8); v.push(0x3fu8); v.push(0xc4u8); v.push(0xe5u8);
+    v.push(0x2cu8); v.push(0x59u8); v.push(0x15u8); v.push(0x65u8); v.push(0x51u8); v.push(0x84u8); v.push(0x87u8); v.push(0xfeu8);
+    v.push(0x08u8); v.push(0x4du8); v.push(0x0eu8); v.push(0x3fu8); v.push(0x03u8); v.push(0xdeu8); v.push(0xbcu8); v.push(0xc9u8);
+    v.push(0xdau8); v.push(0x1cu8); v.push(0xe9u8); v.push(0x0du8); v.push(0x08u8); v.push(0x5cu8); v.push(0x2du8); v.push(0x8au8);
+    v.push(0x19u8); v.push(0xd8u8); v.push(0x37u8); v.push(0x30u8); v.push(0x86u8); v.push(0x16u8); v.push(0x36u8); v.push(0x92u8);
+    v.push(0x14u8); v.push(0x2bu8); v.push(0xd8u8); v.push(0xfcu8); v.push(0x5du8); v.push(0x7au8); v.push(0x73u8); v.push(0x49u8);
+    v.push(0x6au8); v.push(0x8eu8); v.push(0x59u8); v.push(0xeeu8); v.push(0x7eu8); v.push(0xcfu8); v.push(0x6bu8); v.push(0x94u8);
+    v.push(0x06u8); v.push(0x63u8); v.push(0xf4u8); v.push(0xa6u8); v.push(0xbeu8); v.push(0xe6u8); v.push(0x5bu8); v.push(0xd2u8);
+    v.push(0xc8u8); v.push(0x5cu8); v.push(0x46u8); v.push(0x98u8); v.push(0x6cu8); v.push(0x1bu8); v.push(0xefu8); v.push(0x34u8);
+    v.push(0x90u8); v.push(0xd3u8); v.push(0x7bu8); v.push(0x38u8); v.push(0xdau8); v.push(0x85u8); v.push(0xd3u8); v.push(0x2eu8);
+    v.push(0x97u8); v.push(0x39u8); v.push(0xcbu8); v.push(0x23u8); v.push(0x4au8); v.push(0x2bu8); v.push(0xe7u8); v.push(0x40u8);
+    return v;
+}
+
+fn __go_rc4_vec_05() -> GosRc4Vector {
+    let key = __go_rc4_bytes_05_key();
+    let ks = __go_rc4_bytes_05_ks();
+    return GosRc4Vector { key: key, keystream: ks };
+}
