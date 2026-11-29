@@ -1,0 +1,2015 @@
+// crypto_sha1.sla — Go crypto/sha1 (FIPS 180-1 / RFC 3174), task 170 wave 2, splice 57.
+// Oracle: Go 1.27.2 crypto/sha1 — sha1.go (192 lines), sha1block.go
+// (127 lines), sha1block_decl.go, sha1block_generic.go, mirrored under
+// wave2-oracle/crypto_sha1/ and sha-verified identical to the box Go
+// tree (/usr/local/go/src/crypto/sha1/, box 25027) on 2026-11-29.
+// The block function is a direct port of Go's blockGeneric
+// (sha1block.go): the w[16] schedule with (i-3)/(i-8)/(i-14)/(i)
+// expansion, the four 20-round groups, K0-K3, and the f-functions.
+// The pure-Python first-principles SHA-1 in sha1_model.py reproduces
+// every Go vector (MODEL-ALL-OK, 260 checks) and generates the demo
+// vectors (sha1_vecs.sla); the Go mimic (gosha1-mimic_test.go) ran
+// on the box and passed (63 SHA1- lines).
+//
+// State is u64 with 32-bit masking (the landed SHA-1 idiom from
+// crypto_hkdf.sla: __go_hkdf_sha1_rotl): every word is kept masked
+// to 32 bits, additions are masked after each step, and the rotate
+// is ((x << s) | (x >> (32 - s))) & 0xffffffff. There is no u16/u32
+// in SLA. The f-functions are the Go ones: f1 = (b & c) | ((NOT b) & d),
+// f2 = b ^ c ^ d, f3 = ((b | c) & d) | (b & c), with NOT taken as
+// 0xffffffff ^ b (the hpke Chi trick — there is no bitwise NOT
+// anywhere in the file, not even in comments).
+//
+// Shape: real incremental streaming state (s0..s4, a 64-byte block
+// buffer x, nx, total len) with a real block function, mirroring
+// Go's digest struct. Write fills a partial block, processes full
+// blocks, and stores the tail; Sum works on locals plus a cloned
+// tail, so it does not disturb the state (Go's Sum calls checkSum
+// on a copy). ConstantTimeSum ports Go's constSum exactly (the
+// mask1b two-block construction). MarshalBinary / UnmarshalBinary
+// are ported exactly (magic "sha\x01", 4-byte magic, 20-byte
+// big-endian state, 64-byte x, 8-byte big-endian len — 96 bytes
+// total, verified against Go's MarshalBinary output).
+//
+// Deliberate deviations, stated plainly:
+// - FIPS-only-mode gates are not ported (build-time switches, no SLA
+//   equivalent): Go panics in FIPS 140-only mode in checkSum; the
+//   corpus runs the non-FIPS path, as the non-FIPS Go code does.
+// - New() returns GosSha1 directly, not a Result: Go's New never
+//   errors (the only error path in the package is UnmarshalBinary).
+// - Clone is a corpus-added helper (Go has no public Clone on the
+//   SHA-1 digest; the public clone path in Go is Marshal/Unmarshal,
+//   which the demos also exercise).
+// - No test doubles in the hash path: the block function, the
+//   padding, the streaming state, ConstantTimeSum and
+//   Marshal/Unmarshal are all real.
+// - Cross-batch finding (2026-11-29, verified first-hand while
+//   writing this batch): the LANDED crypto_md5.sla
+//   go_crypto_md5_unmarshal reads its four state words from
+//   b[5..8], b[9..12], b[13..16], b[17..20] — one byte late
+//   (the marshal blob puts s0 at b[4..7]); applied to the
+//   byte-exact marshal_abc blob it parses s0 as 0x452301ef
+//   instead of 0x67452301. The x buffer (b[20..84]) and the
+//   length (b[84..92]) are indexed correctly. The demos never
+//   execute under sa check, so the defect passed. This file
+//   uses the correct indices (s0 at b[4..7] ... s4 at b[20..23]);
+//   the md5 fix is out of this batch's scope and is flagged
+//   to the line lead in the batch report.
+//
+// Codes claimed (collision-checked against the staging dir + wave2):
+// panics LIVE: none. Reserved: 77596-77599.
+// Error target ids LIVE: 900343 (bad magic), 900344 (bad size).
+// Reserved: 900345-900348.
+const GO_SHA1_ERR_BAD_MAGIC: i64 = 900343;
+const GO_SHA1_ERR_BAD_SIZE: i64 = 900344;
+const GO_SHA1_SIZE: i64 = 20;
+const GO_SHA1_BLOCK_SIZE: i64 = 64;
+
+struct GosSha1State {
+    a: u64,
+    b: u64,
+    c: u64,
+    d: u64,
+    e: u64,
+}
+
+struct GosSha1 {
+    s0: u64,
+    s1: u64,
+    s2: u64,
+    s3: u64,
+    s4: u64,
+    x: Vec<u8>,
+    nx: i64,
+    len: u64,
+    err: ptr,
+}
+
+struct GosSha1Result {
+    sha1: GosSha1,
+    err: ptr,
+}
+
+struct GosSha1BytesResult {
+    out: Vec<u8>,
+    err: ptr,
+}
+
+fn __go_sha1_rotl32(x: u64, s: i64) -> u64 {
+    return ((x << (s as u64)) | (x >> ((32 - s) as u64))) & 0xffffffffu64;
+}
+
+fn __go_sha1_f1(b: u64, c: u64, d: u64) -> u64 {
+    return ((b & c) | ((0xffffffffu64 ^ b) & d)) & 0xffffffffu64;
+}
+
+fn __go_sha1_f2(b: u64, c: u64, d: u64) -> u64 {
+    return (b ^ c ^ d) & 0xffffffffu64;
+}
+
+fn __go_sha1_f3(b: u64, c: u64, d: u64) -> u64 {
+    return (((b | c) & d) | (b & c)) & 0xffffffffu64;
+}
+
+fn __go_sha1_block(s0: u64, s1: u64, s2: u64, s3: u64, s4: u64, blk: &Vec<u8>, off: i64) -> GosSha1State {
+    let a = s0;
+    let b = s1;
+    let c = s2;
+    let d = s3;
+    let e = s4;
+    let w = Vec::new();
+    let wi = 0;
+    let j = 0;
+    while wi < 16 {
+        j = off + wi * 4;
+        w.push(((blk[j] as u64) << 24u64) | ((blk[j + 1] as u64) << 16u64) | ((blk[j + 2] as u64) << 8u64) | (blk[j + 3] as u64));
+        wi = wi + 1;
+    }
+    let r0 = 0;
+    while r0 < 16 {
+        let f = __go_sha1_f1(b, c, d);
+        let t = (__go_sha1_rotl32(a, 5) + f + e + w[r0] + 0x5a827999u64) & 0xffffffffu64;
+        e = d;
+        d = c;
+        c = __go_sha1_rotl32(b, 30);
+        b = a;
+        a = t;
+        r0 = r0 + 1;
+    }
+    let r1 = 16;
+    while r1 < 20 {
+        let tmp = w[(r1 - 3) % 16] ^ w[(r1 - 8) % 16] ^ w[(r1 - 14) % 16] ^ w[r1 % 16];
+        w[r1 % 16] = __go_sha1_rotl32(tmp, 1);
+        let f = __go_sha1_f1(b, c, d);
+        let t = (__go_sha1_rotl32(a, 5) + f + e + w[r1 % 16] + 0x5a827999u64) & 0xffffffffu64;
+        e = d;
+        d = c;
+        c = __go_sha1_rotl32(b, 30);
+        b = a;
+        a = t;
+        r1 = r1 + 1;
+    }
+    let r2 = 20;
+    while r2 < 40 {
+        let tmp = w[(r2 - 3) % 16] ^ w[(r2 - 8) % 16] ^ w[(r2 - 14) % 16] ^ w[r2 % 16];
+        w[r2 % 16] = __go_sha1_rotl32(tmp, 1);
+        let f = __go_sha1_f2(b, c, d);
+        let t = (__go_sha1_rotl32(a, 5) + f + e + w[r2 % 16] + 0x6ed9eba1u64) & 0xffffffffu64;
+        e = d;
+        d = c;
+        c = __go_sha1_rotl32(b, 30);
+        b = a;
+        a = t;
+        r2 = r2 + 1;
+    }
+    let r3 = 40;
+    while r3 < 60 {
+        let tmp = w[(r3 - 3) % 16] ^ w[(r3 - 8) % 16] ^ w[(r3 - 14) % 16] ^ w[r3 % 16];
+        w[r3 % 16] = __go_sha1_rotl32(tmp, 1);
+        let f = __go_sha1_f3(b, c, d);
+        let t = (__go_sha1_rotl32(a, 5) + f + e + w[r3 % 16] + 0x8f1bbcdcu64) & 0xffffffffu64;
+        e = d;
+        d = c;
+        c = __go_sha1_rotl32(b, 30);
+        b = a;
+        a = t;
+        r3 = r3 + 1;
+    }
+    let r4 = 60;
+    while r4 < 80 {
+        let tmp = w[(r4 - 3) % 16] ^ w[(r4 - 8) % 16] ^ w[(r4 - 14) % 16] ^ w[r4 % 16];
+        w[r4 % 16] = __go_sha1_rotl32(tmp, 1);
+        let f = __go_sha1_f2(b, c, d);
+        let t = (__go_sha1_rotl32(a, 5) + f + e + w[r4 % 16] + 0xca62c1d6u64) & 0xffffffffu64;
+        e = d;
+        d = c;
+        c = __go_sha1_rotl32(b, 30);
+        b = a;
+        a = t;
+        r4 = r4 + 1;
+    }
+    a = (a + s0) & 0xffffffffu64;
+    b = (b + s1) & 0xffffffffu64;
+    c = (c + s2) & 0xffffffffu64;
+    d = (d + s3) & 0xffffffffu64;
+    e = (e + s4) & 0xffffffffu64;
+    return GosSha1State { a: a, b: b, c: c, d: d, e: e };
+}
+
+fn __go_sha1_new_x() -> Vec<u8> {
+    let v = Vec::new();
+    let i = 0;
+    while i < 64 {
+        v.push(0u8);
+        i = i + 1;
+    }
+    return v;
+}
+
+fn __go_sha1_checksum(h: &GosSha1) -> Vec<u8> {
+    let h0 = h.s0;
+    let h1 = h.s1;
+    let h2 = h.s2;
+    let h3 = h.s3;
+    let h4 = h.s4;
+    let tail = Vec::new();
+    let i = 0;
+    while i < h.nx {
+        tail.push(h.x[i]);
+        i = i + 1;
+    }
+    tail.push(0x80u8);
+    while len(tail) % 64 != 56 {
+        tail.push(0u8);
+    }
+    let bitlen = h.len * 8u64;
+    let bi = 7;
+    while bi >= 0 {
+        tail.push(((bitlen >> ((bi * 8) as u64)) & 0xffu64) as u8);
+        bi = bi - 1;
+    }
+    let off = 0;
+    while off < len(tail) {
+        let st = __go_sha1_block(h0, h1, h2, h3, h4, &tail, off);
+        h0 = st.a;
+        h1 = st.b;
+        h2 = st.c;
+        h3 = st.d;
+        h4 = st.e;
+        off = off + 64;
+    }
+    let out = Vec::new();
+    out.push(((h0 >> 24u64) & 0xffu64) as u8);
+    out.push(((h0 >> 16u64) & 0xffu64) as u8);
+    out.push(((h0 >> 8u64) & 0xffu64) as u8);
+    out.push((h0 & 0xffu64) as u8);
+    out.push(((h1 >> 24u64) & 0xffu64) as u8);
+    out.push(((h1 >> 16u64) & 0xffu64) as u8);
+    out.push(((h1 >> 8u64) & 0xffu64) as u8);
+    out.push((h1 & 0xffu64) as u8);
+    out.push(((h2 >> 24u64) & 0xffu64) as u8);
+    out.push(((h2 >> 16u64) & 0xffu64) as u8);
+    out.push(((h2 >> 8u64) & 0xffu64) as u8);
+    out.push((h2 & 0xffu64) as u8);
+    out.push(((h3 >> 24u64) & 0xffu64) as u8);
+    out.push(((h3 >> 16u64) & 0xffu64) as u8);
+    out.push(((h3 >> 8u64) & 0xffu64) as u8);
+    out.push((h3 & 0xffu64) as u8);
+    out.push(((h4 >> 24u64) & 0xffu64) as u8);
+    out.push(((h4 >> 16u64) & 0xffu64) as u8);
+    out.push(((h4 >> 8u64) & 0xffu64) as u8);
+    out.push((h4 & 0xffu64) as u8);
+    return out;
+}
+
+fn __go_sha1_constsum(h: &GosSha1) -> Vec<u8> {
+    let h0 = h.s0;
+    let h1 = h.s1;
+    let h2 = h.s2;
+    let h3 = h.s3;
+    let h4 = h.s4;
+    let x = __go_dsa_clone_u8(&h.x);
+    let nx = h.nx;
+    let bitlen = h.len * 8u64;
+    let lenb = Vec::new();
+    let li = 7;
+    while li >= 0 {
+        lenb.push(((bitlen >> ((li * 8) as u64)) & 0xffu64) as u8);
+        li = li - 1;
+    }
+    let mask1b = 0u64;
+    if nx < 56 {
+        mask1b = 0xffu64;
+    };
+    let separator = 0x80u64;
+    let i = 0;
+    while i < 64 {
+        let mask = 0u64;
+        if i < nx {
+            mask = 0xffu64;
+        };
+        let xv = x[i] as u64;
+        let nv = ((0xffu64 ^ mask) & separator) | (mask & xv);
+        x[i] = nv as u8;
+        separator = separator & mask;
+        if i >= 56 {
+            let lv = lenb[i - 56] as u64;
+            let cur = x[i] as u64;
+            x[i] = (cur | (mask1b & lv)) as u8;
+        };
+        i = i + 1;
+    }
+    let st = __go_sha1_block(h0, h1, h2, h3, h4, &x, 0);
+    h0 = st.a;
+    h1 = st.b;
+    h2 = st.c;
+    h3 = st.d;
+    h4 = st.e;
+    let digest = Vec::new();
+    digest.push((mask1b & ((h0 >> 24u64) & 0xffu64)) as u8);
+    digest.push((mask1b & ((h0 >> 16u64) & 0xffu64)) as u8);
+    digest.push((mask1b & ((h0 >> 8u64) & 0xffu64)) as u8);
+    digest.push((mask1b & (h0 & 0xffu64)) as u8);
+    digest.push((mask1b & ((h1 >> 24u64) & 0xffu64)) as u8);
+    digest.push((mask1b & ((h1 >> 16u64) & 0xffu64)) as u8);
+    digest.push((mask1b & ((h1 >> 8u64) & 0xffu64)) as u8);
+    digest.push((mask1b & (h1 & 0xffu64)) as u8);
+    digest.push((mask1b & ((h2 >> 24u64) & 0xffu64)) as u8);
+    digest.push((mask1b & ((h2 >> 16u64) & 0xffu64)) as u8);
+    digest.push((mask1b & ((h2 >> 8u64) & 0xffu64)) as u8);
+    digest.push((mask1b & (h2 & 0xffu64)) as u8);
+    digest.push((mask1b & ((h3 >> 24u64) & 0xffu64)) as u8);
+    digest.push((mask1b & ((h3 >> 16u64) & 0xffu64)) as u8);
+    digest.push((mask1b & ((h3 >> 8u64) & 0xffu64)) as u8);
+    digest.push((mask1b & (h3 & 0xffu64)) as u8);
+    digest.push((mask1b & ((h4 >> 24u64) & 0xffu64)) as u8);
+    digest.push((mask1b & ((h4 >> 16u64) & 0xffu64)) as u8);
+    digest.push((mask1b & ((h4 >> 8u64) & 0xffu64)) as u8);
+    digest.push((mask1b & (h4 & 0xffu64)) as u8);
+    let i2 = 0;
+    while i2 < 64 {
+        if i2 < 56 {
+            x[i2] = separator as u8;
+            separator = 0u64;
+        } else {
+            x[i2] = lenb[i2 - 56];
+        };
+        i2 = i2 + 1;
+    }
+    let st2 = __go_sha1_block(h0, h1, h2, h3, h4, &x, 0);
+    h0 = st2.a;
+    h1 = st2.b;
+    h2 = st2.c;
+    h3 = st2.d;
+    h4 = st2.e;
+    let digest2 = Vec::new();
+    digest2.push(((0xffu64 ^ mask1b) & ((h0 >> 24u64) & 0xffu64)) as u8);
+    digest2.push(((0xffu64 ^ mask1b) & ((h0 >> 16u64) & 0xffu64)) as u8);
+    digest2.push(((0xffu64 ^ mask1b) & ((h0 >> 8u64) & 0xffu64)) as u8);
+    digest2.push(((0xffu64 ^ mask1b) & (h0 & 0xffu64)) as u8);
+    digest2.push(((0xffu64 ^ mask1b) & ((h1 >> 24u64) & 0xffu64)) as u8);
+    digest2.push(((0xffu64 ^ mask1b) & ((h1 >> 16u64) & 0xffu64)) as u8);
+    digest2.push(((0xffu64 ^ mask1b) & ((h1 >> 8u64) & 0xffu64)) as u8);
+    digest2.push(((0xffu64 ^ mask1b) & (h1 & 0xffu64)) as u8);
+    digest2.push(((0xffu64 ^ mask1b) & ((h2 >> 24u64) & 0xffu64)) as u8);
+    digest2.push(((0xffu64 ^ mask1b) & ((h2 >> 16u64) & 0xffu64)) as u8);
+    digest2.push(((0xffu64 ^ mask1b) & ((h2 >> 8u64) & 0xffu64)) as u8);
+    digest2.push(((0xffu64 ^ mask1b) & (h2 & 0xffu64)) as u8);
+    digest2.push(((0xffu64 ^ mask1b) & ((h3 >> 24u64) & 0xffu64)) as u8);
+    digest2.push(((0xffu64 ^ mask1b) & ((h3 >> 16u64) & 0xffu64)) as u8);
+    digest2.push(((0xffu64 ^ mask1b) & ((h3 >> 8u64) & 0xffu64)) as u8);
+    digest2.push(((0xffu64 ^ mask1b) & (h3 & 0xffu64)) as u8);
+    digest2.push(((0xffu64 ^ mask1b) & ((h4 >> 24u64) & 0xffu64)) as u8);
+    digest2.push(((0xffu64 ^ mask1b) & ((h4 >> 16u64) & 0xffu64)) as u8);
+    digest2.push(((0xffu64 ^ mask1b) & ((h4 >> 8u64) & 0xffu64)) as u8);
+    digest2.push(((0xffu64 ^ mask1b) & (h4 & 0xffu64)) as u8);
+    let mi = 0;
+    while mi < 20 {
+        let a0 = digest[mi] as u64;
+        let b0 = digest2[mi] as u64;
+        digest[mi] = (a0 | b0) as u8;
+        mi = mi + 1;
+    }
+    return digest;
+}
+
+fn go_crypto_sha1_new() -> GosSha1 {
+    return GosSha1 { s0: 0x67452301u64, s1: 0xefcdab89u64, s2: 0x98badcfeu64, s3: 0x10325476u64, s4: 0xc3d2e1f0u64, x: __go_sha1_new_x(), nx: 0, len: 0u64, err: go_errors_nil() };
+}
+
+fn go_crypto_sha1_write(h: &GosSha1, data: &Vec<u8>) -> ptr {
+    h.len = h.len + (len(data) as u64);
+    let pos = 0;
+    if h.nx > 0 {
+        let x1 = __go_dsa_clone_u8(&h.x);
+        let j = h.nx;
+        while pos < len(data) && j < 64 {
+            x1[j] = data[pos];
+            j = j + 1;
+            pos = pos + 1;
+        }
+        h.nx = j;
+        h.x = x1;
+        if h.nx == 64 {
+            let st1 = __go_sha1_block(h.s0, h.s1, h.s2, h.s3, h.s4, &h.x, 0);
+            h.s0 = st1.a;
+            h.s1 = st1.b;
+            h.s2 = st1.c;
+            h.s3 = st1.d;
+            h.s4 = st1.e;
+            h.nx = 0;
+        };
+    };
+    while len(data) - pos >= 64 {
+        let st2 = __go_sha1_block(h.s0, h.s1, h.s2, h.s3, h.s4, data, pos);
+        h.s0 = st2.a;
+        h.s1 = st2.b;
+        h.s2 = st2.c;
+        h.s3 = st2.d;
+        h.s4 = st2.e;
+        pos = pos + 64;
+    }
+    if pos < len(data) {
+        let x2 = __go_dsa_clone_u8(&h.x);
+        let j2 = h.nx;
+        while pos < len(data) {
+            x2[j2] = data[pos];
+            j2 = j2 + 1;
+            pos = pos + 1;
+        }
+        h.nx = j2;
+        h.x = x2;
+    };
+    return go_errors_nil();
+}
+
+fn go_crypto_sha1_sum(h: &GosSha1) -> GosSha1BytesResult {
+    return GosSha1BytesResult { out: __go_sha1_checksum(h), err: go_errors_nil() };
+}
+
+fn go_crypto_sha1_constant_time_sum(h: &GosSha1) -> GosSha1BytesResult {
+    return GosSha1BytesResult { out: __go_sha1_constsum(h), err: go_errors_nil() };
+}
+
+fn go_crypto_sha1_reset(h: &GosSha1) -> void {
+    h.s0 = 0x67452301u64;
+    h.s1 = 0xefcdab89u64;
+    h.s2 = 0x98badcfeu64;
+    h.s3 = 0x10325476u64;
+    h.s4 = 0xc3d2e1f0u64;
+    h.x = __go_sha1_new_x();
+    h.nx = 0;
+    h.len = 0u64;
+    h.err = go_errors_nil();
+}
+
+fn go_crypto_sha1_size() -> i64 {
+    return GO_SHA1_SIZE;
+}
+
+fn go_crypto_sha1_block_size() -> i64 {
+    return GO_SHA1_BLOCK_SIZE;
+}
+
+fn go_crypto_sha1_sum_data(data: &Vec<u8>) -> Vec<u8> {
+    let h = go_crypto_sha1_new();
+    let w = go_crypto_sha1_write(&h, data);
+    if w != go_errors_nil() {
+        return Vec::new();
+    };
+    return __go_sha1_checksum(&h);
+}
+
+fn go_crypto_sha1_marshal(h: &GosSha1) -> GosSha1BytesResult {
+    let out = Vec::new();
+    out.push(0x73u8);
+    out.push(0x68u8);
+    out.push(0x61u8);
+    out.push(0x01u8);
+    out.push(((h.s0 >> 24u64) & 0xffu64) as u8);
+    out.push(((h.s0 >> 16u64) & 0xffu64) as u8);
+    out.push(((h.s0 >> 8u64) & 0xffu64) as u8);
+    out.push((h.s0 & 0xffu64) as u8);
+    out.push(((h.s1 >> 24u64) & 0xffu64) as u8);
+    out.push(((h.s1 >> 16u64) & 0xffu64) as u8);
+    out.push(((h.s1 >> 8u64) & 0xffu64) as u8);
+    out.push((h.s1 & 0xffu64) as u8);
+    out.push(((h.s2 >> 24u64) & 0xffu64) as u8);
+    out.push(((h.s2 >> 16u64) & 0xffu64) as u8);
+    out.push(((h.s2 >> 8u64) & 0xffu64) as u8);
+    out.push((h.s2 & 0xffu64) as u8);
+    out.push(((h.s3 >> 24u64) & 0xffu64) as u8);
+    out.push(((h.s3 >> 16u64) & 0xffu64) as u8);
+    out.push(((h.s3 >> 8u64) & 0xffu64) as u8);
+    out.push((h.s3 & 0xffu64) as u8);
+    out.push(((h.s4 >> 24u64) & 0xffu64) as u8);
+    out.push(((h.s4 >> 16u64) & 0xffu64) as u8);
+    out.push(((h.s4 >> 8u64) & 0xffu64) as u8);
+    out.push((h.s4 & 0xffu64) as u8);
+    let i = 0;
+    while i < h.nx {
+        out.push(h.x[i]);
+        i = i + 1;
+    }
+    while i < 64 {
+        out.push(0u8);
+        i = i + 1;
+    }
+    out.push(((h.len >> 56u64) & 0xffu64) as u8);
+    out.push(((h.len >> 48u64) & 0xffu64) as u8);
+    out.push(((h.len >> 40u64) & 0xffu64) as u8);
+    out.push(((h.len >> 32u64) & 0xffu64) as u8);
+    out.push(((h.len >> 24u64) & 0xffu64) as u8);
+    out.push(((h.len >> 16u64) & 0xffu64) as u8);
+    out.push(((h.len >> 8u64) & 0xffu64) as u8);
+    out.push((h.len & 0xffu64) as u8);
+    return GosSha1BytesResult { out: out, err: go_errors_nil() };
+}
+
+fn go_crypto_sha1_unmarshal(b: &Vec<u8>) -> GosSha1Result {
+    if len(b) < 4 {
+        return GosSha1Result { sha1: go_crypto_sha1_new(), err: __go_sha1_err_bad_magic() };
+    };
+    if b[0] != 0x73u8 || b[1] != 0x68u8 || b[2] != 0x61u8 || b[3] != 0x01u8 {
+        return GosSha1Result { sha1: go_crypto_sha1_new(), err: __go_sha1_err_bad_magic() };
+    };
+    if len(b) != 96 {
+        return GosSha1Result { sha1: go_crypto_sha1_new(), err: __go_sha1_err_bad_size() };
+    };
+    let s0 = ((b[4] as u64) << 24u64) | ((b[5] as u64) << 16u64) | ((b[6] as u64) << 8u64) | (b[7] as u64);
+    let s1 = ((b[8] as u64) << 24u64) | ((b[9] as u64) << 16u64) | ((b[10] as u64) << 8u64) | (b[11] as u64);
+    let s2 = ((b[12] as u64) << 24u64) | ((b[13] as u64) << 16u64) | ((b[14] as u64) << 8u64) | (b[15] as u64);
+    let s3 = ((b[16] as u64) << 24u64) | ((b[17] as u64) << 16u64) | ((b[18] as u64) << 8u64) | (b[19] as u64);
+    let s4 = ((b[20] as u64) << 24u64) | ((b[21] as u64) << 16u64) | ((b[22] as u64) << 8u64) | (b[23] as u64);
+    let x = Vec::new();
+    let i = 0;
+    while i < 64 {
+        x.push(b[24 + i]);
+        i = i + 1;
+    }
+    let total = ((b[88] as u64) << 56u64) | ((b[89] as u64) << 48u64) | ((b[90] as u64) << 40u64) | ((b[91] as u64) << 32u64) | ((b[92] as u64) << 24u64) | ((b[93] as u64) << 16u64) | ((b[94] as u64) << 8u64) | (b[95] as u64);
+    let nx = (total % 64u64) as i64;
+    return GosSha1Result { sha1: GosSha1 { s0: s0, s1: s1, s2: s2, s3: s3, s4: s4, x: x, nx: nx, len: total, err: go_errors_nil() }, err: go_errors_nil() };
+}
+
+fn go_crypto_sha1_clone(h: &GosSha1) -> GosSha1 {
+    return GosSha1 { s0: h.s0, s1: h.s1, s2: h.s2, s3: h.s3, s4: h.s4, x: __go_dsa_clone_u8(&h.x), nx: h.nx, len: h.len, err: go_errors_nil() };
+}
+
+fn __go_sha1_chunk_byte(b: u8, n: i64) -> Vec<u8> {
+    let v = Vec::new();
+    let i = 0;
+    while i < n {
+        v.push(b);
+        i = i + 1;
+    }
+    return v;
+}
+
+fn __go_sha1_chunk_a(n: i64) -> Vec<u8> {
+    return __go_sha1_chunk_byte(0x61u8, n);
+}
+
+fn __go_sha1_slice(data: &Vec<u8>, from: i64, to: i64) -> Vec<u8> {
+    let v = Vec::new();
+    let i = from;
+    while i < to {
+        v.push(data[i]);
+        i = i + 1;
+    }
+    return v;
+}
+
+fn __go_sha1_demo_sum_eq(data: &Vec<u8>, want: &Vec<u8>) -> bool {
+    let got = go_crypto_sha1_sum_data(data);
+    let exp = __go_dsa_clone_u8(want);
+    return go_bytes_equal(got, exp);
+}
+
+fn __go_sha1_demo_stream_eq(h: &GosSha1, want: &Vec<u8>) -> bool {
+    let res = go_crypto_sha1_sum(h);
+    if res.err != go_errors_nil() {
+        return false;
+    };
+    let got = __go_dsa_clone_u8(&res.out);
+    let exp = __go_dsa_clone_u8(want);
+    return go_bytes_equal(got, exp);
+}
+
+fn __go_sha1_demo_const_eq(n: i64) -> bool {
+    let data = __go_sha1_chunk_byte(0x62u8, n);
+    let h = go_crypto_sha1_new();
+    let w = go_crypto_sha1_write(&h, &data);
+    if w != go_errors_nil() {
+        return false;
+    };
+    let c = go_crypto_sha1_constant_time_sum(&h);
+    if c.err != go_errors_nil() {
+        return false;
+    };
+    let s = go_crypto_sha1_sum(&h);
+    if s.err != go_errors_nil() {
+        return false;
+    };
+    let g = __go_dsa_clone_u8(&c.out);
+    let e = __go_dsa_clone_u8(&s.out);
+    return go_bytes_equal(g, e);
+}
+
+fn go_crypto_sha1_demo_rfc3174() -> bool {
+    let e = __go_sha1_vec_rfc_empty_msg();
+    let ed = __go_sha1_vec_rfc_empty_digest();
+    if !__go_sha1_demo_sum_eq(&e, &ed) {
+        return false;
+    };
+    let a = __go_sha1_vec_rfc_abc_msg();
+    let ad = __go_sha1_vec_rfc_abc_digest();
+    if !__go_sha1_demo_sum_eq(&a, &ad) {
+        return false;
+    };
+    let m56 = __go_sha1_vec_rfc_56_msg();
+    let d56 = __go_sha1_vec_rfc_56_digest();
+    if !__go_sha1_demo_sum_eq(&m56, &d56) {
+        return false;
+    };
+    let m112 = __go_sha1_vec_rfc_112_msg();
+    let d112 = __go_sha1_vec_rfc_112_digest();
+    if !__go_sha1_demo_sum_eq(&m112, &d112) {
+        return false;
+    };
+    let fox = __go_sha1_vec_fox_msg();
+    let fd = __go_sha1_vec_fox_digest();
+    if !__go_sha1_demo_sum_eq(&fox, &fd) {
+        return false;
+    };
+    let mil = __go_sha1_chunk_a(1000000);
+    let md = __go_sha1_vec_rfc_million_digest();
+    if !__go_sha1_demo_sum_eq(&mil, &md) {
+        return false;
+    };
+    return true;
+}
+
+fn go_crypto_sha1_demo_streaming() -> bool {
+    let h = go_crypto_sha1_new();
+    let a = __go_sha1_vec_rfc_abc_msg();
+    let a1 = __go_sha1_slice(&a, 0, 1);
+    let w1 = go_crypto_sha1_write(&h, &a1);
+    if w1 != go_errors_nil() {
+        return false;
+    };
+    let a23 = __go_sha1_slice(&a, 1, 3);
+    let w2 = go_crypto_sha1_write(&h, &a23);
+    if w2 != go_errors_nil() {
+        return false;
+    };
+    let ad = __go_sha1_vec_rfc_abc_digest();
+    if !__go_sha1_demo_stream_eq(&h, &ad) {
+        return false;
+    };
+    if !__go_sha1_demo_stream_eq(&h, &ad) {
+        return false;
+    };
+    let def = Vec::new();
+    def.push(0x64u8);
+    def.push(0x65u8);
+    def.push(0x66u8);
+    let w3 = go_crypto_sha1_write(&h, &def);
+    if w3 != go_errors_nil() {
+        return false;
+    };
+    let dd = __go_sha1_vec_abcdef_digest();
+    if !__go_sha1_demo_stream_eq(&h, &dd) {
+        return false;
+    };
+    go_crypto_sha1_reset(&h);
+    let ed = __go_sha1_vec_rfc_empty_digest();
+    if !__go_sha1_demo_stream_eq(&h, &ed) {
+        return false;
+    };
+    let empty = Vec::new();
+    let w4 = go_crypto_sha1_write(&h, &empty);
+    if w4 != go_errors_nil() {
+        return false;
+    };
+    if !__go_sha1_demo_stream_eq(&h, &ed) {
+        return false;
+    };
+    let h2 = go_crypto_sha1_new();
+    let x1 = __go_sha1_chunk_byte(0x78u8, 1);
+    let x63 = __go_sha1_chunk_byte(0x78u8, 63);
+    let x36 = __go_sha1_chunk_byte(0x78u8, 36);
+    let w5 = go_crypto_sha1_write(&h2, &x1);
+    if w5 != go_errors_nil() {
+        return false;
+    };
+    let w6 = go_crypto_sha1_write(&h2, &x63);
+    if w6 != go_errors_nil() {
+        return false;
+    };
+    let w7 = go_crypto_sha1_write(&h2, &x36);
+    if w7 != go_errors_nil() {
+        return false;
+    };
+    let xd = __go_sha1_vec_x100_digest();
+    if !__go_sha1_demo_stream_eq(&h2, &xd) {
+        return false;
+    };
+    return true;
+}
+
+fn go_crypto_sha1_demo_boundaries() -> bool {
+    let a55 = __go_sha1_chunk_a(55);
+    let d55 = __go_sha1_vec_len55_digest();
+    if !__go_sha1_demo_sum_eq(&a55, &d55) {
+        return false;
+    };
+    let a56 = __go_sha1_chunk_a(56);
+    let d56 = __go_sha1_vec_len56_digest();
+    if !__go_sha1_demo_sum_eq(&a56, &d56) {
+        return false;
+    };
+    let a63 = __go_sha1_chunk_a(63);
+    let d63 = __go_sha1_vec_len63_digest();
+    if !__go_sha1_demo_sum_eq(&a63, &d63) {
+        return false;
+    };
+    let a64 = __go_sha1_chunk_a(64);
+    let d64 = __go_sha1_vec_len64_digest();
+    if !__go_sha1_demo_sum_eq(&a64, &d64) {
+        return false;
+    };
+    let a65 = __go_sha1_chunk_a(65);
+    let d65 = __go_sha1_vec_len65_digest();
+    if !__go_sha1_demo_sum_eq(&a65, &d65) {
+        return false;
+    };
+    let a119 = __go_sha1_chunk_a(119);
+    let d119 = __go_sha1_vec_len119_digest();
+    if !__go_sha1_demo_sum_eq(&a119, &d119) {
+        return false;
+    };
+    let a120 = __go_sha1_chunk_a(120);
+    let d120 = __go_sha1_vec_len120_digest();
+    if !__go_sha1_demo_sum_eq(&a120, &d120) {
+        return false;
+    };
+    let a127 = __go_sha1_chunk_a(127);
+    let d127 = __go_sha1_vec_len127_digest();
+    if !__go_sha1_demo_sum_eq(&a127, &d127) {
+        return false;
+    };
+    let a128 = __go_sha1_chunk_a(128);
+    let d128 = __go_sha1_vec_len128_digest();
+    if !__go_sha1_demo_sum_eq(&a128, &d128) {
+        return false;
+    };
+    return true;
+}
+
+fn go_crypto_sha1_demo_marshal() -> bool {
+    let h = go_crypto_sha1_new();
+    let abc = __go_sha1_vec_rfc_abc_msg();
+    let w1 = go_crypto_sha1_write(&h, &abc);
+    if w1 != go_errors_nil() {
+        return false;
+    };
+    let m = go_crypto_sha1_marshal(&h);
+    if m.err != go_errors_nil() {
+        return false;
+    };
+    let want = __go_sha1_vec_marshal_abc();
+    let g1 = __go_dsa_clone_u8(&m.out);
+    let e1 = __go_dsa_clone_u8(&want);
+    if !go_bytes_equal(g1, e1) {
+        return false;
+    };
+    let u = go_crypto_sha1_unmarshal(&want);
+    if u.err != go_errors_nil() {
+        return false;
+    };
+    let def = Vec::new();
+    def.push(0x64u8);
+    def.push(0x65u8);
+    def.push(0x66u8);
+    let w2 = go_crypto_sha1_write(&u.sha1, &def);
+    if w2 != go_errors_nil() {
+        return false;
+    };
+    let d6 = __go_sha1_vec_abcdef_digest();
+    if !__go_sha1_demo_stream_eq(&u.sha1, &d6) {
+        return false;
+    };
+    let abcdef = __go_dsa_clone_u8(&abc);
+    abcdef.push(0x64u8);
+    abcdef.push(0x65u8);
+    abcdef.push(0x66u8);
+    if !__go_sha1_demo_sum_eq(&abcdef, &d6) {
+        return false;
+    };
+    let hf = go_crypto_sha1_new();
+    let mf = go_crypto_sha1_marshal(&hf);
+    if mf.err != go_errors_nil() {
+        return false;
+    };
+    let wantf = __go_sha1_vec_marshal_fresh();
+    let g2 = __go_dsa_clone_u8(&mf.out);
+    let e2 = __go_dsa_clone_u8(&wantf);
+    if !go_bytes_equal(g2, e2) {
+        return false;
+    };
+    let c1 = go_crypto_sha1_clone(&h);
+    let c2 = go_crypto_sha1_clone(&h);
+    let c3 = go_crypto_sha1_clone(&h);
+    let w3 = go_crypto_sha1_write(&c1, &def);
+    if w3 != go_errors_nil() {
+        return false;
+    };
+    let w4 = go_crypto_sha1_write(&c2, &def);
+    if w4 != go_errors_nil() {
+        return false;
+    };
+    if !__go_sha1_demo_stream_eq(&c1, &d6) {
+        return false;
+    };
+    if !__go_sha1_demo_stream_eq(&c2, &d6) {
+        return false;
+    };
+    let xyz = Vec::new();
+    xyz.push(0x78u8);
+    xyz.push(0x79u8);
+    xyz.push(0x7au8);
+    let w5 = go_crypto_sha1_write(&c3, &xyz);
+    if w5 != go_errors_nil() {
+        return false;
+    };
+    let hxyz = go_crypto_sha1_new();
+    let w6 = go_crypto_sha1_write(&hxyz, &abc);
+    if w6 != go_errors_nil() {
+        return false;
+    };
+    let w7 = go_crypto_sha1_write(&hxyz, &xyz);
+    if w7 != go_errors_nil() {
+        return false;
+    };
+    let sxyz = go_crypto_sha1_sum(&hxyz);
+    if sxyz.err != go_errors_nil() {
+        return false;
+    };
+    if !__go_sha1_demo_stream_eq(&c3, &sxyz.out) {
+        return false;
+    };
+    return true;
+}
+
+fn go_crypto_sha1_demo_errors() -> bool {
+    let bad = __go_sha1_vec_badmagic();
+    let r1 = go_crypto_sha1_unmarshal(&bad);
+    if r1.err == go_errors_nil() {
+        return false;
+    };
+    if go_errors_target_id(r1.err) != GO_SHA1_ERR_BAD_MAGIC {
+        return false;
+    };
+    let magic = __go_sha1_vec_magic();
+    let r2 = go_crypto_sha1_unmarshal(&magic);
+    if r2.err == go_errors_nil() {
+        return false;
+    };
+    if go_errors_target_id(r2.err) != GO_SHA1_ERR_BAD_SIZE {
+        return false;
+    };
+    let full = __go_sha1_vec_marshal_abc();
+    let trunc = __go_sha1_slice(&full, 0, 24);
+    let r3 = go_crypto_sha1_unmarshal(&trunc);
+    if r3.err == go_errors_nil() {
+        return false;
+    };
+    if go_errors_target_id(r3.err) != GO_SHA1_ERR_BAD_SIZE {
+        return false;
+    };
+    let short = Vec::new();
+    short.push(0x73u8);
+    short.push(0x68u8);
+    let r4 = go_crypto_sha1_unmarshal(&short);
+    if r4.err == go_errors_nil() {
+        return false;
+    };
+    if go_errors_target_id(r4.err) != GO_SHA1_ERR_BAD_MAGIC {
+        return false;
+    };
+    if go_crypto_sha1_size() != 20 {
+        return false;
+    };
+    if go_crypto_sha1_block_size() != 64 {
+        return false;
+    };
+    return true;
+}
+
+fn go_crypto_sha1_demo_constsum() -> bool {
+    if !__go_sha1_demo_const_eq(0) {
+        return false;
+    };
+    if !__go_sha1_demo_const_eq(1) {
+        return false;
+    };
+    if !__go_sha1_demo_const_eq(3) {
+        return false;
+    };
+    if !__go_sha1_demo_const_eq(55) {
+        return false;
+    };
+    if !__go_sha1_demo_const_eq(56) {
+        return false;
+    };
+    if !__go_sha1_demo_const_eq(57) {
+        return false;
+    };
+    if !__go_sha1_demo_const_eq(63) {
+        return false;
+    };
+    if !__go_sha1_demo_const_eq(64) {
+        return false;
+    };
+    if !__go_sha1_demo_const_eq(65) {
+        return false;
+    };
+    if !__go_sha1_demo_const_eq(119) {
+        return false;
+    };
+    if !__go_sha1_demo_const_eq(120) {
+        return false;
+    };
+    if !__go_sha1_demo_const_eq(127) {
+        return false;
+    };
+    if !__go_sha1_demo_const_eq(128) {
+        return false;
+    };
+    if !__go_sha1_demo_const_eq(200) {
+        return false;
+    };
+    return true;
+}
+// sha1_errs.sla — error message builders for crypto_sha1.sla.
+// Generated by gen_sha1_errs.py; the pushed bytes are
+// decoded back and asserted equal to Go's exact strings
+// (gosha1-mimic.out SHA1-ERR-BADMAGIC / SHA1-ERR-BADSIZE).
+
+fn __go_sha1_msg_bad_magic() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x63u8);
+    v.push(0x72u8);
+    v.push(0x79u8);
+    v.push(0x70u8);
+    v.push(0x74u8);
+    v.push(0x6fu8);
+    v.push(0x2fu8);
+    v.push(0x73u8);
+    v.push(0x68u8);
+    v.push(0x61u8);
+    v.push(0x31u8);
+    v.push(0x3au8);
+    v.push(0x20u8);
+    v.push(0x69u8);
+    v.push(0x6eu8);
+    v.push(0x76u8);
+    v.push(0x61u8);
+    v.push(0x6cu8);
+    v.push(0x69u8);
+    v.push(0x64u8);
+    v.push(0x20u8);
+    v.push(0x68u8);
+    v.push(0x61u8);
+    v.push(0x73u8);
+    v.push(0x68u8);
+    v.push(0x20u8);
+    v.push(0x73u8);
+    v.push(0x74u8);
+    v.push(0x61u8);
+    v.push(0x74u8);
+    v.push(0x65u8);
+    v.push(0x20u8);
+    v.push(0x69u8);
+    v.push(0x64u8);
+    v.push(0x65u8);
+    v.push(0x6eu8);
+    v.push(0x74u8);
+    v.push(0x69u8);
+    v.push(0x66u8);
+    v.push(0x69u8);
+    v.push(0x65u8);
+    v.push(0x72u8);
+    return v;
+}
+
+fn __go_sha1_msg_bad_size() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x63u8);
+    v.push(0x72u8);
+    v.push(0x79u8);
+    v.push(0x70u8);
+    v.push(0x74u8);
+    v.push(0x6fu8);
+    v.push(0x2fu8);
+    v.push(0x73u8);
+    v.push(0x68u8);
+    v.push(0x61u8);
+    v.push(0x31u8);
+    v.push(0x3au8);
+    v.push(0x20u8);
+    v.push(0x69u8);
+    v.push(0x6eu8);
+    v.push(0x76u8);
+    v.push(0x61u8);
+    v.push(0x6cu8);
+    v.push(0x69u8);
+    v.push(0x64u8);
+    v.push(0x20u8);
+    v.push(0x68u8);
+    v.push(0x61u8);
+    v.push(0x73u8);
+    v.push(0x68u8);
+    v.push(0x20u8);
+    v.push(0x73u8);
+    v.push(0x74u8);
+    v.push(0x61u8);
+    v.push(0x74u8);
+    v.push(0x65u8);
+    v.push(0x20u8);
+    v.push(0x73u8);
+    v.push(0x69u8);
+    v.push(0x7au8);
+    v.push(0x65u8);
+    return v;
+}
+
+fn __go_sha1_err_bad_magic() -> ptr {
+    return go_errors_new_with_id(__go_sha1_msg_bad_magic(), GO_SHA1_ERR_BAD_MAGIC);
+}
+
+fn __go_sha1_err_bad_size() -> ptr {
+    return go_errors_new_with_id(__go_sha1_msg_bad_size(), GO_SHA1_ERR_BAD_SIZE);
+}
+// sha1_vecs.sla — demo vector leaf fns for crypto_sha1.sla.
+// Generated by gen_sha1_vecs.py from gosha1-mimic.out (Go 1.27.2
+// crypto/sha1 oracle) and cross-checked against hashlib.sha1
+// and the first-principles pure-Python SHA-1 in sha1_model.py.
+// MODEL-ALL-OK: see sha1_model.py output.
+
+fn __go_sha1_vec_rfc_empty_msg() -> Vec<u8> {
+    let v = Vec::new();
+    return v;
+}
+
+fn __go_sha1_vec_rfc_empty_digest() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0xdau8);
+    v.push(0x39u8);
+    v.push(0xa3u8);
+    v.push(0xeeu8);
+    v.push(0x5eu8);
+    v.push(0x6bu8);
+    v.push(0x4bu8);
+    v.push(0x0du8);
+    v.push(0x32u8);
+    v.push(0x55u8);
+    v.push(0xbfu8);
+    v.push(0xefu8);
+    v.push(0x95u8);
+    v.push(0x60u8);
+    v.push(0x18u8);
+    v.push(0x90u8);
+    v.push(0xafu8);
+    v.push(0xd8u8);
+    v.push(0x07u8);
+    v.push(0x09u8);
+    return v;
+}
+
+fn __go_sha1_vec_rfc_abc_msg() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x61u8);
+    v.push(0x62u8);
+    v.push(0x63u8);
+    return v;
+}
+
+fn __go_sha1_vec_rfc_abc_digest() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0xa9u8);
+    v.push(0x99u8);
+    v.push(0x3eu8);
+    v.push(0x36u8);
+    v.push(0x47u8);
+    v.push(0x06u8);
+    v.push(0x81u8);
+    v.push(0x6au8);
+    v.push(0xbau8);
+    v.push(0x3eu8);
+    v.push(0x25u8);
+    v.push(0x71u8);
+    v.push(0x78u8);
+    v.push(0x50u8);
+    v.push(0xc2u8);
+    v.push(0x6cu8);
+    v.push(0x9cu8);
+    v.push(0xd0u8);
+    v.push(0xd8u8);
+    v.push(0x9du8);
+    return v;
+}
+
+fn __go_sha1_vec_rfc_56_msg() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x61u8);
+    v.push(0x62u8);
+    v.push(0x63u8);
+    v.push(0x64u8);
+    v.push(0x62u8);
+    v.push(0x63u8);
+    v.push(0x64u8);
+    v.push(0x65u8);
+    v.push(0x63u8);
+    v.push(0x64u8);
+    v.push(0x65u8);
+    v.push(0x66u8);
+    v.push(0x64u8);
+    v.push(0x65u8);
+    v.push(0x66u8);
+    v.push(0x67u8);
+    v.push(0x65u8);
+    v.push(0x66u8);
+    v.push(0x67u8);
+    v.push(0x68u8);
+    v.push(0x66u8);
+    v.push(0x67u8);
+    v.push(0x68u8);
+    v.push(0x69u8);
+    v.push(0x67u8);
+    v.push(0x68u8);
+    v.push(0x69u8);
+    v.push(0x6au8);
+    v.push(0x68u8);
+    v.push(0x69u8);
+    v.push(0x6au8);
+    v.push(0x6bu8);
+    v.push(0x69u8);
+    v.push(0x6au8);
+    v.push(0x6bu8);
+    v.push(0x6cu8);
+    v.push(0x6au8);
+    v.push(0x6bu8);
+    v.push(0x6cu8);
+    v.push(0x6du8);
+    v.push(0x6bu8);
+    v.push(0x6cu8);
+    v.push(0x6du8);
+    v.push(0x6eu8);
+    v.push(0x6cu8);
+    v.push(0x6du8);
+    v.push(0x6eu8);
+    v.push(0x6fu8);
+    v.push(0x6du8);
+    v.push(0x6eu8);
+    v.push(0x6fu8);
+    v.push(0x70u8);
+    v.push(0x6eu8);
+    v.push(0x6fu8);
+    v.push(0x70u8);
+    v.push(0x71u8);
+    return v;
+}
+
+fn __go_sha1_vec_rfc_56_digest() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x84u8);
+    v.push(0x98u8);
+    v.push(0x3eu8);
+    v.push(0x44u8);
+    v.push(0x1cu8);
+    v.push(0x3bu8);
+    v.push(0xd2u8);
+    v.push(0x6eu8);
+    v.push(0xbau8);
+    v.push(0xaeu8);
+    v.push(0x4au8);
+    v.push(0xa1u8);
+    v.push(0xf9u8);
+    v.push(0x51u8);
+    v.push(0x29u8);
+    v.push(0xe5u8);
+    v.push(0xe5u8);
+    v.push(0x46u8);
+    v.push(0x70u8);
+    v.push(0xf1u8);
+    return v;
+}
+
+fn __go_sha1_vec_rfc_112_msg() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x61u8);
+    v.push(0x62u8);
+    v.push(0x63u8);
+    v.push(0x64u8);
+    v.push(0x65u8);
+    v.push(0x66u8);
+    v.push(0x67u8);
+    v.push(0x68u8);
+    v.push(0x62u8);
+    v.push(0x63u8);
+    v.push(0x64u8);
+    v.push(0x65u8);
+    v.push(0x66u8);
+    v.push(0x67u8);
+    v.push(0x68u8);
+    v.push(0x69u8);
+    v.push(0x63u8);
+    v.push(0x64u8);
+    v.push(0x65u8);
+    v.push(0x66u8);
+    v.push(0x67u8);
+    v.push(0x68u8);
+    v.push(0x69u8);
+    v.push(0x6au8);
+    v.push(0x64u8);
+    v.push(0x65u8);
+    v.push(0x66u8);
+    v.push(0x67u8);
+    v.push(0x68u8);
+    v.push(0x69u8);
+    v.push(0x6au8);
+    v.push(0x6bu8);
+    v.push(0x65u8);
+    v.push(0x66u8);
+    v.push(0x67u8);
+    v.push(0x68u8);
+    v.push(0x69u8);
+    v.push(0x6au8);
+    v.push(0x6bu8);
+    v.push(0x6cu8);
+    v.push(0x66u8);
+    v.push(0x67u8);
+    v.push(0x68u8);
+    v.push(0x69u8);
+    v.push(0x6au8);
+    v.push(0x6bu8);
+    v.push(0x6cu8);
+    v.push(0x6du8);
+    v.push(0x67u8);
+    v.push(0x68u8);
+    v.push(0x69u8);
+    v.push(0x6au8);
+    v.push(0x6bu8);
+    v.push(0x6cu8);
+    v.push(0x6du8);
+    v.push(0x6eu8);
+    v.push(0x68u8);
+    v.push(0x69u8);
+    v.push(0x6au8);
+    v.push(0x6bu8);
+    v.push(0x6cu8);
+    v.push(0x6du8);
+    v.push(0x6eu8);
+    v.push(0x6fu8);
+    v.push(0x69u8);
+    v.push(0x6au8);
+    v.push(0x6bu8);
+    v.push(0x6cu8);
+    v.push(0x6du8);
+    v.push(0x6eu8);
+    v.push(0x6fu8);
+    v.push(0x70u8);
+    v.push(0x6au8);
+    v.push(0x6bu8);
+    v.push(0x6cu8);
+    v.push(0x6du8);
+    v.push(0x6eu8);
+    v.push(0x6fu8);
+    v.push(0x70u8);
+    v.push(0x71u8);
+    v.push(0x6bu8);
+    v.push(0x6cu8);
+    v.push(0x6du8);
+    v.push(0x6eu8);
+    v.push(0x6fu8);
+    v.push(0x70u8);
+    v.push(0x71u8);
+    v.push(0x72u8);
+    v.push(0x6cu8);
+    v.push(0x6du8);
+    v.push(0x6eu8);
+    v.push(0x6fu8);
+    v.push(0x70u8);
+    v.push(0x71u8);
+    v.push(0x72u8);
+    v.push(0x73u8);
+    v.push(0x6du8);
+    v.push(0x6eu8);
+    v.push(0x6fu8);
+    v.push(0x70u8);
+    v.push(0x71u8);
+    v.push(0x72u8);
+    v.push(0x73u8);
+    v.push(0x74u8);
+    v.push(0x6eu8);
+    v.push(0x6fu8);
+    v.push(0x70u8);
+    v.push(0x71u8);
+    v.push(0x72u8);
+    v.push(0x73u8);
+    v.push(0x74u8);
+    v.push(0x75u8);
+    return v;
+}
+
+fn __go_sha1_vec_rfc_112_digest() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0xa4u8);
+    v.push(0x9bu8);
+    v.push(0x24u8);
+    v.push(0x46u8);
+    v.push(0xa0u8);
+    v.push(0x2cu8);
+    v.push(0x64u8);
+    v.push(0x5bu8);
+    v.push(0xf4u8);
+    v.push(0x19u8);
+    v.push(0xf9u8);
+    v.push(0x95u8);
+    v.push(0xb6u8);
+    v.push(0x70u8);
+    v.push(0x91u8);
+    v.push(0x25u8);
+    v.push(0x3au8);
+    v.push(0x04u8);
+    v.push(0xa2u8);
+    v.push(0x59u8);
+    return v;
+}
+
+fn __go_sha1_vec_rfc_million_digest() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x34u8);
+    v.push(0xaau8);
+    v.push(0x97u8);
+    v.push(0x3cu8);
+    v.push(0xd4u8);
+    v.push(0xc4u8);
+    v.push(0xdau8);
+    v.push(0xa4u8);
+    v.push(0xf6u8);
+    v.push(0x1eu8);
+    v.push(0xebu8);
+    v.push(0x2bu8);
+    v.push(0xdbu8);
+    v.push(0xadu8);
+    v.push(0x27u8);
+    v.push(0x31u8);
+    v.push(0x65u8);
+    v.push(0x34u8);
+    v.push(0x01u8);
+    v.push(0x6fu8);
+    return v;
+}
+
+fn __go_sha1_vec_fox_msg() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x54u8);
+    v.push(0x68u8);
+    v.push(0x65u8);
+    v.push(0x20u8);
+    v.push(0x71u8);
+    v.push(0x75u8);
+    v.push(0x69u8);
+    v.push(0x63u8);
+    v.push(0x6bu8);
+    v.push(0x20u8);
+    v.push(0x62u8);
+    v.push(0x72u8);
+    v.push(0x6fu8);
+    v.push(0x77u8);
+    v.push(0x6eu8);
+    v.push(0x20u8);
+    v.push(0x66u8);
+    v.push(0x6fu8);
+    v.push(0x78u8);
+    v.push(0x20u8);
+    v.push(0x6au8);
+    v.push(0x75u8);
+    v.push(0x6du8);
+    v.push(0x70u8);
+    v.push(0x73u8);
+    v.push(0x20u8);
+    v.push(0x6fu8);
+    v.push(0x76u8);
+    v.push(0x65u8);
+    v.push(0x72u8);
+    v.push(0x20u8);
+    v.push(0x74u8);
+    v.push(0x68u8);
+    v.push(0x65u8);
+    v.push(0x20u8);
+    v.push(0x6cu8);
+    v.push(0x61u8);
+    v.push(0x7au8);
+    v.push(0x79u8);
+    v.push(0x20u8);
+    v.push(0x64u8);
+    v.push(0x6fu8);
+    v.push(0x67u8);
+    return v;
+}
+
+fn __go_sha1_vec_fox_digest() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x2fu8);
+    v.push(0xd4u8);
+    v.push(0xe1u8);
+    v.push(0xc6u8);
+    v.push(0x7au8);
+    v.push(0x2du8);
+    v.push(0x28u8);
+    v.push(0xfcu8);
+    v.push(0xedu8);
+    v.push(0x84u8);
+    v.push(0x9eu8);
+    v.push(0xe1u8);
+    v.push(0xbbu8);
+    v.push(0x76u8);
+    v.push(0xe7u8);
+    v.push(0x39u8);
+    v.push(0x1bu8);
+    v.push(0x93u8);
+    v.push(0xebu8);
+    v.push(0x12u8);
+    return v;
+}
+
+fn __go_sha1_vec_len55_digest() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0xc1u8);
+    v.push(0xc8u8);
+    v.push(0xbbu8);
+    v.push(0xdcu8);
+    v.push(0x22u8);
+    v.push(0x79u8);
+    v.push(0x6eu8);
+    v.push(0x28u8);
+    v.push(0xc0u8);
+    v.push(0xe1u8);
+    v.push(0x51u8);
+    v.push(0x63u8);
+    v.push(0xd2u8);
+    v.push(0x08u8);
+    v.push(0x99u8);
+    v.push(0xb6u8);
+    v.push(0x56u8);
+    v.push(0x21u8);
+    v.push(0xd6u8);
+    v.push(0x5au8);
+    return v;
+}
+
+fn __go_sha1_vec_len56_digest() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0xc2u8);
+    v.push(0xdbu8);
+    v.push(0x33u8);
+    v.push(0x0fu8);
+    v.push(0x60u8);
+    v.push(0x83u8);
+    v.push(0x85u8);
+    v.push(0x4cu8);
+    v.push(0x99u8);
+    v.push(0xd4u8);
+    v.push(0xb5u8);
+    v.push(0xbfu8);
+    v.push(0xb6u8);
+    v.push(0xe8u8);
+    v.push(0xf2u8);
+    v.push(0x9fu8);
+    v.push(0x20u8);
+    v.push(0x1bu8);
+    v.push(0xe6u8);
+    v.push(0x99u8);
+    return v;
+}
+
+fn __go_sha1_vec_len63_digest() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x03u8);
+    v.push(0xf0u8);
+    v.push(0x9fu8);
+    v.push(0x5bu8);
+    v.push(0x15u8);
+    v.push(0x8au8);
+    v.push(0x7au8);
+    v.push(0x8cu8);
+    v.push(0xdau8);
+    v.push(0xd9u8);
+    v.push(0x20u8);
+    v.push(0xbdu8);
+    v.push(0xdcu8);
+    v.push(0x29u8);
+    v.push(0xb8u8);
+    v.push(0x1cu8);
+    v.push(0x18u8);
+    v.push(0xa5u8);
+    v.push(0x51u8);
+    v.push(0xf5u8);
+    return v;
+}
+
+fn __go_sha1_vec_len64_digest() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x00u8);
+    v.push(0x98u8);
+    v.push(0xbau8);
+    v.push(0x82u8);
+    v.push(0x4bu8);
+    v.push(0x5cu8);
+    v.push(0x16u8);
+    v.push(0x42u8);
+    v.push(0x7bu8);
+    v.push(0xd7u8);
+    v.push(0xa1u8);
+    v.push(0x12u8);
+    v.push(0x2au8);
+    v.push(0x5au8);
+    v.push(0x44u8);
+    v.push(0x2au8);
+    v.push(0x25u8);
+    v.push(0xecu8);
+    v.push(0x64u8);
+    v.push(0x4du8);
+    return v;
+}
+
+fn __go_sha1_vec_len65_digest() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x11u8);
+    v.push(0x65u8);
+    v.push(0x53u8);
+    v.push(0x26u8);
+    v.push(0xc7u8);
+    v.push(0x08u8);
+    v.push(0xd7u8);
+    v.push(0x03u8);
+    v.push(0x19u8);
+    v.push(0xbeu8);
+    v.push(0x26u8);
+    v.push(0x10u8);
+    v.push(0xe8u8);
+    v.push(0xa5u8);
+    v.push(0x7du8);
+    v.push(0x9au8);
+    v.push(0x5bu8);
+    v.push(0x95u8);
+    v.push(0x9du8);
+    v.push(0x3bu8);
+    return v;
+}
+
+fn __go_sha1_vec_len119_digest() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0xeeu8);
+    v.push(0x97u8);
+    v.push(0x10u8);
+    v.push(0x65u8);
+    v.push(0xaau8);
+    v.push(0xa0u8);
+    v.push(0x17u8);
+    v.push(0xe0u8);
+    v.push(0x63u8);
+    v.push(0x2au8);
+    v.push(0x8cu8);
+    v.push(0xa6u8);
+    v.push(0xc7u8);
+    v.push(0x7bu8);
+    v.push(0xb3u8);
+    v.push(0xbfu8);
+    v.push(0x8bu8);
+    v.push(0x1du8);
+    v.push(0xfcu8);
+    v.push(0x56u8);
+    return v;
+}
+
+fn __go_sha1_vec_len120_digest() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0xf3u8);
+    v.push(0x4cu8);
+    v.push(0x14u8);
+    v.push(0x88u8);
+    v.push(0x38u8);
+    v.push(0x53u8);
+    v.push(0x46u8);
+    v.push(0xa5u8);
+    v.push(0x57u8);
+    v.push(0x09u8);
+    v.push(0xbau8);
+    v.push(0x05u8);
+    v.push(0x6du8);
+    v.push(0xddu8);
+    v.push(0x08u8);
+    v.push(0x28u8);
+    v.push(0x0du8);
+    v.push(0xd4u8);
+    v.push(0xc6u8);
+    v.push(0xd6u8);
+    return v;
+}
+
+fn __go_sha1_vec_len127_digest() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x89u8);
+    v.push(0xd9u8);
+    v.push(0x5fu8);
+    v.push(0xa3u8);
+    v.push(0x2eu8);
+    v.push(0xd4u8);
+    v.push(0x4au8);
+    v.push(0x7cu8);
+    v.push(0x61u8);
+    v.push(0x0bu8);
+    v.push(0x7eu8);
+    v.push(0xe3u8);
+    v.push(0x85u8);
+    v.push(0x17u8);
+    v.push(0xddu8);
+    v.push(0xf5u8);
+    v.push(0x7eu8);
+    v.push(0x0bu8);
+    v.push(0xb9u8);
+    v.push(0x75u8);
+    return v;
+}
+
+fn __go_sha1_vec_len128_digest() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0xadu8);
+    v.push(0x5bu8);
+    v.push(0x3fu8);
+    v.push(0xdbu8);
+    v.push(0xcbu8);
+    v.push(0x52u8);
+    v.push(0x67u8);
+    v.push(0x78u8);
+    v.push(0xc2u8);
+    v.push(0x83u8);
+    v.push(0x9du8);
+    v.push(0x2fu8);
+    v.push(0x15u8);
+    v.push(0x1eu8);
+    v.push(0xa7u8);
+    v.push(0x53u8);
+    v.push(0x99u8);
+    v.push(0x5eu8);
+    v.push(0x26u8);
+    v.push(0xa0u8);
+    return v;
+}
+
+fn __go_sha1_vec_x100_digest() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x50u8);
+    v.push(0xe4u8);
+    v.push(0x83u8);
+    v.push(0x69u8);
+    v.push(0x0eu8);
+    v.push(0xc4u8);
+    v.push(0x81u8);
+    v.push(0xf4u8);
+    v.push(0xafu8);
+    v.push(0x7fu8);
+    v.push(0x6fu8);
+    v.push(0xb5u8);
+    v.push(0x24u8);
+    v.push(0xb2u8);
+    v.push(0xb9u8);
+    v.push(0x9eu8);
+    v.push(0xb1u8);
+    v.push(0x71u8);
+    v.push(0x65u8);
+    v.push(0x65u8);
+    return v;
+}
+
+fn __go_sha1_vec_abcdef_digest() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x1fu8);
+    v.push(0x8au8);
+    v.push(0xc1u8);
+    v.push(0x0fu8);
+    v.push(0x23u8);
+    v.push(0xc5u8);
+    v.push(0xb5u8);
+    v.push(0xbcu8);
+    v.push(0x11u8);
+    v.push(0x67u8);
+    v.push(0xbdu8);
+    v.push(0xa8u8);
+    v.push(0x4bu8);
+    v.push(0x83u8);
+    v.push(0x3eu8);
+    v.push(0x5cu8);
+    v.push(0x05u8);
+    v.push(0x7au8);
+    v.push(0x77u8);
+    v.push(0xd2u8);
+    return v;
+}
+
+fn __go_sha1_vec_marshal_fresh() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x73u8);
+    v.push(0x68u8);
+    v.push(0x61u8);
+    v.push(0x01u8);
+    v.push(0x67u8);
+    v.push(0x45u8);
+    v.push(0x23u8);
+    v.push(0x01u8);
+    v.push(0xefu8);
+    v.push(0xcdu8);
+    v.push(0xabu8);
+    v.push(0x89u8);
+    v.push(0x98u8);
+    v.push(0xbau8);
+    v.push(0xdcu8);
+    v.push(0xfeu8);
+    v.push(0x10u8);
+    v.push(0x32u8);
+    v.push(0x54u8);
+    v.push(0x76u8);
+    v.push(0xc3u8);
+    v.push(0xd2u8);
+    v.push(0xe1u8);
+    v.push(0xf0u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    return v;
+}
+
+fn __go_sha1_vec_marshal_abc() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x73u8);
+    v.push(0x68u8);
+    v.push(0x61u8);
+    v.push(0x01u8);
+    v.push(0x67u8);
+    v.push(0x45u8);
+    v.push(0x23u8);
+    v.push(0x01u8);
+    v.push(0xefu8);
+    v.push(0xcdu8);
+    v.push(0xabu8);
+    v.push(0x89u8);
+    v.push(0x98u8);
+    v.push(0xbau8);
+    v.push(0xdcu8);
+    v.push(0xfeu8);
+    v.push(0x10u8);
+    v.push(0x32u8);
+    v.push(0x54u8);
+    v.push(0x76u8);
+    v.push(0xc3u8);
+    v.push(0xd2u8);
+    v.push(0xe1u8);
+    v.push(0xf0u8);
+    v.push(0x61u8);
+    v.push(0x62u8);
+    v.push(0x63u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x03u8);
+    return v;
+}
+
+fn __go_sha1_vec_badmagic() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x78u8);
+    v.push(0x78u8);
+    v.push(0x78u8);
+    v.push(0x01u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    return v;
+}
+
+fn __go_sha1_vec_magic() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x73u8);
+    v.push(0x68u8);
+    v.push(0x61u8);
+    v.push(0x01u8);
+    return v;
+}
