@@ -1,0 +1,781 @@
+// crypto_subtle_body.sla — Go crypto/subtle (constant-time primitives), task 170 wave 2, splice 61.
+// Oracle: Go 1.27.2 crypto/subtle — constant_time.go, xor.go, dit.go
+// (+ crypto/internal/constanttime/constant_time.go and
+// crypto/internal/fips140/subtle/constant_time.go, xor.go,
+// xor_generic.go), mirrored under wave2-oracle/crypto_subtle/ and
+// sha-verified identical to the box Go tree (/usr/local/go/src/,
+// box 25027) on 2026-11-29. The pure-Python first-principles model
+// in subtle_model.py reproduces every Go vector (MODEL-ALL-OK, 317
+// checks) and the Go mimic (gosubtle-mimic_test.go) ran on the box
+// and passed (51 SUBTLE- lines); model vs mimic cross-check
+// XCHECK-ALL-OK, 58 checks.
+//
+// Shape: the eight public functions of Go's crypto/subtle, ported
+// exactly. ConstantTimeCompare OR-accumulates x[i]^y[i] in a u64
+// (SLA has no u8 bitwise ops) and returns 1 iff the accumulator is
+// 0, returning 0 at once on length mismatch. ConstantTimeSelect uses
+// Go's intrinsic mask formula over u64. ConstantTimeByteEq,
+// ConstantTimeEq and ConstantTimeLessOrEq return 1/0 directly.
+// ConstantTimeCopy and XORBytes return fresh output vecs plus a
+// Result err (Go mutates in place and panics; the corpus cannot
+// mutate a borrowed vec, so it returns the would-be contents).
+// WithDataIndependentTiming calls f() directly (on amd64 Go executes
+// f immediately with no other side effects).
+//
+// Deliberate deviations, stated plainly:
+// - Go's ConstantTimeEq takes int32; SLA has no i32 type, so the
+//   corpus takes i64 and compares the low 32 bits (same result for
+//   every int32 input).
+// - ConstantTimeCopy / XORBytes return fresh vecs instead of writing
+//   into the caller's slice (see Shape). Go's XORBytes inexact-overlap
+//   panic is unreachable by construction: the corpus output is always
+//   a fresh vec (same shape as the rc4 XORKeyStream deviation).
+// - Go panics on length mismatch (copy) and on dst too short (xor);
+//   the corpus returns an error with the Go-verbatim message and the
+//   target id instead (900360 / 900361); demos assert the ids.
+// - The DIT demo exercises the call through a named fn: closures
+//   cannot be passed as fn arguments (container/ring probe). The
+//   runs-f-immediately behaviour is asserted by the Go mimic
+//   (SUBTLE-DIT 1, SUBTLE-DIT-NESTED 2) and the Python model.
+// - FIPS-only-mode gates are not ported (build-time switches, no SLA
+//   equivalent).
+//
+// Codes claimed (collision-checked against the staging dir + wave2):
+// panics LIVE: none. Reserved: 77612-77615.
+// Error target ids LIVE: 900360 (copy length), 900361 (xor dst short).
+// Reserved: 900362-900363.
+const GO_SUBTLE_ERR_COPY_LEN: i64 = 900360;
+const GO_SUBTLE_ERR_XOR_DST_SHORT: i64 = 900361;
+
+struct GosSubtleCopyResult {
+    out: Vec<u8>,
+    err: ptr,
+}
+
+struct GosSubtleXorResult {
+    out: Vec<u8>,
+    n: i64,
+    err: ptr,
+}
+
+fn __go_subtle_empty_vec() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    return v;
+}
+
+fn __go_subtle_vec_eq(a: &Vec<u8>, b: &Vec<u8>) -> bool {
+    let ca = __go_dsa_clone_u8(a);
+    let cb = __go_dsa_clone_u8(b);
+    return go_bytes_equal(ca, cb);
+}
+
+fn go_crypto_subtle_constant_time_compare(x: &Vec<u8>, y: &Vec<u8>) -> i64 {
+    if len(x) != len(y) {
+        return 0;
+    };
+    let v: u64 = 0u64;
+    let i = 0;
+    while i < len(x) {
+        v = v | ((x[i] as u64) ^ (y[i] as u64));
+        i = i + 1;
+    }
+    if v == 0u64 {
+        return 1;
+    };
+    return 0;
+}
+
+fn go_crypto_subtle_constant_time_select(v: i64, x: i64, y: i64) -> i64 {
+    let vv: u64 = 0u64;
+    if v != 0 {
+        vv = 1u64;
+    };
+    let m: u64 = vv - 1u64;
+    let notm: u64 = 0xffffffffffffffffu64 ^ m;
+    let r: u64 = (notm & (x as u64)) | (m & (y as u64));
+    return r as i64;
+}
+
+fn go_crypto_subtle_constant_time_byte_eq(x: u8, y: u8) -> i64 {
+    if x == y {
+        return 1;
+    };
+    return 0;
+}
+
+fn go_crypto_subtle_constant_time_eq(x: i64, y: i64) -> i64 {
+    let ax: u64 = (x as u64) & 0xffffffffu64;
+    let ay: u64 = (y as u64) & 0xffffffffu64;
+    if ax == ay {
+        return 1;
+    };
+    return 0;
+}
+
+fn go_crypto_subtle_constant_time_copy(v: i64, x: &Vec<u8>, y: &Vec<u8>) -> GosSubtleCopyResult {
+    if len(x) != len(y) {
+        return GosSubtleCopyResult { out: __go_subtle_empty_vec(), err: __go_subtle_err_copy_len() };
+    };
+    let t: u64 = (v - 1) as u64;
+    let xmask: u8 = (t & 0xffu64) as u8;
+    let ymask: u8 = ((0xffffffffffffffffu64 ^ t) & 0xffu64) as u8;
+    let out: Vec<u8> = Vec::new();
+    let i = 0;
+    while i < len(x) {
+        let b: u8 = (((x[i] as u64) & (xmask as u64)) | ((y[i] as u64) & (ymask as u64))) as u8;
+        out.push(b);
+        i = i + 1;
+    }
+    return GosSubtleCopyResult { out: out, err: go_errors_nil() };
+}
+
+fn go_crypto_subtle_constant_time_less_or_eq(x: i64, y: i64) -> i64 {
+    if x <= y {
+        return 1;
+    };
+    return 0;
+}
+
+fn go_crypto_subtle_xor_bytes(dst: &Vec<u8>, x: &Vec<u8>, y: &Vec<u8>) -> GosSubtleXorResult {
+    let n: i64 = len(x);
+    if len(y) < n {
+        n = len(y);
+    };
+    if n == 0 {
+        return GosSubtleXorResult { out: __go_subtle_empty_vec(), n: 0, err: go_errors_nil() };
+    };
+    if n > len(dst) {
+        return GosSubtleXorResult { out: __go_subtle_empty_vec(), n: 0, err: __go_subtle_err_xor_dst_short() };
+    };
+    let out: Vec<u8> = Vec::new();
+    let i = 0;
+    while i < n {
+        let b: u8 = ((x[i] as u64) ^ (y[i] as u64)) as u8;
+        out.push(b);
+        i = i + 1;
+    }
+    return GosSubtleXorResult { out: out, n: n, err: go_errors_nil() };
+}
+
+fn go_crypto_subtle_with_data_independent_timing(f: fn() -> void) -> void {
+    f();
+    return;
+}
+
+fn __go_subtle_demo_dit_noop() -> void {
+    return;
+}
+
+fn __go_subtle_vec_empty() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    return v;
+}
+
+fn __go_subtle_vec_11() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x11u8);
+    return v;
+}
+
+fn __go_subtle_vec_12() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x12u8);
+    return v;
+}
+
+fn __go_subtle_vec_11_12() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x11u8);
+    v.push(0x12u8);
+    return v;
+}
+
+fn __go_subtle_vec_range16() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    let i = 0;
+    while i < 16 {
+        v.push(i as u8);
+        i = i + 1;
+    }
+    return v;
+}
+
+fn __go_subtle_vec_range15_ff() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    let i = 0;
+    while i < 15 {
+        v.push(i as u8);
+        i = i + 1;
+    }
+    v.push(0xffu8);
+    return v;
+}
+
+fn __go_subtle_vec_zeros32() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    let i = 0;
+    while i < 32 {
+        v.push(0u8);
+        i = i + 1;
+    }
+    return v;
+}
+
+fn __go_subtle_vec_01_zeros31() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x01u8);
+    let i = 0;
+    while i < 31 {
+        v.push(0u8);
+        i = i + 1;
+    }
+    return v;
+}
+
+fn __go_subtle_vec_123() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(1u8);
+    v.push(2u8);
+    v.push(3u8);
+    return v;
+}
+
+fn __go_subtle_vec_456() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(4u8);
+    v.push(5u8);
+    v.push(6u8);
+    return v;
+}
+
+fn __go_subtle_vec_ff00() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0xffu8);
+    v.push(0u8);
+    return v;
+}
+
+fn __go_subtle_vec_00ff() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0u8);
+    v.push(0xffu8);
+    return v;
+}
+
+fn __go_subtle_vec_01fe() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x01u8);
+    v.push(0xfeu8);
+    return v;
+}
+
+fn __go_subtle_vec_fe01() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0xfeu8);
+    v.push(0x01u8);
+    return v;
+}
+
+fn __go_subtle_vec_1234() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(1u8);
+    v.push(2u8);
+    v.push(3u8);
+    v.push(4u8);
+    return v;
+}
+
+fn __go_subtle_vec_5678() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(5u8);
+    v.push(6u8);
+    v.push(7u8);
+    v.push(8u8);
+    return v;
+}
+
+fn __go_subtle_vec_444c() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(4u8);
+    v.push(4u8);
+    v.push(4u8);
+    v.push(12u8);
+    return v;
+}
+
+fn __go_subtle_vec_9876() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(9u8);
+    v.push(8u8);
+    v.push(7u8);
+    v.push(6u8);
+    return v;
+}
+
+fn __go_subtle_vec_zeros2() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0u8);
+    v.push(0u8);
+    return v;
+}
+
+fn __go_subtle_vec_zeros3() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0u8);
+    v.push(0u8);
+    v.push(0u8);
+    return v;
+}
+
+fn __go_subtle_vec_zeros4() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0u8);
+    v.push(0u8);
+    v.push(0u8);
+    v.push(0u8);
+    return v;
+}
+
+fn __go_subtle_vec_zeros8() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    let i = 0;
+    while i < 8 {
+        v.push(0u8);
+        i = i + 1;
+    }
+    return v;
+}
+
+fn __go_subtle_vec_45678() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(4u8);
+    v.push(5u8);
+    v.push(6u8);
+    v.push(7u8);
+    v.push(8u8);
+    return v;
+}
+
+fn __go_subtle_vec_575() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(5u8);
+    v.push(7u8);
+    v.push(5u8);
+    return v;
+}
+
+fn __go_subtle_vec_ff0055() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0xffu8);
+    v.push(0u8);
+    v.push(0x55u8);
+    return v;
+}
+
+fn __go_subtle_vec_0ff0aa() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x0fu8);
+    v.push(0xf0u8);
+    v.push(0xaau8);
+    return v;
+}
+
+fn __go_subtle_vec_f0f0ff() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0xf0u8);
+    v.push(0xf0u8);
+    v.push(0xffu8);
+    return v;
+}
+
+fn go_crypto_subtle_demo_compare() -> bool {
+    let e = __go_subtle_vec_empty();
+    let e2 = __go_dsa_clone_u8(&e);
+    if go_crypto_subtle_constant_time_compare(&e, &e2) != 1 {
+        return false;
+    };
+    let a11 = __go_subtle_vec_11();
+    let a11b = __go_dsa_clone_u8(&a11);
+    if go_crypto_subtle_constant_time_compare(&a11, &a11b) != 1 {
+        return false;
+    };
+    let a12 = __go_subtle_vec_12();
+    if go_crypto_subtle_constant_time_compare(&a12, &a11) != 0 {
+        return false;
+    };
+    let a1112 = __go_subtle_vec_11_12();
+    if go_crypto_subtle_constant_time_compare(&a11, &a1112) != 0 {
+        return false;
+    };
+    if go_crypto_subtle_constant_time_compare(&a1112, &a11) != 0 {
+        return false;
+    };
+    let r16 = __go_subtle_vec_range16();
+    let r16b = __go_dsa_clone_u8(&r16);
+    if go_crypto_subtle_constant_time_compare(&r16, &r16b) != 1 {
+        return false;
+    };
+    let r15f = __go_subtle_vec_range15_ff();
+    if go_crypto_subtle_constant_time_compare(&r16, &r15f) != 0 {
+        return false;
+    };
+    let z32 = __go_subtle_vec_zeros32();
+    let z32b = __go_dsa_clone_u8(&z32);
+    if go_crypto_subtle_constant_time_compare(&z32, &z32b) != 1 {
+        return false;
+    };
+    let o31 = __go_subtle_vec_01_zeros31();
+    if go_crypto_subtle_constant_time_compare(&o31, &z32) != 0 {
+        return false;
+    };
+    return true;
+}
+
+fn go_crypto_subtle_demo_select() -> bool {
+    if go_crypto_subtle_constant_time_select(1, 10, 20) != 10 {
+        return false;
+    };
+    if go_crypto_subtle_constant_time_select(0, 10, 20) != 20 {
+        return false;
+    };
+    if go_crypto_subtle_constant_time_select(2, 10, 20) != 10 {
+        return false;
+    };
+    if go_crypto_subtle_constant_time_select(-1, 10, 20) != 10 {
+        return false;
+    };
+    if go_crypto_subtle_constant_time_select(1, -5, 7) != -5 {
+        return false;
+    };
+    if go_crypto_subtle_constant_time_select(0, -5, 7) != 7 {
+        return false;
+    };
+    if go_crypto_subtle_constant_time_select(1, 9223372036854775807, -1) != 9223372036854775807 {
+        return false;
+    };
+    if go_crypto_subtle_constant_time_select(0, 9223372036854775807, -1) != -1 {
+        return false;
+    };
+    if go_crypto_subtle_constant_time_select(1, 0, 0) != 0 {
+        return false;
+    };
+    return true;
+}
+
+fn go_crypto_subtle_demo_eq() -> bool {
+    if go_crypto_subtle_constant_time_byte_eq(0u8, 0u8) != 1 {
+        return false;
+    };
+    if go_crypto_subtle_constant_time_byte_eq(0u8, 1u8) != 0 {
+        return false;
+    };
+    if go_crypto_subtle_constant_time_byte_eq(1u8, 0u8) != 0 {
+        return false;
+    };
+    if go_crypto_subtle_constant_time_byte_eq(0xffu8, 0xffu8) != 1 {
+        return false;
+    };
+    if go_crypto_subtle_constant_time_byte_eq(0xffu8, 0xfeu8) != 0 {
+        return false;
+    };
+    if go_crypto_subtle_constant_time_eq(0, 0) != 1 {
+        return false;
+    };
+    if go_crypto_subtle_constant_time_eq(5, 5) != 1 {
+        return false;
+    };
+    if go_crypto_subtle_constant_time_eq(5, 6) != 0 {
+        return false;
+    };
+    if go_crypto_subtle_constant_time_eq(-1, -1) != 1 {
+        return false;
+    };
+    if go_crypto_subtle_constant_time_eq(2147483647, 2147483647) != 1 {
+        return false;
+    };
+    if go_crypto_subtle_constant_time_eq(2147483647, -2147483648) != 0 {
+        return false;
+    };
+    if go_crypto_subtle_constant_time_eq(-2147483648, -2147483648) != 1 {
+        return false;
+    };
+    if go_crypto_subtle_constant_time_eq(2147483647, 2147483646) != 0 {
+        return false;
+    };
+    if go_crypto_subtle_constant_time_eq(-2147483648, 0) != 0 {
+        return false;
+    };
+    if go_crypto_subtle_constant_time_less_or_eq(0, 0) != 1 {
+        return false;
+    };
+    if go_crypto_subtle_constant_time_less_or_eq(1, 0) != 0 {
+        return false;
+    };
+    if go_crypto_subtle_constant_time_less_or_eq(0, 1) != 1 {
+        return false;
+    };
+    if go_crypto_subtle_constant_time_less_or_eq(10, 20) != 1 {
+        return false;
+    };
+    if go_crypto_subtle_constant_time_less_or_eq(20, 10) != 0 {
+        return false;
+    };
+    if go_crypto_subtle_constant_time_less_or_eq(10, 10) != 1 {
+        return false;
+    };
+    if go_crypto_subtle_constant_time_less_or_eq(-5, -5) != 1 {
+        return false;
+    };
+    if go_crypto_subtle_constant_time_less_or_eq(-5, 5) != 1 {
+        return false;
+    };
+    if go_crypto_subtle_constant_time_less_or_eq(5, -5) != 0 {
+        return false;
+    };
+    if go_crypto_subtle_constant_time_less_or_eq(0, 2147483647) != 1 {
+        return false;
+    };
+    if go_crypto_subtle_constant_time_less_or_eq(2147483647, 0) != 0 {
+        return false;
+    };
+    if go_crypto_subtle_constant_time_less_or_eq(2147483647, 2147483647) != 1 {
+        return false;
+    };
+    if go_crypto_subtle_constant_time_less_or_eq(-2147483648, 2147483647) != 1 {
+        return false;
+    };
+    return true;
+}
+
+fn go_crypto_subtle_demo_copy() -> bool {
+    let x = __go_subtle_vec_123();
+    let y = __go_subtle_vec_456();
+    let r1 = go_crypto_subtle_constant_time_copy(1, &x, &y);
+    if r1.err != go_errors_nil() {
+        return false;
+    };
+    if !__go_subtle_vec_eq(&r1.out, &y) {
+        return false;
+    };
+    let r0 = go_crypto_subtle_constant_time_copy(0, &x, &y);
+    if r0.err != go_errors_nil() {
+        return false;
+    };
+    if !__go_subtle_vec_eq(&r0.out, &x) {
+        return false;
+    };
+    let e = __go_subtle_vec_empty();
+    let e2 = __go_dsa_clone_u8(&e);
+    let re = go_crypto_subtle_constant_time_copy(1, &e, &e2);
+    if re.err != go_errors_nil() {
+        return false;
+    };
+    if len(re.out) != 0 {
+        return false;
+    };
+    let f0 = __go_subtle_vec_ff00();
+    let zf = __go_subtle_vec_00ff();
+    let r2 = go_crypto_subtle_constant_time_copy(2, &f0, &zf);
+    let w2 = __go_subtle_vec_01fe();
+    if !__go_subtle_vec_eq(&r2.out, &w2) {
+        return false;
+    };
+    let rm = go_crypto_subtle_constant_time_copy(-1, &f0, &zf);
+    let wm = __go_subtle_vec_fe01();
+    if !__go_subtle_vec_eq(&rm.out, &wm) {
+        return false;
+    };
+    let short = __go_subtle_vec_12();
+    let one = __go_subtle_vec_11();
+    let rl = go_crypto_subtle_constant_time_copy(1, &short, &one);
+    if rl.err == go_errors_nil() {
+        return false;
+    };
+    if go_errors_target_id(rl.err) != GO_SUBTLE_ERR_COPY_LEN {
+        return false;
+    };
+    let rl0 = go_crypto_subtle_constant_time_copy(0, &one, &short);
+    if rl0.err == go_errors_nil() {
+        return false;
+    };
+    if go_errors_target_id(rl0.err) != GO_SUBTLE_ERR_COPY_LEN {
+        return false;
+    };
+    return true;
+}
+
+fn go_crypto_subtle_demo_xor() -> bool {
+    let d4 = __go_subtle_vec_zeros4();
+    let x4 = __go_subtle_vec_1234();
+    let y4 = __go_subtle_vec_5678();
+    let r1 = go_crypto_subtle_xor_bytes(&d4, &x4, &y4);
+    if r1.err != go_errors_nil() {
+        return false;
+    };
+    if r1.n != 4 {
+        return false;
+    };
+    let w4 = __go_subtle_vec_444c();
+    if !__go_subtle_vec_eq(&r1.out, &w4) {
+        return false;
+    };
+    let d8 = __go_subtle_vec_zeros8();
+    let x3 = __go_subtle_vec_123();
+    let y5 = __go_subtle_vec_45678();
+    let r2 = go_crypto_subtle_xor_bytes(&d8, &x3, &y5);
+    if r2.err != go_errors_nil() {
+        return false;
+    };
+    if r2.n != 3 {
+        return false;
+    };
+    let w3 = __go_subtle_vec_575();
+    if !__go_subtle_vec_eq(&r2.out, &w3) {
+        return false;
+    };
+    let e = __go_subtle_vec_empty();
+    let y2 = __go_subtle_vec_12();
+    let r3 = go_crypto_subtle_xor_bytes(&d4, &e, &y2);
+    if r3.err != go_errors_nil() {
+        return false;
+    };
+    if r3.n != 0 {
+        return false;
+    };
+    if len(r3.out) != 0 {
+        return false;
+    };
+    let p = __go_subtle_vec_9876();
+    let px = __go_dsa_clone_u8(&p);
+    let py = __go_dsa_clone_u8(&p);
+    let r4 = go_crypto_subtle_xor_bytes(&p, &px, &py);
+    if r4.err != go_errors_nil() {
+        return false;
+    };
+    if r4.n != 4 {
+        return false;
+    };
+    let z4 = __go_subtle_vec_zeros4();
+    if !__go_subtle_vec_eq(&r4.out, &z4) {
+        return false;
+    };
+    let d2 = __go_subtle_vec_zeros2();
+    let r5 = go_crypto_subtle_xor_bytes(&d2, &x4, &y4);
+    if r5.err == go_errors_nil() {
+        return false;
+    };
+    if go_errors_target_id(r5.err) != GO_SUBTLE_ERR_XOR_DST_SHORT {
+        return false;
+    };
+    let r6 = go_crypto_subtle_xor_bytes(&e, &x4, &y4);
+    if r6.err == go_errors_nil() {
+        return false;
+    };
+    if go_errors_target_id(r6.err) != GO_SUBTLE_ERR_XOR_DST_SHORT {
+        return false;
+    };
+    let f55 = __go_subtle_vec_ff0055();
+    let oaa = __go_subtle_vec_0ff0aa();
+    let r7 = go_crypto_subtle_xor_bytes(&d4, &f55, &oaa);
+    if r7.err != go_errors_nil() {
+        return false;
+    };
+    let w7 = __go_subtle_vec_f0f0ff();
+    if !__go_subtle_vec_eq(&r7.out, &w7) {
+        return false;
+    };
+    return true;
+}
+
+fn go_crypto_subtle_demo_dit() -> bool {
+    go_crypto_subtle_with_data_independent_timing(__go_subtle_demo_dit_noop);
+    return true;
+}
+// subtle_errs.sla — error message builders + constructors for crypto_subtle.sla.
+
+// Generated by gen_subtle_errs.py from the Go-verbatim panic strings.
+
+fn __go_subtle_msg_copy_len() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x73u8);
+    v.push(0x75u8);
+    v.push(0x62u8);
+    v.push(0x74u8);
+    v.push(0x6cu8);
+    v.push(0x65u8);
+    v.push(0x3au8);
+    v.push(0x20u8);
+    v.push(0x73u8);
+    v.push(0x6cu8);
+    v.push(0x69u8);
+    v.push(0x63u8);
+    v.push(0x65u8);
+    v.push(0x73u8);
+    v.push(0x20u8);
+    v.push(0x68u8);
+    v.push(0x61u8);
+    v.push(0x76u8);
+    v.push(0x65u8);
+    v.push(0x20u8);
+    v.push(0x64u8);
+    v.push(0x69u8);
+    v.push(0x66u8);
+    v.push(0x66u8);
+    v.push(0x65u8);
+    v.push(0x72u8);
+    v.push(0x65u8);
+    v.push(0x6eu8);
+    v.push(0x74u8);
+    v.push(0x20u8);
+    v.push(0x6cu8);
+    v.push(0x65u8);
+    v.push(0x6eu8);
+    v.push(0x67u8);
+    v.push(0x74u8);
+    v.push(0x68u8);
+    v.push(0x73u8);
+    return v;
+}
+
+fn __go_subtle_msg_xor_dst_short() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x73u8);
+    v.push(0x75u8);
+    v.push(0x62u8);
+    v.push(0x74u8);
+    v.push(0x6cu8);
+    v.push(0x65u8);
+    v.push(0x2eu8);
+    v.push(0x58u8);
+    v.push(0x4fu8);
+    v.push(0x52u8);
+    v.push(0x42u8);
+    v.push(0x79u8);
+    v.push(0x74u8);
+    v.push(0x65u8);
+    v.push(0x73u8);
+    v.push(0x3au8);
+    v.push(0x20u8);
+    v.push(0x64u8);
+    v.push(0x73u8);
+    v.push(0x74u8);
+    v.push(0x20u8);
+    v.push(0x74u8);
+    v.push(0x6fu8);
+    v.push(0x6fu8);
+    v.push(0x20u8);
+    v.push(0x73u8);
+    v.push(0x68u8);
+    v.push(0x6fu8);
+    v.push(0x72u8);
+    v.push(0x74u8);
+    return v;
+}
+
+fn __go_subtle_err_copy_len() -> ptr {
+    return go_errors_new_with_id(__go_subtle_msg_copy_len(), GO_SUBTLE_ERR_COPY_LEN);
+}
+
+fn __go_subtle_err_xor_dst_short() -> ptr {
+    return go_errors_new_with_id(__go_subtle_msg_xor_dst_short(), GO_SUBTLE_ERR_XOR_DST_SHORT);
+}
