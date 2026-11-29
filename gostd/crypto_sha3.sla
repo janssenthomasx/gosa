@@ -1,0 +1,8314 @@
+// crypto_sha3.sla — Go crypto/sha3 (FIPS 202, SP 800-185), task 170 wave 2, splice 59.
+// Oracle: Go 1.27.2 crypto/sha3 — sha3.go (thin wrapper over
+// crypto/internal/fips140/sha3) + fips140/sha3.go (Digest sponge),
+// fips140/keccakf.go (Keccak-f1600), fips140/shake.go (SHAKE/cSHAKE),
+// fips140/hashes.go (constructors), mirrored under
+// wave2-oracle/crypto_sha3/ and sha-verified identical to the box Go
+// tree (/usr/local/go/src/crypto/sha3/ and
+// /usr/local/go/src/crypto/internal/fips140/sha3/, box 25027) on
+// 2026-11-29. The pure-Python first-principles Keccak in sha3_model.py
+// reproduces every Go vector (MODEL-ALL-OK, 450 checks) and the Go
+// mimic (gosha3-mimic_test.go) ran on the box and passed (95 SHA3-/
+// SHAKE-/KECCAK-/CSHAKE- lines); model vs mimic XCHECK-ALL-OK, 81 checks.
+//
+// The Keccak-f1600 here is the textbook 24-round theta/rho/pi/chi/iota
+// on 25 u64 lanes (little-endian loads), NOT Go's unrolled 4-rounds-
+// at-a-time keccakF1600Generic — same permutation, verified byte-equal
+// against Go on every vector. NOT is taken as 0xffffffffffffffffu64 ^ x
+// (the hpke Chi trick — there is no bitwise NOT anywhere in the file,
+// not even in comments). Rotations guard s == 0 (lane (0,0) has offset
+// 0; a shift by 64 is out of range).
+//
+// Shape: one sponge struct (200-byte state a, n, rate, dsbyte,
+// output_len, state 0 absorbing / 1 squeezing, init for cSHAKE) with a
+// real Keccak permutation, mirroring Go's Digest struct; SHAKE and
+// cSHAKE share the same struct (Go's SHAKE wraps Digest + initBlock).
+// Write absorbs whole rate blocks; Sum works on a clone, so it does not
+// disturb the state (Go's Sum clones too). SHA-3-224/256/384/512, legacy
+// Keccak-256/512, SHAKE128/256 and cSHAKE128/256 are all real.
+// MarshalBinary / UnmarshalBinary are ported exactly (magic "sha\x08"
+// SHA-3, "sha\x09" SHAKE, "sha\x0a" cSHAKE, "sha\x0b" Keccak; 4-byte
+// magic, 1-byte rate, 200-byte state, 1-byte n, 1-byte direction — 207
+// bytes, plus initBlock for SHAKE — verified against Go's MarshalBinary
+// output). Unmarshal derives output_len from (dsbyte, rate), since Go
+// does not store it in the blob.
+//
+// Deliberate deviations, stated plainly:
+// - Go panics on Write after Read ("sha3: Write after Read") and on Sum
+//   after Read; the corpus returns error 900354 instead (SLA has no
+//   panic primitive on this path). Demos assert the error id.
+// - FIPS-only-mode gates are not ported (build-time switches, no SLA
+//   equivalent).
+// - New() constructors return GosSha3 directly, not a Result: Go's New
+//   never errors (the only error paths are UnmarshalBinary and the
+//   write-after-read case above).
+// - Clone is a corpus-added helper (Go has no public Clone on the SHA-3
+//   digest; the public clone path in Go is Marshal/Unmarshal, which the
+//   demos also exercise).
+// - Go's SHAKE has no Size() method (only BlockSize); the corpus size()
+//   returns output_len (32 for SHAKE128, 64 for SHAKE256), which is the
+//   default output length of Go's SHAKE.Sum.
+// - Go's Write chunks large writes at 64 KiB (maxAsmSize, an assembly
+//   preemption artifact): the corpus processes rate-sized blocks in a
+//   plain loop, which is the same observable behaviour.
+// - No test doubles in the hash path: the permutation, the sponge, the
+//   padding, the streaming state, all four fixed variants, both legacy
+//   Keccak variants, SHAKE, cSHAKE and Marshal/Unmarshal are all real.
+//
+// Codes claimed (collision-checked against the staging dir + wave2):
+// panics LIVE: none. Reserved: 77604-77607.
+// Error target ids LIVE: 900351 (bad magic), 900352 (bad size),
+// 900353 (bad function), 900354 (write after read). Reserved: 900355.
+const GO_SHA3_ERR_BAD_MAGIC: i64 = 900351;
+const GO_SHA3_ERR_BAD_SIZE: i64 = 900352;
+const GO_SHA3_ERR_BAD_FUNC: i64 = 900353;
+const GO_SHA3_ERR_WRITE_AFTER_READ: i64 = 900354;
+const GO_SHA3_SIZE224: i64 = 28;
+const GO_SHA3_SIZE256: i64 = 32;
+const GO_SHA3_SIZE384: i64 = 48;
+const GO_SHA3_SIZE512: i64 = 64;
+
+struct GosSha3 {
+    a: Vec<u8>,
+    n: i64,
+    rate: i64,
+    dsbyte: i64,
+    output_len: i64,
+    state: i64,
+    init: Vec<u8>,
+    err: ptr,
+}
+
+struct GosSha3Result {
+    sha3: GosSha3,
+    err: ptr,
+}
+
+struct GosSha3BytesResult {
+    out: Vec<u8>,
+    err: ptr,
+}
+
+fn __go_sha3_rotl64(x: u64, s: i64) -> u64 {
+    if s == 0 {
+        return x;
+    };
+    return (x << (s as u64)) | (x >> ((64 - s) as u64));
+}
+
+fn __go_sha3_rc_table() -> Vec<u64> {
+    let rc = Vec::new();
+    rc.push(0x0000000000000001u64);
+    rc.push(0x0000000000008082u64);
+    rc.push(0x800000000000808au64);
+    rc.push(0x8000000080008000u64);
+    rc.push(0x000000000000808bu64);
+    rc.push(0x0000000080000001u64);
+    rc.push(0x8000000080008081u64);
+    rc.push(0x8000000000008009u64);
+    rc.push(0x000000000000008au64);
+    rc.push(0x0000000000000088u64);
+    rc.push(0x0000000080008009u64);
+    rc.push(0x000000008000000au64);
+    rc.push(0x000000008000808bu64);
+    rc.push(0x800000000000008bu64);
+    rc.push(0x8000000000008089u64);
+    rc.push(0x8000000000008003u64);
+    rc.push(0x8000000000008002u64);
+    rc.push(0x8000000000000080u64);
+    rc.push(0x000000000000800au64);
+    rc.push(0x800000008000000au64);
+    rc.push(0x8000000080008081u64);
+    rc.push(0x8000000000008080u64);
+    rc.push(0x0000000080000001u64);
+    rc.push(0x8000000080008008u64);
+    return rc;
+}
+
+fn __go_sha3_rot_table() -> Vec<u64> {
+    let r = Vec::new();
+    r.push(0u64);
+    r.push(1u64);
+    r.push(62u64);
+    r.push(28u64);
+    r.push(27u64);
+    r.push(36u64);
+    r.push(44u64);
+    r.push(6u64);
+    r.push(55u64);
+    r.push(20u64);
+    r.push(3u64);
+    r.push(10u64);
+    r.push(43u64);
+    r.push(25u64);
+    r.push(39u64);
+    r.push(41u64);
+    r.push(45u64);
+    r.push(15u64);
+    r.push(21u64);
+    r.push(8u64);
+    r.push(18u64);
+    r.push(2u64);
+    r.push(61u64);
+    r.push(56u64);
+    r.push(14u64);
+    return r;
+}
+
+fn __go_sha3_zero200() -> Vec<u8> {
+    let v = Vec::new();
+    let i = 0;
+    while i < 200 {
+        v.push(0u8);
+        i = i + 1;
+    }
+    return v;
+}
+
+fn __go_sha3_keccak(a: &Vec<u8>) -> Vec<u8> {
+    let lanes = Vec::new();
+    let i = 0;
+    while i < 25 {
+        let b0 = a[i * 8] as u64;
+        let b1 = a[i * 8 + 1] as u64;
+        let b2 = a[i * 8 + 2] as u64;
+        let b3 = a[i * 8 + 3] as u64;
+        let b4 = a[i * 8 + 4] as u64;
+        let b5 = a[i * 8 + 5] as u64;
+        let b6 = a[i * 8 + 6] as u64;
+        let b7 = a[i * 8 + 7] as u64;
+        lanes.push(b0 | (b1 << 8u64) | (b2 << 16u64) | (b3 << 24u64) | (b4 << 32u64) | (b5 << 40u64) | (b6 << 48u64) | (b7 << 56u64));
+        i = i + 1;
+    }
+    let rc = __go_sha3_rc_table();
+    let rot = __go_sha3_rot_table();
+    let round = 0;
+    while round < 24 {
+        let c = Vec::new();
+        let cx = 0;
+        while cx < 5 {
+            c.push(lanes[cx] ^ lanes[cx + 5] ^ lanes[cx + 10] ^ lanes[cx + 15] ^ lanes[cx + 20]);
+            cx = cx + 1;
+        }
+        let d = Vec::new();
+        let dx = 0;
+        while dx < 5 {
+            let cnext = c[(dx + 1) % 5];
+            let dval = c[(dx + 4) % 5] ^ __go_sha3_rotl64(cnext, 1);
+            d.push(dval);
+            dx = dx + 1;
+        }
+        let tx = 0;
+        while tx < 5 {
+            let ty = 0;
+            while ty < 5 {
+                lanes[tx + 5 * ty] = lanes[tx + 5 * ty] ^ d[tx];
+                ty = ty + 1;
+            }
+            tx = tx + 1;
+        }
+        let b = Vec::new();
+        let bi = 0;
+        while bi < 25 {
+            b.push(0u64);
+            bi = bi + 1;
+        }
+        let px = 0;
+        while px < 5 {
+            let py = 0;
+            while py < 5 {
+                let src = px + 5 * py;
+                let dst = py + 5 * ((2 * px + 3 * py) % 5);
+                b[dst] = __go_sha3_rotl64(lanes[src], rot[src]);
+                py = py + 1;
+            }
+            px = px + 1;
+        }
+        let hx = 0;
+        while hx < 5 {
+            let hy = 0;
+            while hy < 5 {
+                let v0 = b[hx + 5 * hy];
+                let v1 = b[(hx + 1) % 5 + 5 * hy];
+                let v2 = b[(hx + 2) % 5 + 5 * hy];
+                lanes[hx + 5 * hy] = v0 ^ ((0xffffffffffffffffu64 ^ v1) & v2);
+                hy = hy + 1;
+            }
+            hx = hx + 1;
+        }
+        lanes[0] = lanes[0] ^ rc[round];
+        round = round + 1;
+    }
+    let out = Vec::new();
+    let j = 0;
+    while j < 25 {
+        let v = lanes[j];
+        out.push((v & 0xffu64) as u8);
+        out.push(((v >> 8u64) & 0xffu64) as u8);
+        out.push(((v >> 16u64) & 0xffu64) as u8);
+        out.push(((v >> 24u64) & 0xffu64) as u8);
+        out.push(((v >> 32u64) & 0xffu64) as u8);
+        out.push(((v >> 40u64) & 0xffu64) as u8);
+        out.push(((v >> 48u64) & 0xffu64) as u8);
+        out.push(((v >> 56u64) & 0xffu64) as u8);
+        j = j + 1;
+    }
+    return out;
+}
+
+fn __go_sha3_permute(h: &GosSha3) -> void {
+    let old = __go_dsa_clone_u8(&h.a);
+    let newa = __go_sha3_keccak(&old);
+    h.a = newa;
+    h.n = 0;
+}
+
+fn __go_sha3_pad_and_permute(h: &GosSha3) -> void {
+    let a = __go_dsa_clone_u8(&h.a);
+    a[h.n] = ((a[h.n] as u64) ^ (h.dsbyte as u64)) as u8;
+    let last = h.rate - 1;
+    a[last] = ((a[last] as u64) ^ 0x80u64) as u8;
+    h.a = a;
+    __go_sha3_permute(h);
+    h.state = 1;
+}
+
+fn __go_sha3_squeeze(h: &GosSha3, n: i64) -> GosSha3BytesResult {
+    if h.state == 0 {
+        __go_sha3_pad_and_permute(h);
+    };
+    let out = Vec::new();
+    let got = 0;
+    while got < n {
+        if h.n == h.rate {
+            __go_sha3_permute(h);
+        };
+        let a = __go_dsa_clone_u8(&h.a);
+        let avail = h.rate - h.n;
+        let want = n - got;
+        let take = avail;
+        if want < take {
+            take = want;
+        };
+        let i = 0;
+        while i < take {
+            out.push(a[h.n + i]);
+            i = i + 1;
+        }
+        h.n = h.n + take;
+        got = got + take;
+    }
+    return GosSha3BytesResult { out: out, err: go_errors_nil() };
+}
+
+fn __go_sha3_left_encode(x: u64) -> Vec<u8> {
+    let n = 1;
+    if x >= 256u64 {
+        n = 2;
+    };
+    if x >= 65536u64 {
+        n = 3;
+    };
+    if x >= 16777216u64 {
+        n = 4;
+    };
+    if x >= 4294967296u64 {
+        n = 5;
+    };
+    if x >= 1099511627776u64 {
+        n = 6;
+    };
+    if x >= 281474976710656u64 {
+        n = 7;
+    };
+    if x >= 72057594037927936u64 {
+        n = 8;
+    };
+    let v = Vec::new();
+    v.push(n as u8);
+    let i = n - 1;
+    while i >= 0 {
+        v.push(((x >> ((i * 8) as u64)) & 0xffu64) as u8);
+        i = i - 1;
+    }
+    return v;
+}
+
+fn __go_sha3_cshake_init(n: &Vec<u8>, s: &Vec<u8>) -> Vec<u8> {
+    let ln = __go_sha3_left_encode((len(n) * 8) as u64);
+    let ls = __go_sha3_left_encode((len(s) * 8) as u64);
+    let out = Vec::new();
+    let i = 0;
+    while i < len(ln) {
+        out.push(ln[i]);
+        i = i + 1;
+    }
+    let j = 0;
+    while j < len(n) {
+        out.push(n[j]);
+        j = j + 1;
+    }
+    let k = 0;
+    while k < len(ls) {
+        out.push(ls[k]);
+        k = k + 1;
+    }
+    let m = 0;
+    while m < len(s) {
+        out.push(s[m]);
+        m = m + 1;
+    }
+    return out;
+}
+
+fn __go_sha3_bytepad(rate: i64, init: &Vec<u8>) -> Vec<u8> {
+    let enc = __go_sha3_left_encode(rate as u64);
+    let total = len(enc) + len(init);
+    let padlen = rate - (total % rate);
+    let out = Vec::new();
+    let k = 0;
+    while k < len(enc) {
+        out.push(enc[k]);
+        k = k + 1;
+    }
+    let i = 0;
+    while i < len(init) {
+        out.push(init[i]);
+        i = i + 1;
+    }
+    if padlen < rate {
+        let j = 0;
+        while j < padlen {
+            out.push(0u8);
+            j = j + 1;
+        }
+    };
+    return out;
+}
+
+fn __go_sha3_output_len(dsbyte: i64, rate: i64) -> i64 {
+    if dsbyte == 6 {
+        if rate == 144 {
+            return 28;
+        };
+        if rate == 136 {
+            return 32;
+        };
+        if rate == 104 {
+            return 48;
+        };
+        if rate == 72 {
+            return 64;
+        };
+    };
+    if dsbyte == 1 {
+        if rate == 136 {
+            return 32;
+        };
+        if rate == 72 {
+            return 64;
+        };
+    };
+    if dsbyte == 31 {
+        if rate == 168 {
+            return 32;
+        };
+        if rate == 136 {
+            return 64;
+        };
+    };
+    if dsbyte == 4 {
+        if rate == 168 {
+            return 32;
+        };
+        if rate == 136 {
+            return 64;
+        };
+    };
+    return -1;
+}
+
+fn __go_sha3_chunk_byte(b: u8, n: i64) -> Vec<u8> {
+    let v = Vec::new();
+    let i = 0;
+    while i < n {
+        v.push(b);
+        i = i + 1;
+    }
+    return v;
+}
+
+fn __go_sha3_chunk_a(n: i64) -> Vec<u8> {
+    return __go_sha3_chunk_byte(0x61u8, n);
+}
+
+fn __go_sha3_slice(data: &Vec<u8>, from: i64, to: i64) -> Vec<u8> {
+    let v = Vec::new();
+    let i = from;
+    while i < to {
+        v.push(data[i]);
+        i = i + 1;
+    }
+    return v;
+}
+
+fn go_crypto_sha3_new224() -> GosSha3 {
+    return GosSha3 { a: __go_sha3_zero200(), n: 0, rate: 144, dsbyte: 6, output_len: 28, state: 0, init: Vec::new(), err: go_errors_nil() };
+}
+
+fn go_crypto_sha3_new256() -> GosSha3 {
+    return GosSha3 { a: __go_sha3_zero200(), n: 0, rate: 136, dsbyte: 6, output_len: 32, state: 0, init: Vec::new(), err: go_errors_nil() };
+}
+
+fn go_crypto_sha3_new384() -> GosSha3 {
+    return GosSha3 { a: __go_sha3_zero200(), n: 0, rate: 104, dsbyte: 6, output_len: 48, state: 0, init: Vec::new(), err: go_errors_nil() };
+}
+
+fn go_crypto_sha3_new512() -> GosSha3 {
+    return GosSha3 { a: __go_sha3_zero200(), n: 0, rate: 72, dsbyte: 6, output_len: 64, state: 0, init: Vec::new(), err: go_errors_nil() };
+}
+
+fn go_crypto_sha3_new_legacy_keccak256() -> GosSha3 {
+    return GosSha3 { a: __go_sha3_zero200(), n: 0, rate: 136, dsbyte: 1, output_len: 32, state: 0, init: Vec::new(), err: go_errors_nil() };
+}
+
+fn go_crypto_sha3_new_legacy_keccak512() -> GosSha3 {
+    return GosSha3 { a: __go_sha3_zero200(), n: 0, rate: 72, dsbyte: 1, output_len: 64, state: 0, init: Vec::new(), err: go_errors_nil() };
+}
+
+fn go_crypto_sha3_new_shake128() -> GosSha3 {
+    return GosSha3 { a: __go_sha3_zero200(), n: 0, rate: 168, dsbyte: 31, output_len: 32, state: 0, init: Vec::new(), err: go_errors_nil() };
+}
+
+fn go_crypto_sha3_new_shake256() -> GosSha3 {
+    return GosSha3 { a: __go_sha3_zero200(), n: 0, rate: 136, dsbyte: 31, output_len: 64, state: 0, init: Vec::new(), err: go_errors_nil() };
+}
+
+fn go_crypto_sha3_new_cshake128(n: &Vec<u8>, s: &Vec<u8>) -> GosSha3 {
+    if len(n) == 0 && len(s) == 0 {
+        return go_crypto_sha3_new_shake128();
+    };
+    let initb = __go_sha3_cshake_init(n, s);
+    let h = GosSha3 { a: __go_sha3_zero200(), n: 0, rate: 168, dsbyte: 4, output_len: 32, state: 0, init: initb, err: go_errors_nil() };
+    let padded = __go_sha3_bytepad(168, &h.init);
+    let w = go_crypto_sha3_write(&h, &padded);
+    return h;
+}
+
+fn go_crypto_sha3_new_cshake256(n: &Vec<u8>, s: &Vec<u8>) -> GosSha3 {
+    if len(n) == 0 && len(s) == 0 {
+        return go_crypto_sha3_new_shake256();
+    };
+    let initb = __go_sha3_cshake_init(n, s);
+    let h = GosSha3 { a: __go_sha3_zero200(), n: 0, rate: 136, dsbyte: 4, output_len: 64, state: 0, init: initb, err: go_errors_nil() };
+    let padded = __go_sha3_bytepad(136, &h.init);
+    let w = go_crypto_sha3_write(&h, &padded);
+    return h;
+}
+
+fn go_crypto_sha3_write(h: &GosSha3, data: &Vec<u8>) -> ptr {
+    if h.state != 0 {
+        return __go_sha3_err_write_after_read();
+    };
+    let a = __go_dsa_clone_u8(&h.a);
+    let pos = 0;
+    while pos < len(data) {
+        let take = h.rate - h.n;
+        let rem = len(data) - pos;
+        if rem < take {
+            take = rem;
+        };
+        let i = 0;
+        while i < take {
+            a[h.n + i] = ((a[h.n + i] as u64) ^ (data[pos + i] as u64)) as u8;
+            i = i + 1;
+        }
+        h.n = h.n + take;
+        pos = pos + take;
+        if h.n == h.rate {
+            a = __go_sha3_keccak(&a);
+            h.n = 0;
+        };
+    }
+    h.a = a;
+    return go_errors_nil();
+}
+
+fn go_crypto_sha3_sum(h: &GosSha3) -> GosSha3BytesResult {
+    if h.state != 0 {
+        let out = Vec::new();
+        return GosSha3BytesResult { out: out, err: __go_sha3_err_write_after_read() };
+    };
+    let c = go_crypto_sha3_clone(h);
+    return __go_sha3_squeeze(&c, h.output_len);
+}
+
+fn go_crypto_sha3_shake_read(h: &GosSha3, n: i64) -> GosSha3BytesResult {
+    return __go_sha3_squeeze(h, n);
+}
+
+fn go_crypto_sha3_shake_sum(h: &GosSha3) -> GosSha3BytesResult {
+    return go_crypto_sha3_sum(h);
+}
+
+fn go_crypto_sha3_reset(h: &GosSha3) -> void {
+    h.a = __go_sha3_zero200();
+    h.n = 0;
+    h.state = 0;
+    h.err = go_errors_nil();
+    if len(h.init) > 0 {
+        let padded = __go_sha3_bytepad(h.rate, &h.init);
+        let w = go_crypto_sha3_write(h, &padded);
+    };
+}
+
+fn go_crypto_sha3_size(h: &GosSha3) -> i64 {
+    return h.output_len;
+}
+
+fn go_crypto_sha3_block_size(h: &GosSha3) -> i64 {
+    return h.rate;
+}
+
+fn go_crypto_sha3_sum224(data: &Vec<u8>) -> Vec<u8> {
+    let h = go_crypto_sha3_new224();
+    let w = go_crypto_sha3_write(&h, data);
+    if w != go_errors_nil() {
+        let empty = Vec::new();
+        return empty;
+    };
+    let r = go_crypto_sha3_sum(&h);
+    return r.out;
+}
+
+fn go_crypto_sha3_sum256(data: &Vec<u8>) -> Vec<u8> {
+    let h = go_crypto_sha3_new256();
+    let w = go_crypto_sha3_write(&h, data);
+    if w != go_errors_nil() {
+        let empty = Vec::new();
+        return empty;
+    };
+    let r = go_crypto_sha3_sum(&h);
+    return r.out;
+}
+
+fn go_crypto_sha3_sum384(data: &Vec<u8>) -> Vec<u8> {
+    let h = go_crypto_sha3_new384();
+    let w = go_crypto_sha3_write(&h, data);
+    if w != go_errors_nil() {
+        let empty = Vec::new();
+        return empty;
+    };
+    let r = go_crypto_sha3_sum(&h);
+    return r.out;
+}
+
+fn go_crypto_sha3_sum512(data: &Vec<u8>) -> Vec<u8> {
+    let h = go_crypto_sha3_new512();
+    let w = go_crypto_sha3_write(&h, data);
+    if w != go_errors_nil() {
+        let empty = Vec::new();
+        return empty;
+    };
+    let r = go_crypto_sha3_sum(&h);
+    return r.out;
+}
+
+fn go_crypto_sha3_sum_legacy_keccak256(data: &Vec<u8>) -> Vec<u8> {
+    let h = go_crypto_sha3_new_legacy_keccak256();
+    let w = go_crypto_sha3_write(&h, data);
+    if w != go_errors_nil() {
+        let empty = Vec::new();
+        return empty;
+    };
+    let r = go_crypto_sha3_sum(&h);
+    return r.out;
+}
+
+fn go_crypto_sha3_sum_legacy_keccak512(data: &Vec<u8>) -> Vec<u8> {
+    let h = go_crypto_sha3_new_legacy_keccak512();
+    let w = go_crypto_sha3_write(&h, data);
+    if w != go_errors_nil() {
+        let empty = Vec::new();
+        return empty;
+    };
+    let r = go_crypto_sha3_sum(&h);
+    return r.out;
+}
+
+fn go_crypto_sha3_sum_shake128(data: &Vec<u8>, n: i64) -> Vec<u8> {
+    let h = go_crypto_sha3_new_shake128();
+    let w = go_crypto_sha3_write(&h, data);
+    if w != go_errors_nil() {
+        let empty = Vec::new();
+        return empty;
+    };
+    let r = go_crypto_sha3_shake_read(&h, n);
+    return r.out;
+}
+
+fn go_crypto_sha3_sum_shake256(data: &Vec<u8>, n: i64) -> Vec<u8> {
+    let h = go_crypto_sha3_new_shake256();
+    let w = go_crypto_sha3_write(&h, data);
+    if w != go_errors_nil() {
+        let empty = Vec::new();
+        return empty;
+    };
+    let r = go_crypto_sha3_shake_read(&h, n);
+    return r.out;
+}
+
+fn go_crypto_sha3_sum_data(data: &Vec<u8>) -> Vec<u8> {
+    return go_crypto_sha3_sum256(data);
+}
+
+fn go_crypto_sha3_sum224_data(data: &Vec<u8>) -> Vec<u8> {
+    return go_crypto_sha3_sum224(data);
+}
+
+fn go_crypto_sha3_sum384_data(data: &Vec<u8>) -> Vec<u8> {
+    return go_crypto_sha3_sum384(data);
+}
+
+fn go_crypto_sha3_sum512_data(data: &Vec<u8>) -> Vec<u8> {
+    return go_crypto_sha3_sum512(data);
+}
+
+fn go_crypto_sha3_marshal(h: &GosSha3) -> GosSha3BytesResult {
+    let out = Vec::new();
+    let magic = 0x08u8;
+    if h.dsbyte == 31 {
+        magic = 0x09u8;
+    };
+    if h.dsbyte == 4 {
+        magic = 0x0au8;
+    };
+    if h.dsbyte == 1 {
+        magic = 0x0bu8;
+    };
+    out.push(0x73u8);
+    out.push(0x68u8);
+    out.push(0x61u8);
+    out.push(magic);
+    out.push(h.rate as u8);
+    let i = 0;
+    while i < 200 {
+        out.push(h.a[i]);
+        i = i + 1;
+    }
+    out.push(h.n as u8);
+    out.push(h.state as u8);
+    let j = 0;
+    while j < len(h.init) {
+        out.push(h.init[j]);
+        j = j + 1;
+    }
+    return GosSha3BytesResult { out: out, err: go_errors_nil() };
+}
+
+fn go_crypto_sha3_unmarshal(b: &Vec<u8>) -> GosSha3Result {
+    if len(b) < 4 {
+        return GosSha3Result { sha3: go_crypto_sha3_new256(), err: __go_sha3_err_bad_magic() };
+    };
+    if b[0] != 0x73u8 || b[1] != 0x68u8 || b[2] != 0x61u8 || (b[3] != 0x08u8 && b[3] != 0x09u8 && b[3] != 0x0au8 && b[3] != 0x0bu8) {
+        return GosSha3Result { sha3: go_crypto_sha3_new256(), err: __go_sha3_err_bad_magic() };
+    };
+    let dsbyte = 6;
+    if b[3] == 0x09u8 {
+        dsbyte = 31;
+    };
+    if b[3] == 0x0au8 {
+        dsbyte = 4;
+    };
+    if b[3] == 0x0bu8 {
+        dsbyte = 1;
+    };
+    let fixed = true;
+    if dsbyte == 31 || dsbyte == 4 {
+        fixed = false;
+    };
+    if fixed {
+        if len(b) != 207 {
+            return GosSha3Result { sha3: go_crypto_sha3_new256(), err: __go_sha3_err_bad_size() };
+        };
+    } else {
+        if len(b) < 207 {
+            return GosSha3Result { sha3: go_crypto_sha3_new256(), err: __go_sha3_err_bad_size() };
+        };
+    };
+    let rate = b[4] as i64;
+    let output_len = __go_sha3_output_len(dsbyte, rate);
+    if output_len < 0 {
+        return GosSha3Result { sha3: go_crypto_sha3_new256(), err: __go_sha3_err_bad_func() };
+    };
+    let n = b[205] as i64;
+    let state = b[206] as i64;
+    if n > rate {
+        return GosSha3Result { sha3: go_crypto_sha3_new256(), err: __go_sha3_err_bad_size() };
+    };
+    if state != 0 && state != 1 {
+        return GosSha3Result { sha3: go_crypto_sha3_new256(), err: __go_sha3_err_bad_size() };
+    };
+    let a = Vec::new();
+    let i = 0;
+    while i < 200 {
+        a.push(b[5 + i]);
+        i = i + 1;
+    }
+    let init = Vec::new();
+    if !fixed {
+        let j = 207;
+        while j < len(b) {
+            init.push(b[j]);
+            j = j + 1;
+        }
+    };
+    return GosSha3Result { sha3: GosSha3 { a: a, n: n, rate: rate, dsbyte: dsbyte, output_len: output_len, state: state, init: init, err: go_errors_nil() }, err: go_errors_nil() };
+}
+
+fn go_crypto_sha3_clone(h: &GosSha3) -> GosSha3 {
+    return GosSha3 { a: __go_dsa_clone_u8(&h.a), n: h.n, rate: h.rate, dsbyte: h.dsbyte, output_len: h.output_len, state: h.state, init: __go_dsa_clone_u8(&h.init), err: go_errors_nil() };
+}
+
+fn __go_sha3_demo_sum_eq(data: &Vec<u8>, want: &Vec<u8>) -> bool {
+    let got = go_crypto_sha3_sum_data(data);
+    let exp = __go_dsa_clone_u8(want);
+    return go_bytes_equal(got, exp);
+}
+
+fn __go_sha3_demo_sum224_eq(data: &Vec<u8>, want: &Vec<u8>) -> bool {
+    let got = go_crypto_sha3_sum224_data(data);
+    let exp = __go_dsa_clone_u8(want);
+    return go_bytes_equal(got, exp);
+}
+
+fn __go_sha3_demo_sum384_eq(data: &Vec<u8>, want: &Vec<u8>) -> bool {
+    let got = go_crypto_sha3_sum384_data(data);
+    let exp = __go_dsa_clone_u8(want);
+    return go_bytes_equal(got, exp);
+}
+
+fn __go_sha3_demo_sum512_eq(data: &Vec<u8>, want: &Vec<u8>) -> bool {
+    let got = go_crypto_sha3_sum512_data(data);
+    let exp = __go_dsa_clone_u8(want);
+    return go_bytes_equal(got, exp);
+}
+
+fn __go_sha3_demo_keccak256_eq(data: &Vec<u8>, want: &Vec<u8>) -> bool {
+    let got = go_crypto_sha3_sum_legacy_keccak256(data);
+    let exp = __go_dsa_clone_u8(want);
+    return go_bytes_equal(got, exp);
+}
+
+fn __go_sha3_demo_keccak512_eq(data: &Vec<u8>, want: &Vec<u8>) -> bool {
+    let got = go_crypto_sha3_sum_legacy_keccak512(data);
+    let exp = __go_dsa_clone_u8(want);
+    return go_bytes_equal(got, exp);
+}
+
+fn __go_sha3_demo_shake128_eq(data: &Vec<u8>, n: i64, want: &Vec<u8>) -> bool {
+    let got = go_crypto_sha3_sum_shake128(data, n);
+    let exp = __go_dsa_clone_u8(want);
+    return go_bytes_equal(got, exp);
+}
+
+fn __go_sha3_demo_shake256_eq(data: &Vec<u8>, n: i64, want: &Vec<u8>) -> bool {
+    let got = go_crypto_sha3_sum_shake256(data, n);
+    let exp = __go_dsa_clone_u8(want);
+    return go_bytes_equal(got, exp);
+}
+
+fn __go_sha3_demo_stream_eq(h: &GosSha3, want: &Vec<u8>) -> bool {
+    let res = go_crypto_sha3_sum(h);
+    if res.err != go_errors_nil() {
+        return false;
+    };
+    let got = __go_dsa_clone_u8(&res.out);
+    let exp = __go_dsa_clone_u8(want);
+    return go_bytes_equal(got, exp);
+}
+
+fn __go_sha3_demo_shake_read_eq(h: &GosSha3, n: i64, want: &Vec<u8>) -> bool {
+    let res = go_crypto_sha3_shake_read(h, n);
+    if res.err != go_errors_nil() {
+        return false;
+    };
+    let got = __go_dsa_clone_u8(&res.out);
+    let exp = __go_dsa_clone_u8(want);
+    return go_bytes_equal(got, exp);
+}
+
+fn go_crypto_sha3_demo_rfc3() -> bool {
+    let e = __go_sha3_vec_256_rfc_empty_msg();
+    let ed = __go_sha3_vec_256_rfc_empty_digest();
+    if !__go_sha3_demo_sum_eq(&e, &ed) {
+        return false;
+    };
+    let a = __go_sha3_vec_256_rfc_abc_msg();
+    let ad = __go_sha3_vec_256_rfc_abc_digest();
+    if !__go_sha3_demo_sum_eq(&a, &ad) {
+        return false;
+    };
+    let m56 = __go_sha3_vec_256_rfc_56_msg();
+    let d56 = __go_sha3_vec_256_rfc_56_digest();
+    if !__go_sha3_demo_sum_eq(&m56, &d56) {
+        return false;
+    };
+    let fox = __go_sha3_vec_256_fox_msg();
+    let fd = __go_sha3_vec_256_fox_digest();
+    if !__go_sha3_demo_sum_eq(&fox, &fd) {
+        return false;
+    };
+    let mil = __go_sha3_chunk_a(1000000);
+    let md = __go_sha3_vec_256_rfc_million_digest();
+    if !__go_sha3_demo_sum_eq(&mil, &md) {
+        return false;
+    };
+    let e224 = __go_sha3_vec_224_rfc_empty_msg();
+    let ed224 = __go_sha3_vec_224_rfc_empty_digest();
+    if !__go_sha3_demo_sum224_eq(&e224, &ed224) {
+        return false;
+    };
+    let a224 = __go_sha3_vec_224_rfc_abc_msg();
+    let ad224 = __go_sha3_vec_224_rfc_abc_digest();
+    if !__go_sha3_demo_sum224_eq(&a224, &ad224) {
+        return false;
+    };
+    let m224 = __go_sha3_vec_224_rfc_56_msg();
+    let d224 = __go_sha3_vec_224_rfc_56_digest();
+    if !__go_sha3_demo_sum224_eq(&m224, &d224) {
+        return false;
+    };
+    let f224 = __go_sha3_vec_224_fox_msg();
+    let fd224 = __go_sha3_vec_224_fox_digest();
+    if !__go_sha3_demo_sum224_eq(&f224, &fd224) {
+        return false;
+    };
+    let mil224 = __go_sha3_chunk_a(1000000);
+    let md224 = __go_sha3_vec_224_rfc_million_digest();
+    if !__go_sha3_demo_sum224_eq(&mil224, &md224) {
+        return false;
+    };
+    let e384 = __go_sha3_vec_384_rfc_empty_msg();
+    let ed384 = __go_sha3_vec_384_rfc_empty_digest();
+    if !__go_sha3_demo_sum384_eq(&e384, &ed384) {
+        return false;
+    };
+    let a384 = __go_sha3_vec_384_rfc_abc_msg();
+    let ad384 = __go_sha3_vec_384_rfc_abc_digest();
+    if !__go_sha3_demo_sum384_eq(&a384, &ad384) {
+        return false;
+    };
+    let m384 = __go_sha3_vec_384_rfc_56_msg();
+    let d384 = __go_sha3_vec_384_rfc_56_digest();
+    if !__go_sha3_demo_sum384_eq(&m384, &d384) {
+        return false;
+    };
+    let f384 = __go_sha3_vec_384_fox_msg();
+    let fd384 = __go_sha3_vec_384_fox_digest();
+    if !__go_sha3_demo_sum384_eq(&f384, &fd384) {
+        return false;
+    };
+    let mil384 = __go_sha3_chunk_a(1000000);
+    let md384 = __go_sha3_vec_384_rfc_million_digest();
+    if !__go_sha3_demo_sum384_eq(&mil384, &md384) {
+        return false;
+    };
+    let e512 = __go_sha3_vec_512_rfc_empty_msg();
+    let ed512 = __go_sha3_vec_512_rfc_empty_digest();
+    if !__go_sha3_demo_sum512_eq(&e512, &ed512) {
+        return false;
+    };
+    let a512 = __go_sha3_vec_512_rfc_abc_msg();
+    let ad512 = __go_sha3_vec_512_rfc_abc_digest();
+    if !__go_sha3_demo_sum512_eq(&a512, &ad512) {
+        return false;
+    };
+    let m512 = __go_sha3_vec_512_rfc_56_msg();
+    let d512 = __go_sha3_vec_512_rfc_56_digest();
+    if !__go_sha3_demo_sum512_eq(&m512, &d512) {
+        return false;
+    };
+    let f512 = __go_sha3_vec_512_fox_msg();
+    let fd512 = __go_sha3_vec_512_fox_digest();
+    if !__go_sha3_demo_sum512_eq(&f512, &fd512) {
+        return false;
+    };
+    let mil512 = __go_sha3_chunk_a(1000000);
+    let md512 = __go_sha3_vec_512_rfc_million_digest();
+    if !__go_sha3_demo_sum512_eq(&mil512, &md512) {
+        return false;
+    };
+    let ke = __go_sha3_vec_256_rfc_empty_msg();
+    let ked = __go_sha3_vec_keccak256_empty_digest();
+    if !__go_sha3_demo_keccak256_eq(&ke, &ked) {
+        return false;
+    };
+    let ka = __go_sha3_vec_256_rfc_abc_msg();
+    let kad = __go_sha3_vec_keccak256_abc_digest();
+    if !__go_sha3_demo_keccak256_eq(&ka, &kad) {
+        return false;
+    };
+    let ke512 = __go_sha3_vec_512_rfc_empty_msg();
+    let ked512 = __go_sha3_vec_keccak512_empty_digest();
+    if !__go_sha3_demo_keccak512_eq(&ke512, &ked512) {
+        return false;
+    };
+    let ka512 = __go_sha3_vec_512_rfc_abc_msg();
+    let kad512 = __go_sha3_vec_keccak512_abc_digest();
+    if !__go_sha3_demo_keccak512_eq(&ka512, &kad512) {
+        return false;
+    };
+    let kf512 = __go_sha3_vec_512_fox_msg();
+    let kfd512 = __go_sha3_vec_keccak512_fox_digest();
+    if !__go_sha3_demo_keccak512_eq(&kf512, &kfd512) {
+        return false;
+    };
+    return true;
+}
+
+fn go_crypto_sha3_demo_streaming() -> bool {
+    let h = go_crypto_sha3_new256();
+    let a = __go_sha3_vec_256_rfc_abc_msg();
+    let a1 = __go_sha3_slice(&a, 0, 1);
+    let w1 = go_crypto_sha3_write(&h, &a1);
+    if w1 != go_errors_nil() {
+        return false;
+    };
+    let a23 = __go_sha3_slice(&a, 1, 3);
+    let w2 = go_crypto_sha3_write(&h, &a23);
+    if w2 != go_errors_nil() {
+        return false;
+    };
+    let ad = __go_sha3_vec_256_rfc_abc_digest();
+    if !__go_sha3_demo_stream_eq(&h, &ad) {
+        return false;
+    };
+    if !__go_sha3_demo_stream_eq(&h, &ad) {
+        return false;
+    };
+    let def = Vec::new();
+    def.push(0x64u8);
+    def.push(0x65u8);
+    def.push(0x66u8);
+    let w3 = go_crypto_sha3_write(&h, &def);
+    if w3 != go_errors_nil() {
+        return false;
+    };
+    let dd = __go_sha3_vec_abcdef_256_digest();
+    if !__go_sha3_demo_stream_eq(&h, &dd) {
+        return false;
+    };
+    go_crypto_sha3_reset(&h);
+    let ed = __go_sha3_vec_256_rfc_empty_digest();
+    if !__go_sha3_demo_stream_eq(&h, &ed) {
+        return false;
+    };
+    let empty = Vec::new();
+    let w4 = go_crypto_sha3_write(&h, &empty);
+    if w4 != go_errors_nil() {
+        return false;
+    };
+    if !__go_sha3_demo_stream_eq(&h, &ed) {
+        return false;
+    };
+    let h2 = go_crypto_sha3_new256();
+    let x1 = __go_sha3_chunk_byte(0x78u8, 1);
+    let x63 = __go_sha3_chunk_byte(0x78u8, 63);
+    let x36 = __go_sha3_chunk_byte(0x78u8, 36);
+    let w5 = go_crypto_sha3_write(&h2, &x1);
+    if w5 != go_errors_nil() {
+        return false;
+    };
+    let w6 = go_crypto_sha3_write(&h2, &x63);
+    if w6 != go_errors_nil() {
+        return false;
+    };
+    let w7 = go_crypto_sha3_write(&h2, &x36);
+    if w7 != go_errors_nil() {
+        return false;
+    };
+    let xd = __go_sha3_vec_x100_digest();
+    if !__go_sha3_demo_stream_eq(&h2, &xd) {
+        return false;
+    };
+    let h3 = go_crypto_sha3_new224();
+    let w8 = go_crypto_sha3_write(&h3, &a);
+    if w8 != go_errors_nil() {
+        return false;
+    };
+    let w9 = go_crypto_sha3_write(&h3, &def);
+    if w9 != go_errors_nil() {
+        return false;
+    };
+    let dd224 = __go_sha3_vec_abcdef_224_digest();
+    if !__go_sha3_demo_stream_eq(&h3, &dd224) {
+        return false;
+    };
+    let h4 = go_crypto_sha3_new512();
+    let w10 = go_crypto_sha3_write(&h4, &a);
+    if w10 != go_errors_nil() {
+        return false;
+    };
+    let w11 = go_crypto_sha3_write(&h4, &def);
+    if w11 != go_errors_nil() {
+        return false;
+    };
+    let dd512 = __go_sha3_vec_abcdef_512_digest();
+    if !__go_sha3_demo_stream_eq(&h4, &dd512) {
+        return false;
+    };
+    let h5 = go_crypto_sha3_new384();
+    let w12 = go_crypto_sha3_write(&h5, &a);
+    if w12 != go_errors_nil() {
+        return false;
+    };
+    let w13 = go_crypto_sha3_write(&h5, &def);
+    if w13 != go_errors_nil() {
+        return false;
+    };
+    let dd384 = __go_sha3_vec_abcdef_384_digest();
+    if !__go_sha3_demo_stream_eq(&h5, &dd384) {
+        return false;
+    };
+    return true;
+}
+
+fn go_crypto_sha3_demo_boundaries() -> bool {
+    let a135 = __go_sha3_chunk_a(135);
+    let d135 = __go_sha3_vec_len256_135_digest();
+    if !__go_sha3_demo_sum_eq(&a135, &d135) {
+        return false;
+    };
+    let a136 = __go_sha3_chunk_a(136);
+    let d136 = __go_sha3_vec_len256_136_digest();
+    if !__go_sha3_demo_sum_eq(&a136, &d136) {
+        return false;
+    };
+    let a137 = __go_sha3_chunk_a(137);
+    let d137 = __go_sha3_vec_len256_137_digest();
+    if !__go_sha3_demo_sum_eq(&a137, &d137) {
+        return false;
+    };
+    let a271 = __go_sha3_chunk_a(271);
+    let d271 = __go_sha3_vec_len256_271_digest();
+    if !__go_sha3_demo_sum_eq(&a271, &d271) {
+        return false;
+    };
+    let a272 = __go_sha3_chunk_a(272);
+    let d272 = __go_sha3_vec_len256_272_digest();
+    if !__go_sha3_demo_sum_eq(&a272, &d272) {
+        return false;
+    };
+    let a273 = __go_sha3_chunk_a(273);
+    let d273 = __go_sha3_vec_len256_273_digest();
+    if !__go_sha3_demo_sum_eq(&a273, &d273) {
+        return false;
+    };
+    let a55 = __go_sha3_chunk_a(55);
+    let d55 = __go_sha3_vec_len256_55_digest();
+    if !__go_sha3_demo_sum_eq(&a55, &d55) {
+        return false;
+    };
+    let a56 = __go_sha3_chunk_a(56);
+    let d56 = __go_sha3_vec_len256_56_digest();
+    if !__go_sha3_demo_sum_eq(&a56, &d56) {
+        return false;
+    };
+    let a63 = __go_sha3_chunk_a(63);
+    let d63 = __go_sha3_vec_len256_63_digest();
+    if !__go_sha3_demo_sum_eq(&a63, &d63) {
+        return false;
+    };
+    let a64 = __go_sha3_chunk_a(64);
+    let d64 = __go_sha3_vec_len256_64_digest();
+    if !__go_sha3_demo_sum_eq(&a64, &d64) {
+        return false;
+    };
+    let a65 = __go_sha3_chunk_a(65);
+    let d65 = __go_sha3_vec_len256_65_digest();
+    if !__go_sha3_demo_sum_eq(&a65, &d65) {
+        return false;
+    };
+    let a119 = __go_sha3_chunk_a(119);
+    let d119 = __go_sha3_vec_len256_119_digest();
+    if !__go_sha3_demo_sum_eq(&a119, &d119) {
+        return false;
+    };
+    let a120 = __go_sha3_chunk_a(120);
+    let d120 = __go_sha3_vec_len256_120_digest();
+    if !__go_sha3_demo_sum_eq(&a120, &d120) {
+        return false;
+    };
+    let a127 = __go_sha3_chunk_a(127);
+    let d127 = __go_sha3_vec_len256_127_digest();
+    if !__go_sha3_demo_sum_eq(&a127, &d127) {
+        return false;
+    };
+    let a128 = __go_sha3_chunk_a(128);
+    let d128 = __go_sha3_vec_len256_128_digest();
+    if !__go_sha3_demo_sum_eq(&a128, &d128) {
+        return false;
+    };
+    let b71 = __go_sha3_chunk_a(71);
+    let e71 = __go_sha3_vec_len512_71_digest();
+    if !__go_sha3_demo_sum512_eq(&b71, &e71) {
+        return false;
+    };
+    let b72 = __go_sha3_chunk_a(72);
+    let e72 = __go_sha3_vec_len512_72_digest();
+    if !__go_sha3_demo_sum512_eq(&b72, &e72) {
+        return false;
+    };
+    let b73 = __go_sha3_chunk_a(73);
+    let e73 = __go_sha3_vec_len512_73_digest();
+    if !__go_sha3_demo_sum512_eq(&b73, &e73) {
+        return false;
+    };
+    let b143 = __go_sha3_chunk_a(143);
+    let e143 = __go_sha3_vec_len512_143_digest();
+    if !__go_sha3_demo_sum512_eq(&b143, &e143) {
+        return false;
+    };
+    let b144 = __go_sha3_chunk_a(144);
+    let e144 = __go_sha3_vec_len512_144_digest();
+    if !__go_sha3_demo_sum512_eq(&b144, &e144) {
+        return false;
+    };
+    let b145 = __go_sha3_chunk_a(145);
+    let e145 = __go_sha3_vec_len512_145_digest();
+    if !__go_sha3_demo_sum512_eq(&b145, &e145) {
+        return false;
+    };
+    let c143 = __go_sha3_chunk_a(143);
+    let f143 = __go_sha3_vec_len224_143_digest();
+    if !__go_sha3_demo_sum224_eq(&c143, &f143) {
+        return false;
+    };
+    let c144 = __go_sha3_chunk_a(144);
+    let f144 = __go_sha3_vec_len224_144_digest();
+    if !__go_sha3_demo_sum224_eq(&c144, &f144) {
+        return false;
+    };
+    let c145 = __go_sha3_chunk_a(145);
+    let f145 = __go_sha3_vec_len224_145_digest();
+    if !__go_sha3_demo_sum224_eq(&c145, &f145) {
+        return false;
+    };
+    let g103 = __go_sha3_chunk_a(103);
+    let h103 = __go_sha3_vec_len384_103_digest();
+    if !__go_sha3_demo_sum384_eq(&g103, &h103) {
+        return false;
+    };
+    let g104 = __go_sha3_chunk_a(104);
+    let h104 = __go_sha3_vec_len384_104_digest();
+    if !__go_sha3_demo_sum384_eq(&g104, &h104) {
+        return false;
+    };
+    let g105 = __go_sha3_chunk_a(105);
+    let h105 = __go_sha3_vec_len384_105_digest();
+    if !__go_sha3_demo_sum384_eq(&g105, &h105) {
+        return false;
+    };
+    return true;
+}
+
+fn go_crypto_sha3_demo_marshal() -> bool {
+    let h = go_crypto_sha3_new256();
+    let abc = __go_sha3_vec_256_rfc_abc_msg();
+    let w1 = go_crypto_sha3_write(&h, &abc);
+    if w1 != go_errors_nil() {
+        return false;
+    };
+    let m = go_crypto_sha3_marshal(&h);
+    if m.err != go_errors_nil() {
+        return false;
+    };
+    let want = __go_sha3_vec_marshal_abc();
+    let g1 = __go_dsa_clone_u8(&m.out);
+    let e1 = __go_dsa_clone_u8(&want);
+    if !go_bytes_equal(g1, e1) {
+        return false;
+    };
+    let u = go_crypto_sha3_unmarshal(&want);
+    if u.err != go_errors_nil() {
+        return false;
+    };
+    let def = Vec::new();
+    def.push(0x64u8);
+    def.push(0x65u8);
+    def.push(0x66u8);
+    let w2 = go_crypto_sha3_write(&u.sha3, &def);
+    if w2 != go_errors_nil() {
+        return false;
+    };
+    let d6 = __go_sha3_vec_abcdef_256_digest();
+    if !__go_sha3_demo_stream_eq(&u.sha3, &d6) {
+        return false;
+    };
+    let abcdef = __go_dsa_clone_u8(&abc);
+    abcdef.push(0x64u8);
+    abcdef.push(0x65u8);
+    abcdef.push(0x66u8);
+    if !__go_sha3_demo_sum_eq(&abcdef, &d6) {
+        return false;
+    };
+    let hf = go_crypto_sha3_new256();
+    let mf = go_crypto_sha3_marshal(&hf);
+    if mf.err != go_errors_nil() {
+        return false;
+    };
+    let wantf = __go_sha3_vec_marshal_fresh();
+    let g2 = __go_dsa_clone_u8(&mf.out);
+    let e2 = __go_dsa_clone_u8(&wantf);
+    if !go_bytes_equal(g2, e2) {
+        return false;
+    };
+    let h224 = go_crypto_sha3_new224();
+    let w3 = go_crypto_sha3_write(&h224, &abc);
+    if w3 != go_errors_nil() {
+        return false;
+    };
+    let m224 = go_crypto_sha3_marshal(&h224);
+    if m224.err != go_errors_nil() {
+        return false;
+    };
+    let want224 = __go_sha3_vec_marshal224_fresh();
+    let h224f = go_crypto_sha3_new224();
+    let mf224 = go_crypto_sha3_marshal(&h224f);
+    if mf224.err != go_errors_nil() {
+        return false;
+    };
+    let g3 = __go_dsa_clone_u8(&mf224.out);
+    let e3 = __go_dsa_clone_u8(&want224);
+    if !go_bytes_equal(g3, e3) {
+        return false;
+    };
+    let u224 = go_crypto_sha3_unmarshal(&want224);
+    if u224.err != go_errors_nil() {
+        return false;
+    };
+    if u224.sha3.output_len != 28 {
+        return false;
+    };
+    if u224.sha3.rate != 144 {
+        return false;
+    };
+    let hs = go_crypto_sha3_new_shake128();
+    let ms = go_crypto_sha3_marshal(&hs);
+    if ms.err != go_errors_nil() {
+        return false;
+    };
+    let wants = __go_sha3_vec_marshal_shake128_fresh();
+    let g4 = __go_dsa_clone_u8(&ms.out);
+    let e4 = __go_dsa_clone_u8(&wants);
+    if !go_bytes_equal(g4, e4) {
+        return false;
+    };
+    let us = go_crypto_sha3_unmarshal(&wants);
+    if us.err != go_errors_nil() {
+        return false;
+    };
+    if us.sha3.dsbyte != 31 {
+        return false;
+    };
+    let hk = go_crypto_sha3_new_legacy_keccak256();
+    let mk = go_crypto_sha3_marshal(&hk);
+    if mk.err != go_errors_nil() {
+        return false;
+    };
+    let wantk = __go_sha3_vec_marshal_keccak256_fresh();
+    let g5 = __go_dsa_clone_u8(&mk.out);
+    let e5 = __go_dsa_clone_u8(&wantk);
+    if !go_bytes_equal(g5, e5) {
+        return false;
+    };
+    let ncs = __go_sha3_vec_cshake_n();
+    let scs = __go_sha3_vec_cshake_s();
+    let hc = go_crypto_sha3_new_cshake128(&ncs, &scs);
+    let mc = go_crypto_sha3_marshal(&hc);
+    if mc.err != go_errors_nil() {
+        return false;
+    };
+    let wantc = __go_sha3_vec_marshal_cshake128_fresh();
+    let g6 = __go_dsa_clone_u8(&mc.out);
+    let e6 = __go_dsa_clone_u8(&wantc);
+    if !go_bytes_equal(g6, e6) {
+        return false;
+    };
+    let uc = go_crypto_sha3_unmarshal(&wantc);
+    if uc.err != go_errors_nil() {
+        return false;
+    };
+    if uc.sha3.dsbyte != 4 {
+        return false;
+    };
+    if len(uc.sha3.init) == 0 {
+        return false;
+    };
+    go_crypto_sha3_reset(&uc.sha3);
+    let w5 = go_crypto_sha3_write(&uc.sha3, &abc);
+    if w5 != go_errors_nil() {
+        return false;
+    };
+    let cc32 = __go_sha3_vec_cshake128_test_custom_abc_32();
+    if !__go_sha3_demo_shake_read_eq(&uc.sha3, 32, &cc32) {
+        return false;
+    };
+    let c1 = go_crypto_sha3_clone(&h);
+    let c2 = go_crypto_sha3_clone(&h);
+    let c3 = go_crypto_sha3_clone(&h);
+    let w6 = go_crypto_sha3_write(&c1, &def);
+    if w6 != go_errors_nil() {
+        return false;
+    };
+    let w7 = go_crypto_sha3_write(&c2, &def);
+    if w7 != go_errors_nil() {
+        return false;
+    };
+    if !__go_sha3_demo_stream_eq(&c1, &d6) {
+        return false;
+    };
+    if !__go_sha3_demo_stream_eq(&c2, &d6) {
+        return false;
+    };
+    let xyz = Vec::new();
+    xyz.push(0x78u8);
+    xyz.push(0x79u8);
+    xyz.push(0x7au8);
+    let w8 = go_crypto_sha3_write(&c3, &xyz);
+    if w8 != go_errors_nil() {
+        return false;
+    };
+    let hxyz = go_crypto_sha3_new256();
+    let w9 = go_crypto_sha3_write(&hxyz, &abc);
+    if w9 != go_errors_nil() {
+        return false;
+    };
+    let w10 = go_crypto_sha3_write(&hxyz, &xyz);
+    if w10 != go_errors_nil() {
+        return false;
+    };
+    let sxyz = go_crypto_sha3_sum(&hxyz);
+    if sxyz.err != go_errors_nil() {
+        return false;
+    };
+    if !__go_sha3_demo_stream_eq(&c3, &sxyz.out) {
+        return false;
+    };
+    return true;
+}
+
+fn go_crypto_sha3_demo_errors() -> bool {
+    let bad = __go_sha3_vec_badmagic();
+    let r1 = go_crypto_sha3_unmarshal(&bad);
+    if r1.err == go_errors_nil() {
+        return false;
+    };
+    if go_errors_target_id(r1.err) != GO_SHA3_ERR_BAD_MAGIC {
+        return false;
+    };
+    let bad4 = __go_sha3_vec_badmagic4();
+    let r5 = go_crypto_sha3_unmarshal(&bad4);
+    if r5.err == go_errors_nil() {
+        return false;
+    };
+    if go_errors_target_id(r5.err) != GO_SHA3_ERR_BAD_MAGIC {
+        return false;
+    };
+    let magic = __go_sha3_vec_magic();
+    let r2 = go_crypto_sha3_unmarshal(&magic);
+    if r2.err == go_errors_nil() {
+        return false;
+    };
+    if go_errors_target_id(r2.err) != GO_SHA3_ERR_BAD_MAGIC {
+        return false;
+    };
+    let full = __go_sha3_vec_marshal_abc();
+    let trunc = __go_sha3_slice(&full, 0, 24);
+    let r3 = go_crypto_sha3_unmarshal(&trunc);
+    if r3.err == go_errors_nil() {
+        return false;
+    };
+    if go_errors_target_id(r3.err) != GO_SHA3_ERR_BAD_SIZE {
+        return false;
+    };
+    let short = Vec::new();
+    short.push(0x73u8);
+    short.push(0x68u8);
+    let r4 = go_crypto_sha3_unmarshal(&short);
+    if r4.err == go_errors_nil() {
+        return false;
+    };
+    if go_errors_target_id(r4.err) != GO_SHA3_ERR_BAD_MAGIC {
+        return false;
+    };
+    let badf = __go_sha3_vec_badfunc();
+    let r6 = go_crypto_sha3_unmarshal(&badf);
+    if r6.err == go_errors_nil() {
+        return false;
+    };
+    if go_errors_target_id(r6.err) != GO_SHA3_ERR_BAD_FUNC {
+        return false;
+    };
+    let badn = __go_sha3_vec_badn();
+    let r7 = go_crypto_sha3_unmarshal(&badn);
+    if r7.err == go_errors_nil() {
+        return false;
+    };
+    if go_errors_target_id(r7.err) != GO_SHA3_ERR_BAD_SIZE {
+        return false;
+    };
+    let bads = __go_sha3_vec_badstate();
+    let r8 = go_crypto_sha3_unmarshal(&bads);
+    if r8.err == go_errors_nil() {
+        return false;
+    };
+    if go_errors_target_id(r8.err) != GO_SHA3_ERR_BAD_SIZE {
+        return false;
+    };
+    let h256 = go_crypto_sha3_new256();
+    if go_crypto_sha3_size(&h256) != 32 {
+        return false;
+    };
+    if go_crypto_sha3_block_size(&h256) != 136 {
+        return false;
+    };
+    let h224 = go_crypto_sha3_new224();
+    if go_crypto_sha3_size(&h224) != 28 {
+        return false;
+    };
+    if go_crypto_sha3_block_size(&h224) != 144 {
+        return false;
+    };
+    let h384 = go_crypto_sha3_new384();
+    if go_crypto_sha3_size(&h384) != 48 {
+        return false;
+    };
+    if go_crypto_sha3_block_size(&h384) != 104 {
+        return false;
+    };
+    let h512 = go_crypto_sha3_new512();
+    if go_crypto_sha3_size(&h512) != 64 {
+        return false;
+    };
+    if go_crypto_sha3_block_size(&h512) != 72 {
+        return false;
+    };
+    let hs128 = go_crypto_sha3_new_shake128();
+    if go_crypto_sha3_block_size(&hs128) != 168 {
+        return false;
+    };
+    let hs256 = go_crypto_sha3_new_shake256();
+    if go_crypto_sha3_block_size(&hs256) != 136 {
+        return false;
+    };
+    return true;
+}
+
+fn go_crypto_sha3_demo_shake() -> bool {
+    let e = __go_sha3_vec_256_rfc_empty_msg();
+    let e32 = __go_sha3_vec_shake128_empty_32();
+    if !__go_sha3_demo_shake128_eq(&e, 32, &e32) {
+        return false;
+    };
+    let e64 = __go_sha3_vec_shake128_empty_64();
+    if !__go_sha3_demo_shake128_eq(&e, 64, &e64) {
+        return false;
+    };
+    let a = __go_sha3_vec_256_rfc_abc_msg();
+    let a32 = __go_sha3_vec_shake128_abc_32();
+    if !__go_sha3_demo_shake128_eq(&a, 32, &a32) {
+        return false;
+    };
+    let a64 = __go_sha3_vec_shake128_abc_64();
+    if !__go_sha3_demo_shake128_eq(&a, 64, &a64) {
+        return false;
+    };
+    let a100 = __go_sha3_vec_shake128_abc_100();
+    if !__go_sha3_demo_shake128_eq(&a, 100, &a100) {
+        return false;
+    };
+    let b32 = __go_sha3_vec_shake256_abc_32();
+    if !__go_sha3_demo_shake256_eq(&a, 32, &b32) {
+        return false;
+    };
+    let b64 = __go_sha3_vec_shake256_abc_64();
+    if !__go_sha3_demo_shake256_eq(&a, 64, &b64) {
+        return false;
+    };
+    let b100 = __go_sha3_vec_shake256_abc_100();
+    if !__go_sha3_demo_shake256_eq(&a, 100, &b100) {
+        return false;
+    };
+    let fox = __go_sha3_vec_256_fox_msg();
+    let f64 = __go_sha3_vec_shake256_fox_64();
+    if !__go_sha3_demo_shake256_eq(&fox, 64, &f64) {
+        return false;
+    };
+    let h = go_crypto_sha3_new_shake128();
+    let ab = __go_sha3_slice(&a, 0, 2);
+    let w1 = go_crypto_sha3_write(&h, &ab);
+    if w1 != go_errors_nil() {
+        return false;
+    };
+    let c1 = __go_sha3_slice(&a, 2, 3);
+    let w2 = go_crypto_sha3_write(&h, &c1);
+    if w2 != go_errors_nil() {
+        return false;
+    };
+    let r1 = __go_sha3_vec_shake128_stream_read1();
+    if !__go_sha3_demo_shake_read_eq(&h, 16, &r1) {
+        return false;
+    };
+    let r2 = __go_sha3_vec_shake128_stream_read2();
+    if !__go_sha3_demo_shake_read_eq(&h, 16, &r2) {
+        return false;
+    };
+    let w3 = go_crypto_sha3_write(&h, &ab);
+    if w3 == go_errors_nil() {
+        return false;
+    };
+    if go_errors_target_id(w3) != GO_SHA3_ERR_WRITE_AFTER_READ {
+        return false;
+    };
+    let s3 = go_crypto_sha3_sum(&h);
+    if s3.err == go_errors_nil() {
+        return false;
+    };
+    if go_errors_target_id(s3.err) != GO_SHA3_ERR_WRITE_AFTER_READ {
+        return false;
+    };
+    let h256 = go_crypto_sha3_new_shake256();
+    let w4 = go_crypto_sha3_write(&h256, &a);
+    if w4 != go_errors_nil() {
+        return false;
+    };
+    let g64 = __go_sha3_vec_shake256_read64();
+    if !__go_sha3_demo_shake_read_eq(&h256, 64, &g64) {
+        return false;
+    };
+    let ga = __go_sha3_vec_shake256_read_after();
+    if !__go_sha3_demo_shake_read_eq(&h256, 32, &ga) {
+        return false;
+    };
+    go_crypto_sha3_reset(&h256);
+    let w5 = go_crypto_sha3_write(&h256, &a);
+    if w5 != go_errors_nil() {
+        return false;
+    };
+    if !__go_sha3_demo_shake_read_eq(&h256, 64, &g64) {
+        return false;
+    };
+    let ncs = __go_sha3_vec_cshake_n();
+    let scs = __go_sha3_vec_cshake_s();
+    let hc = go_crypto_sha3_new_cshake128(&ncs, &scs);
+    let w6 = go_crypto_sha3_write(&hc, &a);
+    if w6 != go_errors_nil() {
+        return false;
+    };
+    let cc32 = __go_sha3_vec_cshake128_abc_32();
+    if !__go_sha3_demo_shake_read_eq(&hc, 32, &cc32) {
+        return false;
+    };
+    let n256 = __go_sha3_vec_cshake256_n();
+    let s256 = __go_sha3_vec_cshake256_s();
+    let hc256 = go_crypto_sha3_new_cshake256(&n256, &s256);
+    let w7 = go_crypto_sha3_write(&hc256, &a);
+    if w7 != go_errors_nil() {
+        return false;
+    };
+    let cc64 = __go_sha3_vec_cshake256_abc_64();
+    if !__go_sha3_demo_shake_read_eq(&hc256, 64, &cc64) {
+        return false;
+    };
+    let empty = Vec::new();
+    let empty2 = __go_dsa_clone_u8(&empty);
+    let he = go_crypto_sha3_new_cshake128(&empty, &empty2);
+    let w8 = go_crypto_sha3_write(&he, &a);
+    if w8 != go_errors_nil() {
+        return false;
+    };
+    let ce32 = __go_sha3_vec_cshake128_emptyns_abc_32();
+    if !__go_sha3_demo_shake_read_eq(&he, 32, &ce32) {
+        return false;
+    };
+    return true;
+}
+// sha3_errs.sla — error message builders for crypto_sha3.sla.
+// Generated by gen_sha3_errs.py; the pushed bytes are
+// decoded back and asserted equal to Go's exact strings
+// (gosha3-mimic.out SHA3-ERR-BADMAGIC / SHA3-ERR-BADSIZE /
+// SHA3-ERR-BADFUNC / SHAKE-PANIC-WRITE-AFTER-READ).
+
+fn __go_sha3_msg_bad_magic() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x73u8);
+    v.push(0x68u8);
+    v.push(0x61u8);
+    v.push(0x33u8);
+    v.push(0x3au8);
+    v.push(0x20u8);
+    v.push(0x69u8);
+    v.push(0x6eu8);
+    v.push(0x76u8);
+    v.push(0x61u8);
+    v.push(0x6cu8);
+    v.push(0x69u8);
+    v.push(0x64u8);
+    v.push(0x20u8);
+    v.push(0x68u8);
+    v.push(0x61u8);
+    v.push(0x73u8);
+    v.push(0x68u8);
+    v.push(0x20u8);
+    v.push(0x73u8);
+    v.push(0x74u8);
+    v.push(0x61u8);
+    v.push(0x74u8);
+    v.push(0x65u8);
+    v.push(0x20u8);
+    v.push(0x69u8);
+    v.push(0x64u8);
+    v.push(0x65u8);
+    v.push(0x6eu8);
+    v.push(0x74u8);
+    v.push(0x69u8);
+    v.push(0x66u8);
+    v.push(0x69u8);
+    v.push(0x65u8);
+    v.push(0x72u8);
+    return v;
+}
+
+fn __go_sha3_msg_bad_size() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x73u8);
+    v.push(0x68u8);
+    v.push(0x61u8);
+    v.push(0x33u8);
+    v.push(0x3au8);
+    v.push(0x20u8);
+    v.push(0x69u8);
+    v.push(0x6eu8);
+    v.push(0x76u8);
+    v.push(0x61u8);
+    v.push(0x6cu8);
+    v.push(0x69u8);
+    v.push(0x64u8);
+    v.push(0x20u8);
+    v.push(0x68u8);
+    v.push(0x61u8);
+    v.push(0x73u8);
+    v.push(0x68u8);
+    v.push(0x20u8);
+    v.push(0x73u8);
+    v.push(0x74u8);
+    v.push(0x61u8);
+    v.push(0x74u8);
+    v.push(0x65u8);
+    return v;
+}
+
+fn __go_sha3_msg_bad_func() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x73u8);
+    v.push(0x68u8);
+    v.push(0x61u8);
+    v.push(0x33u8);
+    v.push(0x3au8);
+    v.push(0x20u8);
+    v.push(0x69u8);
+    v.push(0x6eu8);
+    v.push(0x76u8);
+    v.push(0x61u8);
+    v.push(0x6cu8);
+    v.push(0x69u8);
+    v.push(0x64u8);
+    v.push(0x20u8);
+    v.push(0x68u8);
+    v.push(0x61u8);
+    v.push(0x73u8);
+    v.push(0x68u8);
+    v.push(0x20u8);
+    v.push(0x73u8);
+    v.push(0x74u8);
+    v.push(0x61u8);
+    v.push(0x74u8);
+    v.push(0x65u8);
+    v.push(0x20u8);
+    v.push(0x66u8);
+    v.push(0x75u8);
+    v.push(0x6eu8);
+    v.push(0x63u8);
+    v.push(0x74u8);
+    v.push(0x69u8);
+    v.push(0x6fu8);
+    v.push(0x6eu8);
+    return v;
+}
+
+fn __go_sha3_msg_write_after_read() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x73u8);
+    v.push(0x68u8);
+    v.push(0x61u8);
+    v.push(0x33u8);
+    v.push(0x3au8);
+    v.push(0x20u8);
+    v.push(0x57u8);
+    v.push(0x72u8);
+    v.push(0x69u8);
+    v.push(0x74u8);
+    v.push(0x65u8);
+    v.push(0x20u8);
+    v.push(0x61u8);
+    v.push(0x66u8);
+    v.push(0x74u8);
+    v.push(0x65u8);
+    v.push(0x72u8);
+    v.push(0x20u8);
+    v.push(0x52u8);
+    v.push(0x65u8);
+    v.push(0x61u8);
+    v.push(0x64u8);
+    return v;
+}
+
+fn __go_sha3_err_bad_magic() -> ptr {
+    return go_errors_new_with_id(__go_sha3_msg_bad_magic(), GO_SHA3_ERR_BAD_MAGIC);
+}
+
+fn __go_sha3_err_bad_size() -> ptr {
+    return go_errors_new_with_id(__go_sha3_msg_bad_size(), GO_SHA3_ERR_BAD_SIZE);
+}
+
+fn __go_sha3_err_bad_func() -> ptr {
+    return go_errors_new_with_id(__go_sha3_msg_bad_func(), GO_SHA3_ERR_BAD_FUNC);
+}
+
+fn __go_sha3_err_write_after_read() -> ptr {
+    return go_errors_new_with_id(__go_sha3_msg_write_after_read(), GO_SHA3_ERR_WRITE_AFTER_READ);
+}
+// sha3_vecs.sla — demo vector leaf fns for crypto_sha3.sla.
+// Generated by gen_sha3_vecs.py from gosha3-mimic.out (Go 1.27.2
+// crypto/sha3 oracle) and cross-checked against hashlib.sha3_* /
+// hashlib.shake_* and the first-principles pure-Python Keccak in
+// sha3_model.py.
+// MODEL-ALL-OK: see sha3_model.py output. XCHECK-ALL-OK 81 checks.
+
+fn __go_sha3_vec_224_rfc_empty_msg() -> Vec<u8> {
+    let v = Vec::new();
+    return v;
+}
+
+fn __go_sha3_vec_224_rfc_empty_digest() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x6bu8);
+    v.push(0x4eu8);
+    v.push(0x03u8);
+    v.push(0x42u8);
+    v.push(0x36u8);
+    v.push(0x67u8);
+    v.push(0xdbu8);
+    v.push(0xb7u8);
+    v.push(0x3bu8);
+    v.push(0x6eu8);
+    v.push(0x15u8);
+    v.push(0x45u8);
+    v.push(0x4fu8);
+    v.push(0x0eu8);
+    v.push(0xb1u8);
+    v.push(0xabu8);
+    v.push(0xd4u8);
+    v.push(0x59u8);
+    v.push(0x7fu8);
+    v.push(0x9au8);
+    v.push(0x1bu8);
+    v.push(0x07u8);
+    v.push(0x8eu8);
+    v.push(0x3fu8);
+    v.push(0x5bu8);
+    v.push(0x5au8);
+    v.push(0x6bu8);
+    v.push(0xc7u8);
+    return v;
+}
+
+fn __go_sha3_vec_224_rfc_abc_msg() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x61u8);
+    v.push(0x62u8);
+    v.push(0x63u8);
+    return v;
+}
+
+fn __go_sha3_vec_224_rfc_abc_digest() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0xe6u8);
+    v.push(0x42u8);
+    v.push(0x82u8);
+    v.push(0x4cu8);
+    v.push(0x3fu8);
+    v.push(0x8cu8);
+    v.push(0xf2u8);
+    v.push(0x4au8);
+    v.push(0xd0u8);
+    v.push(0x92u8);
+    v.push(0x34u8);
+    v.push(0xeeu8);
+    v.push(0x7du8);
+    v.push(0x3cu8);
+    v.push(0x76u8);
+    v.push(0x6fu8);
+    v.push(0xc9u8);
+    v.push(0xa3u8);
+    v.push(0xa5u8);
+    v.push(0x16u8);
+    v.push(0x8du8);
+    v.push(0x0cu8);
+    v.push(0x94u8);
+    v.push(0xadu8);
+    v.push(0x73u8);
+    v.push(0xb4u8);
+    v.push(0x6fu8);
+    v.push(0xdfu8);
+    return v;
+}
+
+fn __go_sha3_vec_224_rfc_56_msg() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x61u8);
+    v.push(0x62u8);
+    v.push(0x63u8);
+    v.push(0x64u8);
+    v.push(0x62u8);
+    v.push(0x63u8);
+    v.push(0x64u8);
+    v.push(0x65u8);
+    v.push(0x63u8);
+    v.push(0x64u8);
+    v.push(0x65u8);
+    v.push(0x66u8);
+    v.push(0x64u8);
+    v.push(0x65u8);
+    v.push(0x66u8);
+    v.push(0x67u8);
+    v.push(0x65u8);
+    v.push(0x66u8);
+    v.push(0x67u8);
+    v.push(0x68u8);
+    v.push(0x66u8);
+    v.push(0x67u8);
+    v.push(0x68u8);
+    v.push(0x69u8);
+    v.push(0x67u8);
+    v.push(0x68u8);
+    v.push(0x69u8);
+    v.push(0x6au8);
+    v.push(0x68u8);
+    v.push(0x69u8);
+    v.push(0x6au8);
+    v.push(0x6bu8);
+    v.push(0x69u8);
+    v.push(0x6au8);
+    v.push(0x6bu8);
+    v.push(0x6cu8);
+    v.push(0x6au8);
+    v.push(0x6bu8);
+    v.push(0x6cu8);
+    v.push(0x6du8);
+    v.push(0x6bu8);
+    v.push(0x6cu8);
+    v.push(0x6du8);
+    v.push(0x6eu8);
+    v.push(0x6cu8);
+    v.push(0x6du8);
+    v.push(0x6eu8);
+    v.push(0x6fu8);
+    v.push(0x6du8);
+    v.push(0x6eu8);
+    v.push(0x6fu8);
+    v.push(0x70u8);
+    v.push(0x6eu8);
+    v.push(0x6fu8);
+    v.push(0x70u8);
+    v.push(0x71u8);
+    return v;
+}
+
+fn __go_sha3_vec_224_rfc_56_digest() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x8au8);
+    v.push(0x24u8);
+    v.push(0x10u8);
+    v.push(0x8bu8);
+    v.push(0x15u8);
+    v.push(0x4au8);
+    v.push(0xdau8);
+    v.push(0x21u8);
+    v.push(0xc9u8);
+    v.push(0xfdu8);
+    v.push(0x55u8);
+    v.push(0x74u8);
+    v.push(0x49u8);
+    v.push(0x44u8);
+    v.push(0x79u8);
+    v.push(0xbau8);
+    v.push(0x5cu8);
+    v.push(0x7eu8);
+    v.push(0x7au8);
+    v.push(0xb7u8);
+    v.push(0x6eu8);
+    v.push(0xf2u8);
+    v.push(0x64u8);
+    v.push(0xeau8);
+    v.push(0xd0u8);
+    v.push(0xfcu8);
+    v.push(0xceu8);
+    v.push(0x33u8);
+    return v;
+}
+
+fn __go_sha3_vec_224_rfc_million_digest() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0xd6u8);
+    v.push(0x93u8);
+    v.push(0x35u8);
+    v.push(0xb9u8);
+    v.push(0x33u8);
+    v.push(0x25u8);
+    v.push(0x19u8);
+    v.push(0x2eu8);
+    v.push(0x51u8);
+    v.push(0x6au8);
+    v.push(0x91u8);
+    v.push(0x2eu8);
+    v.push(0x6du8);
+    v.push(0x19u8);
+    v.push(0xa1u8);
+    v.push(0x5cu8);
+    v.push(0xb5u8);
+    v.push(0x1cu8);
+    v.push(0x6eu8);
+    v.push(0xd5u8);
+    v.push(0xc1u8);
+    v.push(0x52u8);
+    v.push(0x43u8);
+    v.push(0xe7u8);
+    v.push(0xa7u8);
+    v.push(0xfdu8);
+    v.push(0x65u8);
+    v.push(0x3cu8);
+    return v;
+}
+
+fn __go_sha3_vec_224_fox_msg() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x54u8);
+    v.push(0x68u8);
+    v.push(0x65u8);
+    v.push(0x20u8);
+    v.push(0x71u8);
+    v.push(0x75u8);
+    v.push(0x69u8);
+    v.push(0x63u8);
+    v.push(0x6bu8);
+    v.push(0x20u8);
+    v.push(0x62u8);
+    v.push(0x72u8);
+    v.push(0x6fu8);
+    v.push(0x77u8);
+    v.push(0x6eu8);
+    v.push(0x20u8);
+    v.push(0x66u8);
+    v.push(0x6fu8);
+    v.push(0x78u8);
+    v.push(0x20u8);
+    v.push(0x6au8);
+    v.push(0x75u8);
+    v.push(0x6du8);
+    v.push(0x70u8);
+    v.push(0x73u8);
+    v.push(0x20u8);
+    v.push(0x6fu8);
+    v.push(0x76u8);
+    v.push(0x65u8);
+    v.push(0x72u8);
+    v.push(0x20u8);
+    v.push(0x74u8);
+    v.push(0x68u8);
+    v.push(0x65u8);
+    v.push(0x20u8);
+    v.push(0x6cu8);
+    v.push(0x61u8);
+    v.push(0x7au8);
+    v.push(0x79u8);
+    v.push(0x20u8);
+    v.push(0x64u8);
+    v.push(0x6fu8);
+    v.push(0x67u8);
+    return v;
+}
+
+fn __go_sha3_vec_224_fox_digest() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0xd1u8);
+    v.push(0x5du8);
+    v.push(0xadu8);
+    v.push(0xceu8);
+    v.push(0xaau8);
+    v.push(0x4du8);
+    v.push(0x5du8);
+    v.push(0x7bu8);
+    v.push(0xb3u8);
+    v.push(0xb4u8);
+    v.push(0x8fu8);
+    v.push(0x44u8);
+    v.push(0x64u8);
+    v.push(0x21u8);
+    v.push(0xd5u8);
+    v.push(0x42u8);
+    v.push(0xe0u8);
+    v.push(0x8au8);
+    v.push(0xd8u8);
+    v.push(0x88u8);
+    v.push(0x73u8);
+    v.push(0x05u8);
+    v.push(0xe2u8);
+    v.push(0x8du8);
+    v.push(0x58u8);
+    v.push(0x33u8);
+    v.push(0x57u8);
+    v.push(0x95u8);
+    return v;
+}
+
+fn __go_sha3_vec_256_rfc_empty_msg() -> Vec<u8> {
+    let v = Vec::new();
+    return v;
+}
+
+fn __go_sha3_vec_256_rfc_empty_digest() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0xa7u8);
+    v.push(0xffu8);
+    v.push(0xc6u8);
+    v.push(0xf8u8);
+    v.push(0xbfu8);
+    v.push(0x1eu8);
+    v.push(0xd7u8);
+    v.push(0x66u8);
+    v.push(0x51u8);
+    v.push(0xc1u8);
+    v.push(0x47u8);
+    v.push(0x56u8);
+    v.push(0xa0u8);
+    v.push(0x61u8);
+    v.push(0xd6u8);
+    v.push(0x62u8);
+    v.push(0xf5u8);
+    v.push(0x80u8);
+    v.push(0xffu8);
+    v.push(0x4du8);
+    v.push(0xe4u8);
+    v.push(0x3bu8);
+    v.push(0x49u8);
+    v.push(0xfau8);
+    v.push(0x82u8);
+    v.push(0xd8u8);
+    v.push(0x0au8);
+    v.push(0x4bu8);
+    v.push(0x80u8);
+    v.push(0xf8u8);
+    v.push(0x43u8);
+    v.push(0x4au8);
+    return v;
+}
+
+fn __go_sha3_vec_256_rfc_abc_msg() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x61u8);
+    v.push(0x62u8);
+    v.push(0x63u8);
+    return v;
+}
+
+fn __go_sha3_vec_256_rfc_abc_digest() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x3au8);
+    v.push(0x98u8);
+    v.push(0x5du8);
+    v.push(0xa7u8);
+    v.push(0x4fu8);
+    v.push(0xe2u8);
+    v.push(0x25u8);
+    v.push(0xb2u8);
+    v.push(0x04u8);
+    v.push(0x5cu8);
+    v.push(0x17u8);
+    v.push(0x2du8);
+    v.push(0x6bu8);
+    v.push(0xd3u8);
+    v.push(0x90u8);
+    v.push(0xbdu8);
+    v.push(0x85u8);
+    v.push(0x5fu8);
+    v.push(0x08u8);
+    v.push(0x6eu8);
+    v.push(0x3eu8);
+    v.push(0x9du8);
+    v.push(0x52u8);
+    v.push(0x5bu8);
+    v.push(0x46u8);
+    v.push(0xbfu8);
+    v.push(0xe2u8);
+    v.push(0x45u8);
+    v.push(0x11u8);
+    v.push(0x43u8);
+    v.push(0x15u8);
+    v.push(0x32u8);
+    return v;
+}
+
+fn __go_sha3_vec_256_rfc_56_msg() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x61u8);
+    v.push(0x62u8);
+    v.push(0x63u8);
+    v.push(0x64u8);
+    v.push(0x62u8);
+    v.push(0x63u8);
+    v.push(0x64u8);
+    v.push(0x65u8);
+    v.push(0x63u8);
+    v.push(0x64u8);
+    v.push(0x65u8);
+    v.push(0x66u8);
+    v.push(0x64u8);
+    v.push(0x65u8);
+    v.push(0x66u8);
+    v.push(0x67u8);
+    v.push(0x65u8);
+    v.push(0x66u8);
+    v.push(0x67u8);
+    v.push(0x68u8);
+    v.push(0x66u8);
+    v.push(0x67u8);
+    v.push(0x68u8);
+    v.push(0x69u8);
+    v.push(0x67u8);
+    v.push(0x68u8);
+    v.push(0x69u8);
+    v.push(0x6au8);
+    v.push(0x68u8);
+    v.push(0x69u8);
+    v.push(0x6au8);
+    v.push(0x6bu8);
+    v.push(0x69u8);
+    v.push(0x6au8);
+    v.push(0x6bu8);
+    v.push(0x6cu8);
+    v.push(0x6au8);
+    v.push(0x6bu8);
+    v.push(0x6cu8);
+    v.push(0x6du8);
+    v.push(0x6bu8);
+    v.push(0x6cu8);
+    v.push(0x6du8);
+    v.push(0x6eu8);
+    v.push(0x6cu8);
+    v.push(0x6du8);
+    v.push(0x6eu8);
+    v.push(0x6fu8);
+    v.push(0x6du8);
+    v.push(0x6eu8);
+    v.push(0x6fu8);
+    v.push(0x70u8);
+    v.push(0x6eu8);
+    v.push(0x6fu8);
+    v.push(0x70u8);
+    v.push(0x71u8);
+    return v;
+}
+
+fn __go_sha3_vec_256_rfc_56_digest() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x41u8);
+    v.push(0xc0u8);
+    v.push(0xdbu8);
+    v.push(0xa2u8);
+    v.push(0xa9u8);
+    v.push(0xd6u8);
+    v.push(0x24u8);
+    v.push(0x08u8);
+    v.push(0x49u8);
+    v.push(0x10u8);
+    v.push(0x03u8);
+    v.push(0x76u8);
+    v.push(0xa8u8);
+    v.push(0x23u8);
+    v.push(0x5eu8);
+    v.push(0x2cu8);
+    v.push(0x82u8);
+    v.push(0xe1u8);
+    v.push(0xb9u8);
+    v.push(0x99u8);
+    v.push(0x8au8);
+    v.push(0x99u8);
+    v.push(0x9eu8);
+    v.push(0x21u8);
+    v.push(0xdbu8);
+    v.push(0x32u8);
+    v.push(0xddu8);
+    v.push(0x97u8);
+    v.push(0x49u8);
+    v.push(0x6du8);
+    v.push(0x33u8);
+    v.push(0x76u8);
+    return v;
+}
+
+fn __go_sha3_vec_256_rfc_million_digest() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x5cu8);
+    v.push(0x88u8);
+    v.push(0x75u8);
+    v.push(0xaeu8);
+    v.push(0x47u8);
+    v.push(0x4au8);
+    v.push(0x36u8);
+    v.push(0x34u8);
+    v.push(0xbau8);
+    v.push(0x4fu8);
+    v.push(0xd5u8);
+    v.push(0x5eu8);
+    v.push(0xc8u8);
+    v.push(0x5bu8);
+    v.push(0xffu8);
+    v.push(0xd6u8);
+    v.push(0x61u8);
+    v.push(0xf3u8);
+    v.push(0x2au8);
+    v.push(0xcau8);
+    v.push(0x75u8);
+    v.push(0xc6u8);
+    v.push(0xd6u8);
+    v.push(0x99u8);
+    v.push(0xd0u8);
+    v.push(0xcdu8);
+    v.push(0xcbu8);
+    v.push(0x6cu8);
+    v.push(0x11u8);
+    v.push(0x58u8);
+    v.push(0x91u8);
+    v.push(0xc1u8);
+    return v;
+}
+
+fn __go_sha3_vec_256_fox_msg() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x54u8);
+    v.push(0x68u8);
+    v.push(0x65u8);
+    v.push(0x20u8);
+    v.push(0x71u8);
+    v.push(0x75u8);
+    v.push(0x69u8);
+    v.push(0x63u8);
+    v.push(0x6bu8);
+    v.push(0x20u8);
+    v.push(0x62u8);
+    v.push(0x72u8);
+    v.push(0x6fu8);
+    v.push(0x77u8);
+    v.push(0x6eu8);
+    v.push(0x20u8);
+    v.push(0x66u8);
+    v.push(0x6fu8);
+    v.push(0x78u8);
+    v.push(0x20u8);
+    v.push(0x6au8);
+    v.push(0x75u8);
+    v.push(0x6du8);
+    v.push(0x70u8);
+    v.push(0x73u8);
+    v.push(0x20u8);
+    v.push(0x6fu8);
+    v.push(0x76u8);
+    v.push(0x65u8);
+    v.push(0x72u8);
+    v.push(0x20u8);
+    v.push(0x74u8);
+    v.push(0x68u8);
+    v.push(0x65u8);
+    v.push(0x20u8);
+    v.push(0x6cu8);
+    v.push(0x61u8);
+    v.push(0x7au8);
+    v.push(0x79u8);
+    v.push(0x20u8);
+    v.push(0x64u8);
+    v.push(0x6fu8);
+    v.push(0x67u8);
+    return v;
+}
+
+fn __go_sha3_vec_256_fox_digest() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x69u8);
+    v.push(0x07u8);
+    v.push(0x0du8);
+    v.push(0xdau8);
+    v.push(0x01u8);
+    v.push(0x97u8);
+    v.push(0x5cu8);
+    v.push(0x8cu8);
+    v.push(0x12u8);
+    v.push(0x0cu8);
+    v.push(0x3au8);
+    v.push(0xadu8);
+    v.push(0xa1u8);
+    v.push(0xb2u8);
+    v.push(0x82u8);
+    v.push(0x39u8);
+    v.push(0x4eu8);
+    v.push(0x7fu8);
+    v.push(0x03u8);
+    v.push(0x2fu8);
+    v.push(0xa9u8);
+    v.push(0xcfu8);
+    v.push(0x32u8);
+    v.push(0xf4u8);
+    v.push(0xcbu8);
+    v.push(0x22u8);
+    v.push(0x59u8);
+    v.push(0xa0u8);
+    v.push(0x89u8);
+    v.push(0x7du8);
+    v.push(0xfcu8);
+    v.push(0x04u8);
+    return v;
+}
+
+fn __go_sha3_vec_384_rfc_empty_msg() -> Vec<u8> {
+    let v = Vec::new();
+    return v;
+}
+
+fn __go_sha3_vec_384_rfc_empty_digest() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x0cu8);
+    v.push(0x63u8);
+    v.push(0xa7u8);
+    v.push(0x5bu8);
+    v.push(0x84u8);
+    v.push(0x5eu8);
+    v.push(0x4fu8);
+    v.push(0x7du8);
+    v.push(0x01u8);
+    v.push(0x10u8);
+    v.push(0x7du8);
+    v.push(0x85u8);
+    v.push(0x2eu8);
+    v.push(0x4cu8);
+    v.push(0x24u8);
+    v.push(0x85u8);
+    v.push(0xc5u8);
+    v.push(0x1au8);
+    v.push(0x50u8);
+    v.push(0xaau8);
+    v.push(0xaau8);
+    v.push(0x94u8);
+    v.push(0xfcu8);
+    v.push(0x61u8);
+    v.push(0x99u8);
+    v.push(0x5eu8);
+    v.push(0x71u8);
+    v.push(0xbbu8);
+    v.push(0xeeu8);
+    v.push(0x98u8);
+    v.push(0x3au8);
+    v.push(0x2au8);
+    v.push(0xc3u8);
+    v.push(0x71u8);
+    v.push(0x38u8);
+    v.push(0x31u8);
+    v.push(0x26u8);
+    v.push(0x4au8);
+    v.push(0xdbu8);
+    v.push(0x47u8);
+    v.push(0xfbu8);
+    v.push(0x6bu8);
+    v.push(0xd1u8);
+    v.push(0xe0u8);
+    v.push(0x58u8);
+    v.push(0xd5u8);
+    v.push(0xf0u8);
+    v.push(0x04u8);
+    return v;
+}
+
+fn __go_sha3_vec_384_rfc_abc_msg() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x61u8);
+    v.push(0x62u8);
+    v.push(0x63u8);
+    return v;
+}
+
+fn __go_sha3_vec_384_rfc_abc_digest() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0xecu8);
+    v.push(0x01u8);
+    v.push(0x49u8);
+    v.push(0x82u8);
+    v.push(0x88u8);
+    v.push(0x51u8);
+    v.push(0x6fu8);
+    v.push(0xc9u8);
+    v.push(0x26u8);
+    v.push(0x45u8);
+    v.push(0x9fu8);
+    v.push(0x58u8);
+    v.push(0xe2u8);
+    v.push(0xc6u8);
+    v.push(0xadu8);
+    v.push(0x8du8);
+    v.push(0xf9u8);
+    v.push(0xb4u8);
+    v.push(0x73u8);
+    v.push(0xcbu8);
+    v.push(0x0fu8);
+    v.push(0xc0u8);
+    v.push(0x8cu8);
+    v.push(0x25u8);
+    v.push(0x96u8);
+    v.push(0xdau8);
+    v.push(0x7cu8);
+    v.push(0xf0u8);
+    v.push(0xe4u8);
+    v.push(0x9bu8);
+    v.push(0xe4u8);
+    v.push(0xb2u8);
+    v.push(0x98u8);
+    v.push(0xd8u8);
+    v.push(0x8cu8);
+    v.push(0xeau8);
+    v.push(0x92u8);
+    v.push(0x7au8);
+    v.push(0xc7u8);
+    v.push(0xf5u8);
+    v.push(0x39u8);
+    v.push(0xf1u8);
+    v.push(0xedu8);
+    v.push(0xf2u8);
+    v.push(0x28u8);
+    v.push(0x37u8);
+    v.push(0x6du8);
+    v.push(0x25u8);
+    return v;
+}
+
+fn __go_sha3_vec_384_rfc_56_msg() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x61u8);
+    v.push(0x62u8);
+    v.push(0x63u8);
+    v.push(0x64u8);
+    v.push(0x62u8);
+    v.push(0x63u8);
+    v.push(0x64u8);
+    v.push(0x65u8);
+    v.push(0x63u8);
+    v.push(0x64u8);
+    v.push(0x65u8);
+    v.push(0x66u8);
+    v.push(0x64u8);
+    v.push(0x65u8);
+    v.push(0x66u8);
+    v.push(0x67u8);
+    v.push(0x65u8);
+    v.push(0x66u8);
+    v.push(0x67u8);
+    v.push(0x68u8);
+    v.push(0x66u8);
+    v.push(0x67u8);
+    v.push(0x68u8);
+    v.push(0x69u8);
+    v.push(0x67u8);
+    v.push(0x68u8);
+    v.push(0x69u8);
+    v.push(0x6au8);
+    v.push(0x68u8);
+    v.push(0x69u8);
+    v.push(0x6au8);
+    v.push(0x6bu8);
+    v.push(0x69u8);
+    v.push(0x6au8);
+    v.push(0x6bu8);
+    v.push(0x6cu8);
+    v.push(0x6au8);
+    v.push(0x6bu8);
+    v.push(0x6cu8);
+    v.push(0x6du8);
+    v.push(0x6bu8);
+    v.push(0x6cu8);
+    v.push(0x6du8);
+    v.push(0x6eu8);
+    v.push(0x6cu8);
+    v.push(0x6du8);
+    v.push(0x6eu8);
+    v.push(0x6fu8);
+    v.push(0x6du8);
+    v.push(0x6eu8);
+    v.push(0x6fu8);
+    v.push(0x70u8);
+    v.push(0x6eu8);
+    v.push(0x6fu8);
+    v.push(0x70u8);
+    v.push(0x71u8);
+    return v;
+}
+
+fn __go_sha3_vec_384_rfc_56_digest() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x99u8);
+    v.push(0x1cu8);
+    v.push(0x66u8);
+    v.push(0x57u8);
+    v.push(0x55u8);
+    v.push(0xebu8);
+    v.push(0x3au8);
+    v.push(0x4bu8);
+    v.push(0x6bu8);
+    v.push(0xbdu8);
+    v.push(0xfbu8);
+    v.push(0x75u8);
+    v.push(0xc7u8);
+    v.push(0x8au8);
+    v.push(0x49u8);
+    v.push(0x2eu8);
+    v.push(0x8cu8);
+    v.push(0x56u8);
+    v.push(0xa2u8);
+    v.push(0x2cu8);
+    v.push(0x5cu8);
+    v.push(0x4du8);
+    v.push(0x7eu8);
+    v.push(0x42u8);
+    v.push(0x9bu8);
+    v.push(0xfdu8);
+    v.push(0xbcu8);
+    v.push(0x32u8);
+    v.push(0xb9u8);
+    v.push(0xd4u8);
+    v.push(0xadu8);
+    v.push(0x5au8);
+    v.push(0xa0u8);
+    v.push(0x4au8);
+    v.push(0x1fu8);
+    v.push(0x07u8);
+    v.push(0x6eu8);
+    v.push(0x62u8);
+    v.push(0xfeu8);
+    v.push(0xa1u8);
+    v.push(0x9eu8);
+    v.push(0xefu8);
+    v.push(0x51u8);
+    v.push(0xacu8);
+    v.push(0xd0u8);
+    v.push(0x65u8);
+    v.push(0x7cu8);
+    v.push(0x22u8);
+    return v;
+}
+
+fn __go_sha3_vec_384_rfc_million_digest() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0xeeu8);
+    v.push(0xe9u8);
+    v.push(0xe2u8);
+    v.push(0x4du8);
+    v.push(0x78u8);
+    v.push(0xc1u8);
+    v.push(0x85u8);
+    v.push(0x53u8);
+    v.push(0x37u8);
+    v.push(0x98u8);
+    v.push(0x34u8);
+    v.push(0x51u8);
+    v.push(0xdfu8);
+    v.push(0x97u8);
+    v.push(0xc8u8);
+    v.push(0xadu8);
+    v.push(0x9eu8);
+    v.push(0xedu8);
+    v.push(0xf2u8);
+    v.push(0x56u8);
+    v.push(0xc6u8);
+    v.push(0x33u8);
+    v.push(0x4fu8);
+    v.push(0x8eu8);
+    v.push(0x94u8);
+    v.push(0x8du8);
+    v.push(0x25u8);
+    v.push(0x2du8);
+    v.push(0x5eu8);
+    v.push(0x0eu8);
+    v.push(0x76u8);
+    v.push(0x84u8);
+    v.push(0x7au8);
+    v.push(0xa0u8);
+    v.push(0x77u8);
+    v.push(0x4du8);
+    v.push(0xdbu8);
+    v.push(0x90u8);
+    v.push(0xa8u8);
+    v.push(0x42u8);
+    v.push(0x19u8);
+    v.push(0x0du8);
+    v.push(0x2cu8);
+    v.push(0x55u8);
+    v.push(0x8bu8);
+    v.push(0x4bu8);
+    v.push(0x83u8);
+    v.push(0x40u8);
+    return v;
+}
+
+fn __go_sha3_vec_384_fox_msg() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x54u8);
+    v.push(0x68u8);
+    v.push(0x65u8);
+    v.push(0x20u8);
+    v.push(0x71u8);
+    v.push(0x75u8);
+    v.push(0x69u8);
+    v.push(0x63u8);
+    v.push(0x6bu8);
+    v.push(0x20u8);
+    v.push(0x62u8);
+    v.push(0x72u8);
+    v.push(0x6fu8);
+    v.push(0x77u8);
+    v.push(0x6eu8);
+    v.push(0x20u8);
+    v.push(0x66u8);
+    v.push(0x6fu8);
+    v.push(0x78u8);
+    v.push(0x20u8);
+    v.push(0x6au8);
+    v.push(0x75u8);
+    v.push(0x6du8);
+    v.push(0x70u8);
+    v.push(0x73u8);
+    v.push(0x20u8);
+    v.push(0x6fu8);
+    v.push(0x76u8);
+    v.push(0x65u8);
+    v.push(0x72u8);
+    v.push(0x20u8);
+    v.push(0x74u8);
+    v.push(0x68u8);
+    v.push(0x65u8);
+    v.push(0x20u8);
+    v.push(0x6cu8);
+    v.push(0x61u8);
+    v.push(0x7au8);
+    v.push(0x79u8);
+    v.push(0x20u8);
+    v.push(0x64u8);
+    v.push(0x6fu8);
+    v.push(0x67u8);
+    return v;
+}
+
+fn __go_sha3_vec_384_fox_digest() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x70u8);
+    v.push(0x63u8);
+    v.push(0x46u8);
+    v.push(0x5eu8);
+    v.push(0x08u8);
+    v.push(0xa9u8);
+    v.push(0x3bu8);
+    v.push(0xceu8);
+    v.push(0x31u8);
+    v.push(0xcdu8);
+    v.push(0x89u8);
+    v.push(0xd2u8);
+    v.push(0xe3u8);
+    v.push(0xcau8);
+    v.push(0x8fu8);
+    v.push(0x60u8);
+    v.push(0x24u8);
+    v.push(0x98u8);
+    v.push(0x69u8);
+    v.push(0x6eu8);
+    v.push(0x25u8);
+    v.push(0x35u8);
+    v.push(0x92u8);
+    v.push(0xedu8);
+    v.push(0x26u8);
+    v.push(0xf0u8);
+    v.push(0x7bu8);
+    v.push(0xf7u8);
+    v.push(0xe7u8);
+    v.push(0x03u8);
+    v.push(0xcfu8);
+    v.push(0x32u8);
+    v.push(0x85u8);
+    v.push(0x81u8);
+    v.push(0xe1u8);
+    v.push(0x47u8);
+    v.push(0x1au8);
+    v.push(0x7bu8);
+    v.push(0xa7u8);
+    v.push(0xabu8);
+    v.push(0x11u8);
+    v.push(0x9bu8);
+    v.push(0x1au8);
+    v.push(0x9eu8);
+    v.push(0xbdu8);
+    v.push(0xf8u8);
+    v.push(0xbeu8);
+    v.push(0x41u8);
+    return v;
+}
+
+fn __go_sha3_vec_512_rfc_empty_msg() -> Vec<u8> {
+    let v = Vec::new();
+    return v;
+}
+
+fn __go_sha3_vec_512_rfc_empty_digest() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0xa6u8);
+    v.push(0x9fu8);
+    v.push(0x73u8);
+    v.push(0xccu8);
+    v.push(0xa2u8);
+    v.push(0x3au8);
+    v.push(0x9au8);
+    v.push(0xc5u8);
+    v.push(0xc8u8);
+    v.push(0xb5u8);
+    v.push(0x67u8);
+    v.push(0xdcu8);
+    v.push(0x18u8);
+    v.push(0x5au8);
+    v.push(0x75u8);
+    v.push(0x6eu8);
+    v.push(0x97u8);
+    v.push(0xc9u8);
+    v.push(0x82u8);
+    v.push(0x16u8);
+    v.push(0x4fu8);
+    v.push(0xe2u8);
+    v.push(0x58u8);
+    v.push(0x59u8);
+    v.push(0xe0u8);
+    v.push(0xd1u8);
+    v.push(0xdcu8);
+    v.push(0xc1u8);
+    v.push(0x47u8);
+    v.push(0x5cu8);
+    v.push(0x80u8);
+    v.push(0xa6u8);
+    v.push(0x15u8);
+    v.push(0xb2u8);
+    v.push(0x12u8);
+    v.push(0x3au8);
+    v.push(0xf1u8);
+    v.push(0xf5u8);
+    v.push(0xf9u8);
+    v.push(0x4cu8);
+    v.push(0x11u8);
+    v.push(0xe3u8);
+    v.push(0xe9u8);
+    v.push(0x40u8);
+    v.push(0x2cu8);
+    v.push(0x3au8);
+    v.push(0xc5u8);
+    v.push(0x58u8);
+    v.push(0xf5u8);
+    v.push(0x00u8);
+    v.push(0x19u8);
+    v.push(0x9du8);
+    v.push(0x95u8);
+    v.push(0xb6u8);
+    v.push(0xd3u8);
+    v.push(0xe3u8);
+    v.push(0x01u8);
+    v.push(0x75u8);
+    v.push(0x85u8);
+    v.push(0x86u8);
+    v.push(0x28u8);
+    v.push(0x1du8);
+    v.push(0xcdu8);
+    v.push(0x26u8);
+    return v;
+}
+
+fn __go_sha3_vec_512_rfc_abc_msg() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x61u8);
+    v.push(0x62u8);
+    v.push(0x63u8);
+    return v;
+}
+
+fn __go_sha3_vec_512_rfc_abc_digest() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0xb7u8);
+    v.push(0x51u8);
+    v.push(0x85u8);
+    v.push(0x0bu8);
+    v.push(0x1au8);
+    v.push(0x57u8);
+    v.push(0x16u8);
+    v.push(0x8au8);
+    v.push(0x56u8);
+    v.push(0x93u8);
+    v.push(0xcdu8);
+    v.push(0x92u8);
+    v.push(0x4bu8);
+    v.push(0x6bu8);
+    v.push(0x09u8);
+    v.push(0x6eu8);
+    v.push(0x08u8);
+    v.push(0xf6u8);
+    v.push(0x21u8);
+    v.push(0x82u8);
+    v.push(0x74u8);
+    v.push(0x44u8);
+    v.push(0xf7u8);
+    v.push(0x0du8);
+    v.push(0x88u8);
+    v.push(0x4fu8);
+    v.push(0x5du8);
+    v.push(0x02u8);
+    v.push(0x40u8);
+    v.push(0xd2u8);
+    v.push(0x71u8);
+    v.push(0x2eu8);
+    v.push(0x10u8);
+    v.push(0xe1u8);
+    v.push(0x16u8);
+    v.push(0xe9u8);
+    v.push(0x19u8);
+    v.push(0x2au8);
+    v.push(0xf3u8);
+    v.push(0xc9u8);
+    v.push(0x1au8);
+    v.push(0x7eu8);
+    v.push(0xc5u8);
+    v.push(0x76u8);
+    v.push(0x47u8);
+    v.push(0xe3u8);
+    v.push(0x93u8);
+    v.push(0x40u8);
+    v.push(0x57u8);
+    v.push(0x34u8);
+    v.push(0x0bu8);
+    v.push(0x4cu8);
+    v.push(0xf4u8);
+    v.push(0x08u8);
+    v.push(0xd5u8);
+    v.push(0xa5u8);
+    v.push(0x65u8);
+    v.push(0x92u8);
+    v.push(0xf8u8);
+    v.push(0x27u8);
+    v.push(0x4eu8);
+    v.push(0xecu8);
+    v.push(0x53u8);
+    v.push(0xf0u8);
+    return v;
+}
+
+fn __go_sha3_vec_512_rfc_56_msg() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x61u8);
+    v.push(0x62u8);
+    v.push(0x63u8);
+    v.push(0x64u8);
+    v.push(0x62u8);
+    v.push(0x63u8);
+    v.push(0x64u8);
+    v.push(0x65u8);
+    v.push(0x63u8);
+    v.push(0x64u8);
+    v.push(0x65u8);
+    v.push(0x66u8);
+    v.push(0x64u8);
+    v.push(0x65u8);
+    v.push(0x66u8);
+    v.push(0x67u8);
+    v.push(0x65u8);
+    v.push(0x66u8);
+    v.push(0x67u8);
+    v.push(0x68u8);
+    v.push(0x66u8);
+    v.push(0x67u8);
+    v.push(0x68u8);
+    v.push(0x69u8);
+    v.push(0x67u8);
+    v.push(0x68u8);
+    v.push(0x69u8);
+    v.push(0x6au8);
+    v.push(0x68u8);
+    v.push(0x69u8);
+    v.push(0x6au8);
+    v.push(0x6bu8);
+    v.push(0x69u8);
+    v.push(0x6au8);
+    v.push(0x6bu8);
+    v.push(0x6cu8);
+    v.push(0x6au8);
+    v.push(0x6bu8);
+    v.push(0x6cu8);
+    v.push(0x6du8);
+    v.push(0x6bu8);
+    v.push(0x6cu8);
+    v.push(0x6du8);
+    v.push(0x6eu8);
+    v.push(0x6cu8);
+    v.push(0x6du8);
+    v.push(0x6eu8);
+    v.push(0x6fu8);
+    v.push(0x6du8);
+    v.push(0x6eu8);
+    v.push(0x6fu8);
+    v.push(0x70u8);
+    v.push(0x6eu8);
+    v.push(0x6fu8);
+    v.push(0x70u8);
+    v.push(0x71u8);
+    return v;
+}
+
+fn __go_sha3_vec_512_rfc_56_digest() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x04u8);
+    v.push(0xa3u8);
+    v.push(0x71u8);
+    v.push(0xe8u8);
+    v.push(0x4eu8);
+    v.push(0xcfu8);
+    v.push(0xb5u8);
+    v.push(0xb8u8);
+    v.push(0xb7u8);
+    v.push(0x7cu8);
+    v.push(0xb4u8);
+    v.push(0x86u8);
+    v.push(0x10u8);
+    v.push(0xfcu8);
+    v.push(0xa8u8);
+    v.push(0x18u8);
+    v.push(0x2du8);
+    v.push(0xd4u8);
+    v.push(0x57u8);
+    v.push(0xceu8);
+    v.push(0x6fu8);
+    v.push(0x32u8);
+    v.push(0x6au8);
+    v.push(0x0fu8);
+    v.push(0xd3u8);
+    v.push(0xd7u8);
+    v.push(0xecu8);
+    v.push(0x2fu8);
+    v.push(0x1eu8);
+    v.push(0x91u8);
+    v.push(0x63u8);
+    v.push(0x6du8);
+    v.push(0xeeu8);
+    v.push(0x69u8);
+    v.push(0x1fu8);
+    v.push(0xbeu8);
+    v.push(0x0cu8);
+    v.push(0x98u8);
+    v.push(0x53u8);
+    v.push(0x02u8);
+    v.push(0xbau8);
+    v.push(0x1bu8);
+    v.push(0x0du8);
+    v.push(0x8du8);
+    v.push(0xc7u8);
+    v.push(0x8cu8);
+    v.push(0x08u8);
+    v.push(0x63u8);
+    v.push(0x46u8);
+    v.push(0xb5u8);
+    v.push(0x33u8);
+    v.push(0xb4u8);
+    v.push(0x9cu8);
+    v.push(0x03u8);
+    v.push(0x0du8);
+    v.push(0x99u8);
+    v.push(0xa2u8);
+    v.push(0x7du8);
+    v.push(0xafu8);
+    v.push(0x11u8);
+    v.push(0x39u8);
+    v.push(0xd6u8);
+    v.push(0xe7u8);
+    v.push(0x5eu8);
+    return v;
+}
+
+fn __go_sha3_vec_512_rfc_million_digest() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x3cu8);
+    v.push(0x3au8);
+    v.push(0x87u8);
+    v.push(0x6du8);
+    v.push(0xa1u8);
+    v.push(0x40u8);
+    v.push(0x34u8);
+    v.push(0xabu8);
+    v.push(0x60u8);
+    v.push(0x62u8);
+    v.push(0x7cu8);
+    v.push(0x07u8);
+    v.push(0x7bu8);
+    v.push(0xb9u8);
+    v.push(0x8fu8);
+    v.push(0x7eu8);
+    v.push(0x12u8);
+    v.push(0x0au8);
+    v.push(0x2au8);
+    v.push(0x53u8);
+    v.push(0x70u8);
+    v.push(0x21u8);
+    v.push(0x2du8);
+    v.push(0xffu8);
+    v.push(0xb3u8);
+    v.push(0x38u8);
+    v.push(0x5au8);
+    v.push(0x18u8);
+    v.push(0xd4u8);
+    v.push(0xf3u8);
+    v.push(0x88u8);
+    v.push(0x59u8);
+    v.push(0xedu8);
+    v.push(0x31u8);
+    v.push(0x1du8);
+    v.push(0x0au8);
+    v.push(0x9du8);
+    v.push(0x51u8);
+    v.push(0x41u8);
+    v.push(0xceu8);
+    v.push(0x9cu8);
+    v.push(0xc5u8);
+    v.push(0xc6u8);
+    v.push(0x6eu8);
+    v.push(0xe6u8);
+    v.push(0x89u8);
+    v.push(0xb2u8);
+    v.push(0x66u8);
+    v.push(0xa8u8);
+    v.push(0xaau8);
+    v.push(0x18u8);
+    v.push(0xacu8);
+    v.push(0xe8u8);
+    v.push(0x28u8);
+    v.push(0x2au8);
+    v.push(0x0eu8);
+    v.push(0x0du8);
+    v.push(0xb5u8);
+    v.push(0x96u8);
+    v.push(0xc9u8);
+    v.push(0x0bu8);
+    v.push(0x0au8);
+    v.push(0x7bu8);
+    v.push(0x87u8);
+    return v;
+}
+
+fn __go_sha3_vec_512_fox_msg() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x54u8);
+    v.push(0x68u8);
+    v.push(0x65u8);
+    v.push(0x20u8);
+    v.push(0x71u8);
+    v.push(0x75u8);
+    v.push(0x69u8);
+    v.push(0x63u8);
+    v.push(0x6bu8);
+    v.push(0x20u8);
+    v.push(0x62u8);
+    v.push(0x72u8);
+    v.push(0x6fu8);
+    v.push(0x77u8);
+    v.push(0x6eu8);
+    v.push(0x20u8);
+    v.push(0x66u8);
+    v.push(0x6fu8);
+    v.push(0x78u8);
+    v.push(0x20u8);
+    v.push(0x6au8);
+    v.push(0x75u8);
+    v.push(0x6du8);
+    v.push(0x70u8);
+    v.push(0x73u8);
+    v.push(0x20u8);
+    v.push(0x6fu8);
+    v.push(0x76u8);
+    v.push(0x65u8);
+    v.push(0x72u8);
+    v.push(0x20u8);
+    v.push(0x74u8);
+    v.push(0x68u8);
+    v.push(0x65u8);
+    v.push(0x20u8);
+    v.push(0x6cu8);
+    v.push(0x61u8);
+    v.push(0x7au8);
+    v.push(0x79u8);
+    v.push(0x20u8);
+    v.push(0x64u8);
+    v.push(0x6fu8);
+    v.push(0x67u8);
+    return v;
+}
+
+fn __go_sha3_vec_512_fox_digest() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x01u8);
+    v.push(0xdeu8);
+    v.push(0xddu8);
+    v.push(0x5du8);
+    v.push(0xe4u8);
+    v.push(0xefu8);
+    v.push(0x14u8);
+    v.push(0x64u8);
+    v.push(0x24u8);
+    v.push(0x45u8);
+    v.push(0xbau8);
+    v.push(0x5fu8);
+    v.push(0x5bu8);
+    v.push(0x97u8);
+    v.push(0xc1u8);
+    v.push(0x5eu8);
+    v.push(0x47u8);
+    v.push(0xb9u8);
+    v.push(0xadu8);
+    v.push(0x93u8);
+    v.push(0x13u8);
+    v.push(0x26u8);
+    v.push(0xe4u8);
+    v.push(0xb0u8);
+    v.push(0x72u8);
+    v.push(0x7cu8);
+    v.push(0xd9u8);
+    v.push(0x4cu8);
+    v.push(0xefu8);
+    v.push(0xc4u8);
+    v.push(0x4fu8);
+    v.push(0xffu8);
+    v.push(0x23u8);
+    v.push(0xf0u8);
+    v.push(0x7bu8);
+    v.push(0xf5u8);
+    v.push(0x43u8);
+    v.push(0x13u8);
+    v.push(0x99u8);
+    v.push(0x39u8);
+    v.push(0xb4u8);
+    v.push(0x91u8);
+    v.push(0x28u8);
+    v.push(0xcau8);
+    v.push(0xf4u8);
+    v.push(0x36u8);
+    v.push(0xdcu8);
+    v.push(0x1bu8);
+    v.push(0xdeu8);
+    v.push(0xe5u8);
+    v.push(0x4fu8);
+    v.push(0xcbu8);
+    v.push(0x24u8);
+    v.push(0x02u8);
+    v.push(0x3au8);
+    v.push(0x08u8);
+    v.push(0xd9u8);
+    v.push(0x40u8);
+    v.push(0x3fu8);
+    v.push(0x9bu8);
+    v.push(0x4bu8);
+    v.push(0xf0u8);
+    v.push(0xd4u8);
+    v.push(0x50u8);
+    return v;
+}
+
+fn __go_sha3_vec_keccak256_empty_digest() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0xc5u8);
+    v.push(0xd2u8);
+    v.push(0x46u8);
+    v.push(0x01u8);
+    v.push(0x86u8);
+    v.push(0xf7u8);
+    v.push(0x23u8);
+    v.push(0x3cu8);
+    v.push(0x92u8);
+    v.push(0x7eu8);
+    v.push(0x7du8);
+    v.push(0xb2u8);
+    v.push(0xdcu8);
+    v.push(0xc7u8);
+    v.push(0x03u8);
+    v.push(0xc0u8);
+    v.push(0xe5u8);
+    v.push(0x00u8);
+    v.push(0xb6u8);
+    v.push(0x53u8);
+    v.push(0xcau8);
+    v.push(0x82u8);
+    v.push(0x27u8);
+    v.push(0x3bu8);
+    v.push(0x7bu8);
+    v.push(0xfau8);
+    v.push(0xd8u8);
+    v.push(0x04u8);
+    v.push(0x5du8);
+    v.push(0x85u8);
+    v.push(0xa4u8);
+    v.push(0x70u8);
+    return v;
+}
+
+fn __go_sha3_vec_keccak256_abc_digest() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x4eu8);
+    v.push(0x03u8);
+    v.push(0x65u8);
+    v.push(0x7au8);
+    v.push(0xeau8);
+    v.push(0x45u8);
+    v.push(0xa9u8);
+    v.push(0x4fu8);
+    v.push(0xc7u8);
+    v.push(0xd4u8);
+    v.push(0x7bu8);
+    v.push(0xa8u8);
+    v.push(0x26u8);
+    v.push(0xc8u8);
+    v.push(0xd6u8);
+    v.push(0x67u8);
+    v.push(0xc0u8);
+    v.push(0xd1u8);
+    v.push(0xe6u8);
+    v.push(0xe3u8);
+    v.push(0x3au8);
+    v.push(0x64u8);
+    v.push(0xa0u8);
+    v.push(0x36u8);
+    v.push(0xecu8);
+    v.push(0x44u8);
+    v.push(0xf5u8);
+    v.push(0x8fu8);
+    v.push(0xa1u8);
+    v.push(0x2du8);
+    v.push(0x6cu8);
+    v.push(0x45u8);
+    return v;
+}
+
+fn __go_sha3_vec_keccak512_empty_digest() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x0eu8);
+    v.push(0xabu8);
+    v.push(0x42u8);
+    v.push(0xdeu8);
+    v.push(0x4cu8);
+    v.push(0x3cu8);
+    v.push(0xebu8);
+    v.push(0x92u8);
+    v.push(0x35u8);
+    v.push(0xfcu8);
+    v.push(0x91u8);
+    v.push(0xacu8);
+    v.push(0xffu8);
+    v.push(0xe7u8);
+    v.push(0x46u8);
+    v.push(0xb2u8);
+    v.push(0x9cu8);
+    v.push(0x29u8);
+    v.push(0xa8u8);
+    v.push(0xc3u8);
+    v.push(0x66u8);
+    v.push(0xb7u8);
+    v.push(0xc6u8);
+    v.push(0x0eu8);
+    v.push(0x4eu8);
+    v.push(0x67u8);
+    v.push(0xc4u8);
+    v.push(0x66u8);
+    v.push(0xf3u8);
+    v.push(0x6au8);
+    v.push(0x43u8);
+    v.push(0x04u8);
+    v.push(0xc0u8);
+    v.push(0x0fu8);
+    v.push(0xa9u8);
+    v.push(0xcau8);
+    v.push(0xf9u8);
+    v.push(0xd8u8);
+    v.push(0x79u8);
+    v.push(0x76u8);
+    v.push(0xbau8);
+    v.push(0x46u8);
+    v.push(0x9bu8);
+    v.push(0xcbu8);
+    v.push(0xe0u8);
+    v.push(0x67u8);
+    v.push(0x13u8);
+    v.push(0xb4u8);
+    v.push(0x35u8);
+    v.push(0xf0u8);
+    v.push(0x91u8);
+    v.push(0xefu8);
+    v.push(0x27u8);
+    v.push(0x69u8);
+    v.push(0xfbu8);
+    v.push(0x16u8);
+    v.push(0x0cu8);
+    v.push(0xdau8);
+    v.push(0xb3u8);
+    v.push(0x3du8);
+    v.push(0x36u8);
+    v.push(0x70u8);
+    v.push(0x68u8);
+    v.push(0x0eu8);
+    return v;
+}
+
+fn __go_sha3_vec_keccak512_abc_digest() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x18u8);
+    v.push(0x58u8);
+    v.push(0x7du8);
+    v.push(0xc2u8);
+    v.push(0xeau8);
+    v.push(0x10u8);
+    v.push(0x6bu8);
+    v.push(0x9au8);
+    v.push(0x15u8);
+    v.push(0x63u8);
+    v.push(0xe3u8);
+    v.push(0x2bu8);
+    v.push(0x33u8);
+    v.push(0x12u8);
+    v.push(0x42u8);
+    v.push(0x1cu8);
+    v.push(0xa1u8);
+    v.push(0x64u8);
+    v.push(0xc7u8);
+    v.push(0xf1u8);
+    v.push(0xf0u8);
+    v.push(0x7bu8);
+    v.push(0xc9u8);
+    v.push(0x22u8);
+    v.push(0xa9u8);
+    v.push(0xc8u8);
+    v.push(0x3du8);
+    v.push(0x77u8);
+    v.push(0xceu8);
+    v.push(0xa3u8);
+    v.push(0xa1u8);
+    v.push(0xe5u8);
+    v.push(0xd0u8);
+    v.push(0xc6u8);
+    v.push(0x99u8);
+    v.push(0x10u8);
+    v.push(0x73u8);
+    v.push(0x90u8);
+    v.push(0x25u8);
+    v.push(0x37u8);
+    v.push(0x2du8);
+    v.push(0xc1u8);
+    v.push(0x4au8);
+    v.push(0xc9u8);
+    v.push(0x64u8);
+    v.push(0x26u8);
+    v.push(0x29u8);
+    v.push(0x37u8);
+    v.push(0x95u8);
+    v.push(0x40u8);
+    v.push(0xc1u8);
+    v.push(0x7eu8);
+    v.push(0x2au8);
+    v.push(0x65u8);
+    v.push(0xb1u8);
+    v.push(0x9du8);
+    v.push(0x77u8);
+    v.push(0xaau8);
+    v.push(0x51u8);
+    v.push(0x1au8);
+    v.push(0x9du8);
+    v.push(0x00u8);
+    v.push(0xbbu8);
+    v.push(0x96u8);
+    return v;
+}
+
+fn __go_sha3_vec_keccak512_fox_digest() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0xd1u8);
+    v.push(0x35u8);
+    v.push(0xbbu8);
+    v.push(0x84u8);
+    v.push(0xd0u8);
+    v.push(0x43u8);
+    v.push(0x9du8);
+    v.push(0xbau8);
+    v.push(0xc4u8);
+    v.push(0x32u8);
+    v.push(0x24u8);
+    v.push(0x7eu8);
+    v.push(0xe5u8);
+    v.push(0x73u8);
+    v.push(0xa2u8);
+    v.push(0x3eu8);
+    v.push(0xa7u8);
+    v.push(0xd3u8);
+    v.push(0xc9u8);
+    v.push(0xdeu8);
+    v.push(0xb2u8);
+    v.push(0xa9u8);
+    v.push(0x68u8);
+    v.push(0xebu8);
+    v.push(0x31u8);
+    v.push(0xd4u8);
+    v.push(0x7cu8);
+    v.push(0x4fu8);
+    v.push(0xb4u8);
+    v.push(0x5fu8);
+    v.push(0x1eu8);
+    v.push(0xf4u8);
+    v.push(0x42u8);
+    v.push(0x2du8);
+    v.push(0x6cu8);
+    v.push(0x53u8);
+    v.push(0x1bu8);
+    v.push(0x5bu8);
+    v.push(0x9bu8);
+    v.push(0xd6u8);
+    v.push(0xf4u8);
+    v.push(0x49u8);
+    v.push(0xebu8);
+    v.push(0xccu8);
+    v.push(0x44u8);
+    v.push(0x9eu8);
+    v.push(0xa9u8);
+    v.push(0x4du8);
+    v.push(0x0au8);
+    v.push(0x8fu8);
+    v.push(0x05u8);
+    v.push(0xf6u8);
+    v.push(0x21u8);
+    v.push(0x30u8);
+    v.push(0xfdu8);
+    v.push(0xa6u8);
+    v.push(0x12u8);
+    v.push(0xdau8);
+    v.push(0x53u8);
+    v.push(0xc7u8);
+    v.push(0x96u8);
+    v.push(0x59u8);
+    v.push(0xf6u8);
+    v.push(0x09u8);
+    return v;
+}
+
+fn __go_sha3_vec_len256_55_digest() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x78u8);
+    v.push(0xc2u8);
+    v.push(0xa0u8);
+    v.push(0x46u8);
+    v.push(0x24u8);
+    v.push(0xb9u8);
+    v.push(0x32u8);
+    v.push(0x8au8);
+    v.push(0xe0u8);
+    v.push(0xe4u8);
+    v.push(0x0cu8);
+    v.push(0xb8u8);
+    v.push(0xcdu8);
+    v.push(0xd2u8);
+    v.push(0x99u8);
+    v.push(0x80u8);
+    v.push(0xf6u8);
+    v.push(0xffu8);
+    v.push(0x55u8);
+    v.push(0xabu8);
+    v.push(0xf2u8);
+    v.push(0xdcu8);
+    v.push(0xa6u8);
+    v.push(0x8eu8);
+    v.push(0x34u8);
+    v.push(0x12u8);
+    v.push(0xd0u8);
+    v.push(0x9eu8);
+    v.push(0xedu8);
+    v.push(0x4bu8);
+    v.push(0x9du8);
+    v.push(0x03u8);
+    return v;
+}
+
+fn __go_sha3_vec_len256_56_digest() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0xf6u8);
+    v.push(0xfeu8);
+    v.push(0x8du8);
+    v.push(0xe5u8);
+    v.push(0xc8u8);
+    v.push(0xf5u8);
+    v.push(0x01u8);
+    v.push(0x47u8);
+    v.push(0x86u8);
+    v.push(0xf0u8);
+    v.push(0x7eu8);
+    v.push(0x9fu8);
+    v.push(0x7bu8);
+    v.push(0x08u8);
+    v.push(0x13u8);
+    v.push(0x0fu8);
+    v.push(0x92u8);
+    v.push(0x0du8);
+    v.push(0xd5u8);
+    v.push(0x5eu8);
+    v.push(0x58u8);
+    v.push(0x7du8);
+    v.push(0x47u8);
+    v.push(0x02u8);
+    v.push(0x16u8);
+    v.push(0x86u8);
+    v.push(0xb2u8);
+    v.push(0x6cu8);
+    v.push(0xf2u8);
+    v.push(0x32u8);
+    v.push(0x3du8);
+    v.push(0xebu8);
+    return v;
+}
+
+fn __go_sha3_vec_len256_63_digest() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x55u8);
+    v.push(0x2bu8);
+    v.push(0x1cu8);
+    v.push(0x47u8);
+    v.push(0xd4u8);
+    v.push(0x2bu8);
+    v.push(0x55u8);
+    v.push(0x91u8);
+    v.push(0xc4u8);
+    v.push(0xd1u8);
+    v.push(0x91u8);
+    v.push(0x32u8);
+    v.push(0x4bu8);
+    v.push(0xe3u8);
+    v.push(0xa5u8);
+    v.push(0x67u8);
+    v.push(0xd8u8);
+    v.push(0xf0u8);
+    v.push(0x54u8);
+    v.push(0xdfu8);
+    v.push(0xedu8);
+    v.push(0x89u8);
+    v.push(0xeeu8);
+    v.push(0xfau8);
+    v.push(0x66u8);
+    v.push(0x74u8);
+    v.push(0xeau8);
+    v.push(0xf3u8);
+    v.push(0xdeu8);
+    v.push(0xc9u8);
+    v.push(0xadu8);
+    v.push(0x86u8);
+    return v;
+}
+
+fn __go_sha3_vec_len256_64_digest() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x04u8);
+    v.push(0x3du8);
+    v.push(0x10u8);
+    v.push(0x4bu8);
+    v.push(0x54u8);
+    v.push(0x80u8);
+    v.push(0x43u8);
+    v.push(0x9cu8);
+    v.push(0x7au8);
+    v.push(0xcfu8);
+    v.push(0xf8u8);
+    v.push(0x83u8);
+    v.push(0x1eu8);
+    v.push(0xe1u8);
+    v.push(0x95u8);
+    v.push(0x18u8);
+    v.push(0x39u8);
+    v.push(0x28u8);
+    v.push(0xd9u8);
+    v.push(0xb7u8);
+    v.push(0xf8u8);
+    v.push(0xfcu8);
+    v.push(0xb0u8);
+    v.push(0xc6u8);
+    v.push(0x55u8);
+    v.push(0xa0u8);
+    v.push(0x86u8);
+    v.push(0xa8u8);
+    v.push(0x79u8);
+    v.push(0x23u8);
+    v.push(0xffu8);
+    v.push(0xeeu8);
+    return v;
+}
+
+fn __go_sha3_vec_len256_65_digest() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0xacu8);
+    v.push(0x95u8);
+    v.push(0xa2u8);
+    v.push(0xd3u8);
+    v.push(0x37u8);
+    v.push(0x13u8);
+    v.push(0x28u8);
+    v.push(0x1eu8);
+    v.push(0x64u8);
+    v.push(0xdbu8);
+    v.push(0x87u8);
+    v.push(0x9au8);
+    v.push(0x47u8);
+    v.push(0x82u8);
+    v.push(0x35u8);
+    v.push(0xf4u8);
+    v.push(0x92u8);
+    v.push(0xe8u8);
+    v.push(0x0fu8);
+    v.push(0x58u8);
+    v.push(0x4du8);
+    v.push(0xf4u8);
+    v.push(0xacu8);
+    v.push(0xd2u8);
+    v.push(0x46u8);
+    v.push(0x64u8);
+    v.push(0x62u8);
+    v.push(0xbcu8);
+    v.push(0xe4u8);
+    v.push(0x11u8);
+    v.push(0x01u8);
+    v.push(0x54u8);
+    return v;
+}
+
+fn __go_sha3_vec_len256_119_digest() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0xb3u8);
+    v.push(0x60u8);
+    v.push(0x1bu8);
+    v.push(0xa4u8);
+    v.push(0xf5u8);
+    v.push(0x08u8);
+    v.push(0x7eu8);
+    v.push(0x26u8);
+    v.push(0x84u8);
+    v.push(0x5fu8);
+    v.push(0x13u8);
+    v.push(0xb4u8);
+    v.push(0x2du8);
+    v.push(0x67u8);
+    v.push(0x6fu8);
+    v.push(0xd8u8);
+    v.push(0x9fu8);
+    v.push(0xb1u8);
+    v.push(0x9au8);
+    v.push(0xf6u8);
+    v.push(0x07u8);
+    v.push(0x65u8);
+    v.push(0x23u8);
+    v.push(0xcfu8);
+    v.push(0xeeu8);
+    v.push(0x74u8);
+    v.push(0xf2u8);
+    v.push(0xa4u8);
+    v.push(0x9au8);
+    v.push(0x29u8);
+    v.push(0x5fu8);
+    v.push(0x66u8);
+    return v;
+}
+
+fn __go_sha3_vec_len256_120_digest() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x1fu8);
+    v.push(0x81u8);
+    v.push(0xa6u8);
+    v.push(0x27u8);
+    v.push(0x6du8);
+    v.push(0x67u8);
+    v.push(0xf6u8);
+    v.push(0x26u8);
+    v.push(0xc6u8);
+    v.push(0x8bu8);
+    v.push(0x8cu8);
+    v.push(0x5bu8);
+    v.push(0xb9u8);
+    v.push(0x4cu8);
+    v.push(0xe2u8);
+    v.push(0xb3u8);
+    v.push(0xc2u8);
+    v.push(0x14u8);
+    v.push(0x5cu8);
+    v.push(0x70u8);
+    v.push(0x93u8);
+    v.push(0x51u8);
+    v.push(0x7au8);
+    v.push(0x8eu8);
+    v.push(0xb7u8);
+    v.push(0x13u8);
+    v.push(0x5du8);
+    v.push(0x0au8);
+    v.push(0x67u8);
+    v.push(0x86u8);
+    v.push(0x39u8);
+    v.push(0x92u8);
+    return v;
+}
+
+fn __go_sha3_vec_len256_127_digest() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x7eu8);
+    v.push(0x37u8);
+    v.push(0x7cu8);
+    v.push(0x58u8);
+    v.push(0x22u8);
+    v.push(0x47u8);
+    v.push(0x8au8);
+    v.push(0x84u8);
+    v.push(0x47u8);
+    v.push(0x27u8);
+    v.push(0xefu8);
+    v.push(0x21u8);
+    v.push(0x52u8);
+    v.push(0x10u8);
+    v.push(0xbfu8);
+    v.push(0x8du8);
+    v.push(0x4au8);
+    v.push(0xe9u8);
+    v.push(0x94u8);
+    v.push(0xccu8);
+    v.push(0xc2u8);
+    v.push(0x08u8);
+    v.push(0x84u8);
+    v.push(0x21u8);
+    v.push(0xbdu8);
+    v.push(0x98u8);
+    v.push(0x4bu8);
+    v.push(0xc7u8);
+    v.push(0x52u8);
+    v.push(0xfcu8);
+    v.push(0x57u8);
+    v.push(0x37u8);
+    return v;
+}
+
+fn __go_sha3_vec_len256_128_digest() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x6eu8);
+    v.push(0xa6u8);
+    v.push(0xefu8);
+    v.push(0xe1u8);
+    v.push(0xdbu8);
+    v.push(0xf9u8);
+    v.push(0x91u8);
+    v.push(0xd7u8);
+    v.push(0xf6u8);
+    v.push(0xd4u8);
+    v.push(0x42u8);
+    v.push(0xdfu8);
+    v.push(0xe3u8);
+    v.push(0xd6u8);
+    v.push(0x03u8);
+    v.push(0x60u8);
+    v.push(0x03u8);
+    v.push(0x07u8);
+    v.push(0x1fu8);
+    v.push(0xa5u8);
+    v.push(0x5fu8);
+    v.push(0xd4u8);
+    v.push(0x38u8);
+    v.push(0x14u8);
+    v.push(0x9fu8);
+    v.push(0xb8u8);
+    v.push(0x45u8);
+    v.push(0xcbu8);
+    v.push(0x13u8);
+    v.push(0xf1u8);
+    v.push(0x59u8);
+    v.push(0x06u8);
+    return v;
+}
+
+fn __go_sha3_vec_len256_135_digest() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x80u8);
+    v.push(0x94u8);
+    v.push(0xbbu8);
+    v.push(0x53u8);
+    v.push(0xc4u8);
+    v.push(0x4cu8);
+    v.push(0xfbu8);
+    v.push(0x1eu8);
+    v.push(0x67u8);
+    v.push(0xb7u8);
+    v.push(0xc3u8);
+    v.push(0x04u8);
+    v.push(0x47u8);
+    v.push(0xf9u8);
+    v.push(0xa1u8);
+    v.push(0xc3u8);
+    v.push(0x36u8);
+    v.push(0x96u8);
+    v.push(0xd2u8);
+    v.push(0x46u8);
+    v.push(0x3eu8);
+    v.push(0xccu8);
+    v.push(0x1du8);
+    v.push(0x9cu8);
+    v.push(0x92u8);
+    v.push(0x53u8);
+    v.push(0x89u8);
+    v.push(0x13u8);
+    v.push(0x39u8);
+    v.push(0x28u8);
+    v.push(0x43u8);
+    v.push(0xc9u8);
+    return v;
+}
+
+fn __go_sha3_vec_len256_136_digest() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x3fu8);
+    v.push(0xc5u8);
+    v.push(0x55u8);
+    v.push(0x9fu8);
+    v.push(0x14u8);
+    v.push(0xdbu8);
+    v.push(0x8eu8);
+    v.push(0x45u8);
+    v.push(0x3au8);
+    v.push(0x0au8);
+    v.push(0x30u8);
+    v.push(0x91u8);
+    v.push(0xedu8);
+    v.push(0xbdu8);
+    v.push(0x2bu8);
+    v.push(0xc2u8);
+    v.push(0x5eu8);
+    v.push(0x11u8);
+    v.push(0x52u8);
+    v.push(0x8du8);
+    v.push(0x81u8);
+    v.push(0xc6u8);
+    v.push(0x6fu8);
+    v.push(0xa5u8);
+    v.push(0x70u8);
+    v.push(0xa4u8);
+    v.push(0xefu8);
+    v.push(0xdcu8);
+    v.push(0xc2u8);
+    v.push(0x69u8);
+    v.push(0x5eu8);
+    v.push(0xe1u8);
+    return v;
+}
+
+fn __go_sha3_vec_len256_137_digest() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0xf8u8);
+    v.push(0xd6u8);
+    v.push(0x84u8);
+    v.push(0x6cu8);
+    v.push(0xedu8);
+    v.push(0xd2u8);
+    v.push(0xccu8);
+    v.push(0xfau8);
+    v.push(0xdfu8);
+    v.push(0x15u8);
+    v.push(0xc5u8);
+    v.push(0x87u8);
+    v.push(0x9eu8);
+    v.push(0xf9u8);
+    v.push(0x5au8);
+    v.push(0xf7u8);
+    v.push(0x24u8);
+    v.push(0xd7u8);
+    v.push(0x99u8);
+    v.push(0xeeu8);
+    v.push(0xd7u8);
+    v.push(0x39u8);
+    v.push(0x1fu8);
+    v.push(0xb1u8);
+    v.push(0xc9u8);
+    v.push(0x1fu8);
+    v.push(0x95u8);
+    v.push(0x34u8);
+    v.push(0x4eu8);
+    v.push(0x73u8);
+    v.push(0x86u8);
+    v.push(0x14u8);
+    return v;
+}
+
+fn __go_sha3_vec_len256_271_digest() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0xe7u8);
+    v.push(0x9eu8);
+    v.push(0x5cu8);
+    v.push(0x6fu8);
+    v.push(0xefu8);
+    v.push(0x1bu8);
+    v.push(0xb5u8);
+    v.push(0xfdu8);
+    v.push(0xeau8);
+    v.push(0x27u8);
+    v.push(0x17u8);
+    v.push(0xcau8);
+    v.push(0x27u8);
+    v.push(0xe8u8);
+    v.push(0x83u8);
+    v.push(0x99u8);
+    v.push(0xe9u8);
+    v.push(0xb6u8);
+    v.push(0x46u8);
+    v.push(0x99u8);
+    v.push(0xd1u8);
+    v.push(0xb3u8);
+    v.push(0xebu8);
+    v.push(0x8eu8);
+    v.push(0x30u8);
+    v.push(0xf3u8);
+    v.push(0x14u8);
+    v.push(0xfau8);
+    v.push(0x05u8);
+    v.push(0x52u8);
+    v.push(0x14u8);
+    v.push(0xe8u8);
+    return v;
+}
+
+fn __go_sha3_vec_len256_272_digest() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0xa4u8);
+    v.push(0x90u8);
+    v.push(0x35u8);
+    v.push(0x7bu8);
+    v.push(0x9bu8);
+    v.push(0x3fu8);
+    v.push(0xb3u8);
+    v.push(0x9du8);
+    v.push(0x0au8);
+    v.push(0x89u8);
+    v.push(0xa1u8);
+    v.push(0x17u8);
+    v.push(0x73u8);
+    v.push(0x4eu8);
+    v.push(0x5bu8);
+    v.push(0x02u8);
+    v.push(0x0bu8);
+    v.push(0x1fu8);
+    v.push(0x33u8);
+    v.push(0xc7u8);
+    v.push(0xbfu8);
+    v.push(0x3fu8);
+    v.push(0xa3u8);
+    v.push(0x57u8);
+    v.push(0x5cu8);
+    v.push(0x39u8);
+    v.push(0x64u8);
+    v.push(0x25u8);
+    v.push(0x43u8);
+    v.push(0x20u8);
+    v.push(0x03u8);
+    v.push(0xd3u8);
+    return v;
+}
+
+fn __go_sha3_vec_len256_273_digest() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x79u8);
+    v.push(0x30u8);
+    v.push(0xa0u8);
+    v.push(0xe2u8);
+    v.push(0xcdu8);
+    v.push(0xe6u8);
+    v.push(0xf9u8);
+    v.push(0x49u8);
+    v.push(0xeau8);
+    v.push(0x52u8);
+    v.push(0x20u8);
+    v.push(0x4au8);
+    v.push(0x2fu8);
+    v.push(0xdeu8);
+    v.push(0x51u8);
+    v.push(0x85u8);
+    v.push(0x6du8);
+    v.push(0xe5u8);
+    v.push(0x66u8);
+    v.push(0xd9u8);
+    v.push(0x6du8);
+    v.push(0x2eu8);
+    v.push(0xbeu8);
+    v.push(0x89u8);
+    v.push(0x66u8);
+    v.push(0x56u8);
+    v.push(0x45u8);
+    v.push(0x0au8);
+    v.push(0x2bu8);
+    v.push(0x10u8);
+    v.push(0xb4u8);
+    v.push(0x45u8);
+    return v;
+}
+
+fn __go_sha3_vec_len512_71_digest() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x07u8);
+    v.push(0x0fu8);
+    v.push(0xafu8);
+    v.push(0x98u8);
+    v.push(0xd2u8);
+    v.push(0xa8u8);
+    v.push(0xfdu8);
+    v.push(0xdfu8);
+    v.push(0x8eu8);
+    v.push(0xd8u8);
+    v.push(0x86u8);
+    v.push(0x40u8);
+    v.push(0x87u8);
+    v.push(0x44u8);
+    v.push(0xdcu8);
+    v.push(0x06u8);
+    v.push(0x45u8);
+    v.push(0x60u8);
+    v.push(0x96u8);
+    v.push(0xc2u8);
+    v.push(0xe0u8);
+    v.push(0x45u8);
+    v.push(0xf2u8);
+    v.push(0x6fu8);
+    v.push(0x3cu8);
+    v.push(0x7bu8);
+    v.push(0x01u8);
+    v.push(0x05u8);
+    v.push(0x30u8);
+    v.push(0xe6u8);
+    v.push(0xbbu8);
+    v.push(0xb3u8);
+    v.push(0xdbu8);
+    v.push(0x53u8);
+    v.push(0x5au8);
+    v.push(0x54u8);
+    v.push(0xd6u8);
+    v.push(0x36u8);
+    v.push(0x85u8);
+    v.push(0x6fu8);
+    v.push(0x4eu8);
+    v.push(0x0eu8);
+    v.push(0x1eu8);
+    v.push(0x98u8);
+    v.push(0x24u8);
+    v.push(0x61u8);
+    v.push(0xcbu8);
+    v.push(0x9au8);
+    v.push(0x7eu8);
+    v.push(0x8eu8);
+    v.push(0x57u8);
+    v.push(0xffu8);
+    v.push(0x88u8);
+    v.push(0x95u8);
+    v.push(0xcfu8);
+    v.push(0xf1u8);
+    v.push(0x61u8);
+    v.push(0x9au8);
+    v.push(0xf9u8);
+    v.push(0xf0u8);
+    v.push(0xe4u8);
+    v.push(0x86u8);
+    v.push(0xe2u8);
+    v.push(0x8cu8);
+    return v;
+}
+
+fn __go_sha3_vec_len512_72_digest() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0xa8u8);
+    v.push(0xaeu8);
+    v.push(0x72u8);
+    v.push(0x2au8);
+    v.push(0x78u8);
+    v.push(0xe1u8);
+    v.push(0x0cu8);
+    v.push(0xbbu8);
+    v.push(0xc4u8);
+    v.push(0x13u8);
+    v.push(0x88u8);
+    v.push(0x6cu8);
+    v.push(0x02u8);
+    v.push(0xebu8);
+    v.push(0x5bu8);
+    v.push(0x36u8);
+    v.push(0x9au8);
+    v.push(0x03u8);
+    v.push(0xf6u8);
+    v.push(0x56u8);
+    v.push(0x00u8);
+    v.push(0x84u8);
+    v.push(0xafu8);
+    v.push(0xf5u8);
+    v.push(0x66u8);
+    v.push(0xbdu8);
+    v.push(0x59u8);
+    v.push(0x7bu8);
+    v.push(0xb7u8);
+    v.push(0xadu8);
+    v.push(0x8cu8);
+    v.push(0x1cu8);
+    v.push(0xcdu8);
+    v.push(0x86u8);
+    v.push(0xe8u8);
+    v.push(0x12u8);
+    v.push(0x96u8);
+    v.push(0x85u8);
+    v.push(0x23u8);
+    v.push(0x59u8);
+    v.push(0xbfu8);
+    v.push(0x2fu8);
+    v.push(0xadu8);
+    v.push(0xdbu8);
+    v.push(0x51u8);
+    v.push(0x53u8);
+    v.push(0xc0u8);
+    v.push(0xa7u8);
+    v.push(0x44u8);
+    v.push(0x57u8);
+    v.push(0x22u8);
+    v.push(0x98u8);
+    v.push(0x78u8);
+    v.push(0x75u8);
+    v.push(0xe7u8);
+    v.push(0x42u8);
+    v.push(0x87u8);
+    v.push(0xadu8);
+    v.push(0xacu8);
+    v.push(0x21u8);
+    v.push(0xadu8);
+    v.push(0xebu8);
+    v.push(0xe9u8);
+    v.push(0x52u8);
+    return v;
+}
+
+fn __go_sha3_vec_len512_73_digest() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x23u8);
+    v.push(0xe6u8);
+    v.push(0xa8u8);
+    v.push(0x81u8);
+    v.push(0x5fu8);
+    v.push(0x82u8);
+    v.push(0x01u8);
+    v.push(0xdbu8);
+    v.push(0xbfu8);
+    v.push(0x6au8);
+    v.push(0x54u8);
+    v.push(0x63u8);
+    v.push(0xbeu8);
+    v.push(0x8du8);
+    v.push(0xcau8);
+    v.push(0xdbu8);
+    v.push(0x1au8);
+    v.push(0xceu8);
+    v.push(0xa9u8);
+    v.push(0xdfu8);
+    v.push(0x5fu8);
+    v.push(0x89u8);
+    v.push(0x98u8);
+    v.push(0x95u8);
+    v.push(0x4eu8);
+    v.push(0x59u8);
+    v.push(0xacu8);
+    v.push(0x95u8);
+    v.push(0x65u8);
+    v.push(0xcfu8);
+    v.push(0x6du8);
+    v.push(0x29u8);
+    v.push(0xb1u8);
+    v.push(0x7au8);
+    v.push(0xa2u8);
+    v.push(0x7au8);
+    v.push(0x5eu8);
+    v.push(0x8bu8);
+    v.push(0x0fu8);
+    v.push(0xc0u8);
+    v.push(0x63u8);
+    v.push(0x43u8);
+    v.push(0xdbu8);
+    v.push(0x61u8);
+    v.push(0x22u8);
+    v.push(0xd6u8);
+    v.push(0xe5u8);
+    v.push(0x44u8);
+    v.push(0xd2u8);
+    v.push(0x75u8);
+    v.push(0x83u8);
+    v.push(0xddu8);
+    v.push(0xc7u8);
+    v.push(0x85u8);
+    v.push(0x04u8);
+    v.push(0xd0u8);
+    v.push(0x82u8);
+    v.push(0x03u8);
+    v.push(0x21u8);
+    v.push(0x7eu8);
+    v.push(0x7eu8);
+    v.push(0x65u8);
+    v.push(0xb6u8);
+    v.push(0xbdu8);
+    return v;
+}
+
+fn __go_sha3_vec_len512_143_digest() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x1du8);
+    v.push(0xfcu8);
+    v.push(0x53u8);
+    v.push(0x6cu8);
+    v.push(0x0eu8);
+    v.push(0xf7u8);
+    v.push(0x9eu8);
+    v.push(0x00u8);
+    v.push(0x4eu8);
+    v.push(0xc6u8);
+    v.push(0xf1u8);
+    v.push(0x8eu8);
+    v.push(0x3bu8);
+    v.push(0x24u8);
+    v.push(0xfdu8);
+    v.push(0x6cu8);
+    v.push(0x4cu8);
+    v.push(0x30u8);
+    v.push(0x76u8);
+    v.push(0x55u8);
+    v.push(0x64u8);
+    v.push(0x24u8);
+    v.push(0xefu8);
+    v.push(0x36u8);
+    v.push(0x9eu8);
+    v.push(0x87u8);
+    v.push(0x34u8);
+    v.push(0x31u8);
+    v.push(0x2du8);
+    v.push(0x65u8);
+    v.push(0x94u8);
+    v.push(0xffu8);
+    v.push(0x9bu8);
+    v.push(0x92u8);
+    v.push(0xa8u8);
+    v.push(0xf0u8);
+    v.push(0x2du8);
+    v.push(0x29u8);
+    v.push(0x80u8);
+    v.push(0xabu8);
+    v.push(0x51u8);
+    v.push(0xc1u8);
+    v.push(0x91u8);
+    v.push(0xa9u8);
+    v.push(0xccu8);
+    v.push(0x3cu8);
+    v.push(0xf4u8);
+    v.push(0x7du8);
+    v.push(0x06u8);
+    v.push(0x26u8);
+    v.push(0x5eu8);
+    v.push(0x81u8);
+    v.push(0xd3u8);
+    v.push(0x06u8);
+    v.push(0xd4u8);
+    v.push(0x09u8);
+    v.push(0x8cu8);
+    v.push(0xdfu8);
+    v.push(0x2bu8);
+    v.push(0x6bu8);
+    v.push(0xadu8);
+    v.push(0xa1u8);
+    v.push(0xdbu8);
+    v.push(0x27u8);
+    return v;
+}
+
+fn __go_sha3_vec_len512_144_digest() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x44u8);
+    v.push(0x6cu8);
+    v.push(0xd4u8);
+    v.push(0xd7u8);
+    v.push(0xbau8);
+    v.push(0x19u8);
+    v.push(0x51u8);
+    v.push(0x0du8);
+    v.push(0xccu8);
+    v.push(0x77u8);
+    v.push(0x6bu8);
+    v.push(0x21u8);
+    v.push(0x04u8);
+    v.push(0x5bu8);
+    v.push(0xc6u8);
+    v.push(0x8du8);
+    v.push(0x42u8);
+    v.push(0x4bu8);
+    v.push(0x5bu8);
+    v.push(0x84u8);
+    v.push(0x0eu8);
+    v.push(0x14u8);
+    v.push(0x68u8);
+    v.push(0x5eu8);
+    v.push(0x14u8);
+    v.push(0x9bu8);
+    v.push(0xb2u8);
+    v.push(0x38u8);
+    v.push(0xb5u8);
+    v.push(0xf4u8);
+    v.push(0x73u8);
+    v.push(0xc0u8);
+    v.push(0x35u8);
+    v.push(0x6bu8);
+    v.push(0x69u8);
+    v.push(0xe0u8);
+    v.push(0x4fu8);
+    v.push(0x0fu8);
+    v.push(0x57u8);
+    v.push(0x85u8);
+    v.push(0xeeu8);
+    v.push(0xfcu8);
+    v.push(0xe2u8);
+    v.push(0x0fu8);
+    v.push(0xf0u8);
+    v.push(0x9eu8);
+    v.push(0x67u8);
+    v.push(0x8bu8);
+    v.push(0x08u8);
+    v.push(0x0du8);
+    v.push(0x8au8);
+    v.push(0xacu8);
+    v.push(0x64u8);
+    v.push(0x56u8);
+    v.push(0x8cu8);
+    v.push(0x5eu8);
+    v.push(0xdfu8);
+    v.push(0x00u8);
+    v.push(0x1cu8);
+    v.push(0xd3u8);
+    v.push(0x2bu8);
+    v.push(0x2eu8);
+    v.push(0xd7u8);
+    v.push(0xa8u8);
+    return v;
+}
+
+fn __go_sha3_vec_len512_145_digest() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x84u8);
+    v.push(0xa7u8);
+    v.push(0xb1u8);
+    v.push(0x71u8);
+    v.push(0x61u8);
+    v.push(0x5fu8);
+    v.push(0x4fu8);
+    v.push(0x00u8);
+    v.push(0x24u8);
+    v.push(0xb7u8);
+    v.push(0x72u8);
+    v.push(0xdeu8);
+    v.push(0xfdu8);
+    v.push(0x5eu8);
+    v.push(0xa2u8);
+    v.push(0x1au8);
+    v.push(0x53u8);
+    v.push(0x6bu8);
+    v.push(0xb1u8);
+    v.push(0xe5u8);
+    v.push(0x23u8);
+    v.push(0x06u8);
+    v.push(0xfau8);
+    v.push(0x7au8);
+    v.push(0xd4u8);
+    v.push(0x12u8);
+    v.push(0xc5u8);
+    v.push(0x32u8);
+    v.push(0xacu8);
+    v.push(0x91u8);
+    v.push(0x9fu8);
+    v.push(0x6bu8);
+    v.push(0x64u8);
+    v.push(0x5eu8);
+    v.push(0x41u8);
+    v.push(0x2au8);
+    v.push(0xa7u8);
+    v.push(0xf5u8);
+    v.push(0xd9u8);
+    v.push(0x79u8);
+    v.push(0x80u8);
+    v.push(0x8cu8);
+    v.push(0x8au8);
+    v.push(0xe0u8);
+    v.push(0x3cu8);
+    v.push(0xa7u8);
+    v.push(0xd1u8);
+    v.push(0x59u8);
+    v.push(0x36u8);
+    v.push(0x3du8);
+    v.push(0xcdu8);
+    v.push(0xb1u8);
+    v.push(0x79u8);
+    v.push(0xc9u8);
+    v.push(0xb0u8);
+    v.push(0x3fu8);
+    v.push(0x90u8);
+    v.push(0x8eu8);
+    v.push(0x3bu8);
+    v.push(0x35u8);
+    v.push(0x26u8);
+    v.push(0xcbu8);
+    v.push(0xf4u8);
+    v.push(0xdeu8);
+    return v;
+}
+
+fn __go_sha3_vec_len224_143_digest() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x73u8);
+    v.push(0xb1u8);
+    v.push(0xb2u8);
+    v.push(0x2bu8);
+    v.push(0x54u8);
+    v.push(0xf5u8);
+    v.push(0x15u8);
+    v.push(0xf6u8);
+    v.push(0x26u8);
+    v.push(0xa6u8);
+    v.push(0xabu8);
+    v.push(0xddu8);
+    v.push(0xe6u8);
+    v.push(0xafu8);
+    v.push(0x25u8);
+    v.push(0xcdu8);
+    v.push(0x48u8);
+    v.push(0x01u8);
+    v.push(0xdcu8);
+    v.push(0x6eu8);
+    v.push(0x9du8);
+    v.push(0xc7u8);
+    v.push(0xfau8);
+    v.push(0x3fu8);
+    v.push(0x77u8);
+    v.push(0xe1u8);
+    v.push(0xc1u8);
+    v.push(0x22u8);
+    return v;
+}
+
+fn __go_sha3_vec_len224_144_digest() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0xf9u8);
+    v.push(0x01u8);
+    v.push(0x91u8);
+    v.push(0x11u8);
+    v.push(0x99u8);
+    v.push(0x6du8);
+    v.push(0xcfu8);
+    v.push(0x16u8);
+    v.push(0x0eu8);
+    v.push(0x28u8);
+    v.push(0x4eu8);
+    v.push(0x32u8);
+    v.push(0x0fu8);
+    v.push(0xd6u8);
+    v.push(0xd8u8);
+    v.push(0x82u8);
+    v.push(0x5cu8);
+    v.push(0xabu8);
+    v.push(0xcdu8);
+    v.push(0x41u8);
+    v.push(0xa5u8);
+    v.push(0xffu8);
+    v.push(0xdcu8);
+    v.push(0x4cu8);
+    v.push(0x5eu8);
+    v.push(0x9du8);
+    v.push(0x64u8);
+    v.push(0xb6u8);
+    return v;
+}
+
+fn __go_sha3_vec_len224_145_digest() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x7fu8);
+    v.push(0x05u8);
+    v.push(0x21u8);
+    v.push(0xc8u8);
+    v.push(0x4au8);
+    v.push(0xeau8);
+    v.push(0xccu8);
+    v.push(0x8au8);
+    v.push(0x46u8);
+    v.push(0xabu8);
+    v.push(0xa1u8);
+    v.push(0x71u8);
+    v.push(0x71u8);
+    v.push(0xacu8);
+    v.push(0xbdu8);
+    v.push(0xd2u8);
+    v.push(0x25u8);
+    v.push(0x22u8);
+    v.push(0x50u8);
+    v.push(0x9au8);
+    v.push(0x71u8);
+    v.push(0xc6u8);
+    v.push(0x63u8);
+    v.push(0x25u8);
+    v.push(0x7fu8);
+    v.push(0xbdu8);
+    v.push(0xeeu8);
+    v.push(0x0eu8);
+    return v;
+}
+
+fn __go_sha3_vec_len384_103_digest() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0xafu8);
+    v.push(0x61u8);
+    v.push(0xfbu8);
+    v.push(0x4fu8);
+    v.push(0xd1u8);
+    v.push(0xc6u8);
+    v.push(0xafu8);
+    v.push(0xe8u8);
+    v.push(0x08u8);
+    v.push(0x57u8);
+    v.push(0xfcu8);
+    v.push(0xbau8);
+    v.push(0x88u8);
+    v.push(0x83u8);
+    v.push(0x18u8);
+    v.push(0xa0u8);
+    v.push(0xa1u8);
+    v.push(0x42u8);
+    v.push(0x66u8);
+    v.push(0x35u8);
+    v.push(0xb4u8);
+    v.push(0x50u8);
+    v.push(0x9fu8);
+    v.push(0x09u8);
+    v.push(0x70u8);
+    v.push(0x7eu8);
+    v.push(0x37u8);
+    v.push(0x87u8);
+    v.push(0x63u8);
+    v.push(0x0bu8);
+    v.push(0xdbu8);
+    v.push(0x62u8);
+    v.push(0x16u8);
+    v.push(0x55u8);
+    v.push(0xffu8);
+    v.push(0xa5u8);
+    v.push(0x4fu8);
+    v.push(0x58u8);
+    v.push(0x84u8);
+    v.push(0x08u8);
+    v.push(0x8cu8);
+    v.push(0xccu8);
+    v.push(0x00u8);
+    v.push(0x0fu8);
+    v.push(0x81u8);
+    v.push(0x43u8);
+    v.push(0x64u8);
+    v.push(0x14u8);
+    return v;
+}
+
+fn __go_sha3_vec_len384_104_digest() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x3au8);
+    v.push(0x4fu8);
+    v.push(0x3bu8);
+    v.push(0x62u8);
+    v.push(0x84u8);
+    v.push(0xe5u8);
+    v.push(0x71u8);
+    v.push(0x23u8);
+    v.push(0x88u8);
+    v.push(0x84u8);
+    v.push(0xe9u8);
+    v.push(0x56u8);
+    v.push(0x55u8);
+    v.push(0xe8u8);
+    v.push(0xc8u8);
+    v.push(0xa6u8);
+    v.push(0x0eu8);
+    v.push(0x06u8);
+    v.push(0x8eu8);
+    v.push(0x40u8);
+    v.push(0x59u8);
+    v.push(0xa9u8);
+    v.push(0x73u8);
+    v.push(0x4au8);
+    v.push(0xbcu8);
+    v.push(0x08u8);
+    v.push(0x82u8);
+    v.push(0x3au8);
+    v.push(0x90u8);
+    v.push(0x0du8);
+    v.push(0x16u8);
+    v.push(0x15u8);
+    v.push(0x92u8);
+    v.push(0x86u8);
+    v.push(0x02u8);
+    v.push(0x43u8);
+    v.push(0xf0u8);
+    v.push(0x06u8);
+    v.push(0x19u8);
+    v.push(0xaeu8);
+    v.push(0x69u8);
+    v.push(0x9au8);
+    v.push(0x29u8);
+    v.push(0x09u8);
+    v.push(0x2eu8);
+    v.push(0xd9u8);
+    v.push(0x1au8);
+    v.push(0x16u8);
+    return v;
+}
+
+fn __go_sha3_vec_len384_105_digest() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0xcbu8);
+    v.push(0x73u8);
+    v.push(0xabu8);
+    v.push(0x2fu8);
+    v.push(0x8fu8);
+    v.push(0x5fu8);
+    v.push(0xbbu8);
+    v.push(0x13u8);
+    v.push(0xf0u8);
+    v.push(0xe1u8);
+    v.push(0x15u8);
+    v.push(0xa7u8);
+    v.push(0x06u8);
+    v.push(0x2bu8);
+    v.push(0xa1u8);
+    v.push(0x64u8);
+    v.push(0x4au8);
+    v.push(0xa1u8);
+    v.push(0x65u8);
+    v.push(0x34u8);
+    v.push(0xaau8);
+    v.push(0x80u8);
+    v.push(0xd0u8);
+    v.push(0x76u8);
+    v.push(0xefu8);
+    v.push(0x27u8);
+    v.push(0xf8u8);
+    v.push(0x55u8);
+    v.push(0x0du8);
+    v.push(0xebu8);
+    v.push(0x90u8);
+    v.push(0x0du8);
+    v.push(0x89u8);
+    v.push(0xbdu8);
+    v.push(0xfau8);
+    v.push(0x16u8);
+    v.push(0x9bu8);
+    v.push(0x45u8);
+    v.push(0x07u8);
+    v.push(0x32u8);
+    v.push(0x23u8);
+    v.push(0xacu8);
+    v.push(0xadu8);
+    v.push(0xb6u8);
+    v.push(0x00u8);
+    v.push(0x12u8);
+    v.push(0x04u8);
+    v.push(0xd3u8);
+    return v;
+}
+
+fn __go_sha3_vec_x100_digest() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x62u8);
+    v.push(0xebu8);
+    v.push(0x90u8);
+    v.push(0xcdu8);
+    v.push(0xf1u8);
+    v.push(0x4bu8);
+    v.push(0x6fu8);
+    v.push(0xdfu8);
+    v.push(0x14u8);
+    v.push(0xa4u8);
+    v.push(0xe5u8);
+    v.push(0x42u8);
+    v.push(0xe8u8);
+    v.push(0x83u8);
+    v.push(0x0fu8);
+    v.push(0x03u8);
+    v.push(0xebu8);
+    v.push(0xcdu8);
+    v.push(0x6au8);
+    v.push(0x73u8);
+    v.push(0xfbu8);
+    v.push(0x31u8);
+    v.push(0xefu8);
+    v.push(0x27u8);
+    v.push(0xe2u8);
+    v.push(0x64u8);
+    v.push(0x08u8);
+    v.push(0x7du8);
+    v.push(0x48u8);
+    v.push(0x5bu8);
+    v.push(0x48u8);
+    v.push(0x85u8);
+    return v;
+}
+
+fn __go_sha3_vec_abcdef_256_digest() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x59u8);
+    v.push(0x89u8);
+    v.push(0x0cu8);
+    v.push(0x1du8);
+    v.push(0x18u8);
+    v.push(0x3au8);
+    v.push(0xa2u8);
+    v.push(0x79u8);
+    v.push(0x50u8);
+    v.push(0x57u8);
+    v.push(0x50u8);
+    v.push(0x42u8);
+    v.push(0x2eu8);
+    v.push(0x63u8);
+    v.push(0x84u8);
+    v.push(0xccu8);
+    v.push(0xb1u8);
+    v.push(0x49u8);
+    v.push(0x9cu8);
+    v.push(0x79u8);
+    v.push(0x38u8);
+    v.push(0x72u8);
+    v.push(0xd6u8);
+    v.push(0xf3u8);
+    v.push(0x1bu8);
+    v.push(0xb3u8);
+    v.push(0xbcu8);
+    v.push(0xaau8);
+    v.push(0x4bu8);
+    v.push(0xc9u8);
+    v.push(0xf5u8);
+    v.push(0xa5u8);
+    return v;
+}
+
+fn __go_sha3_vec_abcdef_224_digest() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0xceu8);
+    v.push(0xb3u8);
+    v.push(0xf4u8);
+    v.push(0xcdu8);
+    v.push(0x85u8);
+    v.push(0xafu8);
+    v.push(0x08u8);
+    v.push(0x11u8);
+    v.push(0x20u8);
+    v.push(0xbfu8);
+    v.push(0x69u8);
+    v.push(0xecu8);
+    v.push(0xf7u8);
+    v.push(0x6bu8);
+    v.push(0xf6u8);
+    v.push(0x12u8);
+    v.push(0x32u8);
+    v.push(0xbdu8);
+    v.push(0x5du8);
+    v.push(0x81u8);
+    v.push(0x08u8);
+    v.push(0x66u8);
+    v.push(0xf0u8);
+    v.push(0xecu8);
+    v.push(0xa3u8);
+    v.push(0xc8u8);
+    v.push(0x90u8);
+    v.push(0x7du8);
+    return v;
+}
+
+fn __go_sha3_vec_abcdef_384_digest() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0xd7u8);
+    v.push(0x74u8);
+    v.push(0x60u8);
+    v.push(0xb0u8);
+    v.push(0xceu8);
+    v.push(0x61u8);
+    v.push(0x09u8);
+    v.push(0x16u8);
+    v.push(0x84u8);
+    v.push(0x80u8);
+    v.push(0xe2u8);
+    v.push(0x79u8);
+    v.push(0xa8u8);
+    v.push(0x1au8);
+    v.push(0xf3u8);
+    v.push(0x2fu8);
+    v.push(0xacu8);
+    v.push(0xb6u8);
+    v.push(0x89u8);
+    v.push(0xabu8);
+    v.push(0x96u8);
+    v.push(0xe2u8);
+    v.push(0x26u8);
+    v.push(0x23u8);
+    v.push(0xf0u8);
+    v.push(0x12u8);
+    v.push(0x2fu8);
+    v.push(0xf3u8);
+    v.push(0xa1u8);
+    v.push(0x0eu8);
+    v.push(0xadu8);
+    v.push(0x26u8);
+    v.push(0x3du8);
+    v.push(0xb6u8);
+    v.push(0x60u8);
+    v.push(0x7fu8);
+    v.push(0x83u8);
+    v.push(0x87u8);
+    v.push(0x6au8);
+    v.push(0x84u8);
+    v.push(0x3du8);
+    v.push(0x32u8);
+    v.push(0x64u8);
+    v.push(0xdcu8);
+    v.push(0x2au8);
+    v.push(0x86u8);
+    v.push(0x38u8);
+    v.push(0x05u8);
+    return v;
+}
+
+fn __go_sha3_vec_abcdef_512_digest() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x01u8);
+    v.push(0x30u8);
+    v.push(0x9au8);
+    v.push(0x45u8);
+    v.push(0xc5u8);
+    v.push(0x7cu8);
+    v.push(0xd7u8);
+    v.push(0xfau8);
+    v.push(0xefu8);
+    v.push(0x9eu8);
+    v.push(0xe6u8);
+    v.push(0xbbu8);
+    v.push(0x95u8);
+    v.push(0xfeu8);
+    v.push(0xd2u8);
+    v.push(0x9eu8);
+    v.push(0x5eu8);
+    v.push(0x2eu8);
+    v.push(0x03u8);
+    v.push(0x12u8);
+    v.push(0xafu8);
+    v.push(0x12u8);
+    v.push(0xa9u8);
+    v.push(0x5fu8);
+    v.push(0xffu8);
+    v.push(0xeeu8);
+    v.push(0xe3u8);
+    v.push(0x40u8);
+    v.push(0xe5u8);
+    v.push(0xe5u8);
+    v.push(0x94u8);
+    v.push(0x8bu8);
+    v.push(0x46u8);
+    v.push(0x52u8);
+    v.push(0xd2u8);
+    v.push(0x6au8);
+    v.push(0xe4u8);
+    v.push(0xb7u8);
+    v.push(0x59u8);
+    v.push(0x76u8);
+    v.push(0xa5u8);
+    v.push(0x3cu8);
+    v.push(0xc1u8);
+    v.push(0x61u8);
+    v.push(0x21u8);
+    v.push(0x41u8);
+    v.push(0xafu8);
+    v.push(0x6eu8);
+    v.push(0x24u8);
+    v.push(0xdfu8);
+    v.push(0x36u8);
+    v.push(0x51u8);
+    v.push(0x7au8);
+    v.push(0x61u8);
+    v.push(0xf4u8);
+    v.push(0x6au8);
+    v.push(0x1au8);
+    v.push(0x05u8);
+    v.push(0xf5u8);
+    v.push(0x9cu8);
+    v.push(0xf6u8);
+    v.push(0x67u8);
+    v.push(0x04u8);
+    v.push(0x6au8);
+    return v;
+}
+
+fn __go_sha3_vec_shake128_empty_32() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x7fu8);
+    v.push(0x9cu8);
+    v.push(0x2bu8);
+    v.push(0xa4u8);
+    v.push(0xe8u8);
+    v.push(0x8fu8);
+    v.push(0x82u8);
+    v.push(0x7du8);
+    v.push(0x61u8);
+    v.push(0x60u8);
+    v.push(0x45u8);
+    v.push(0x50u8);
+    v.push(0x76u8);
+    v.push(0x05u8);
+    v.push(0x85u8);
+    v.push(0x3eu8);
+    v.push(0xd7u8);
+    v.push(0x3bu8);
+    v.push(0x80u8);
+    v.push(0x93u8);
+    v.push(0xf6u8);
+    v.push(0xefu8);
+    v.push(0xbcu8);
+    v.push(0x88u8);
+    v.push(0xebu8);
+    v.push(0x1au8);
+    v.push(0x6eu8);
+    v.push(0xacu8);
+    v.push(0xfau8);
+    v.push(0x66u8);
+    v.push(0xefu8);
+    v.push(0x26u8);
+    return v;
+}
+
+fn __go_sha3_vec_shake128_empty_64() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x7fu8);
+    v.push(0x9cu8);
+    v.push(0x2bu8);
+    v.push(0xa4u8);
+    v.push(0xe8u8);
+    v.push(0x8fu8);
+    v.push(0x82u8);
+    v.push(0x7du8);
+    v.push(0x61u8);
+    v.push(0x60u8);
+    v.push(0x45u8);
+    v.push(0x50u8);
+    v.push(0x76u8);
+    v.push(0x05u8);
+    v.push(0x85u8);
+    v.push(0x3eu8);
+    v.push(0xd7u8);
+    v.push(0x3bu8);
+    v.push(0x80u8);
+    v.push(0x93u8);
+    v.push(0xf6u8);
+    v.push(0xefu8);
+    v.push(0xbcu8);
+    v.push(0x88u8);
+    v.push(0xebu8);
+    v.push(0x1au8);
+    v.push(0x6eu8);
+    v.push(0xacu8);
+    v.push(0xfau8);
+    v.push(0x66u8);
+    v.push(0xefu8);
+    v.push(0x26u8);
+    v.push(0x3cu8);
+    v.push(0xb1u8);
+    v.push(0xeeu8);
+    v.push(0xa9u8);
+    v.push(0x88u8);
+    v.push(0x00u8);
+    v.push(0x4bu8);
+    v.push(0x93u8);
+    v.push(0x10u8);
+    v.push(0x3cu8);
+    v.push(0xfbu8);
+    v.push(0x0au8);
+    v.push(0xeeu8);
+    v.push(0xfdu8);
+    v.push(0x2au8);
+    v.push(0x68u8);
+    v.push(0x6eu8);
+    v.push(0x01u8);
+    v.push(0xfau8);
+    v.push(0x4au8);
+    v.push(0x58u8);
+    v.push(0xe8u8);
+    v.push(0xa3u8);
+    v.push(0x63u8);
+    v.push(0x9cu8);
+    v.push(0xa8u8);
+    v.push(0xa1u8);
+    v.push(0xe3u8);
+    v.push(0xf9u8);
+    v.push(0xaeu8);
+    v.push(0x57u8);
+    v.push(0xe2u8);
+    return v;
+}
+
+fn __go_sha3_vec_shake128_abc_32() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x58u8);
+    v.push(0x81u8);
+    v.push(0x09u8);
+    v.push(0x2du8);
+    v.push(0xd8u8);
+    v.push(0x18u8);
+    v.push(0xbfu8);
+    v.push(0x5cu8);
+    v.push(0xf8u8);
+    v.push(0xa3u8);
+    v.push(0xddu8);
+    v.push(0xb7u8);
+    v.push(0x93u8);
+    v.push(0xfbu8);
+    v.push(0xcbu8);
+    v.push(0xa7u8);
+    v.push(0x40u8);
+    v.push(0x97u8);
+    v.push(0xd5u8);
+    v.push(0xc5u8);
+    v.push(0x26u8);
+    v.push(0xa6u8);
+    v.push(0xd3u8);
+    v.push(0x5fu8);
+    v.push(0x97u8);
+    v.push(0xb8u8);
+    v.push(0x33u8);
+    v.push(0x51u8);
+    v.push(0x94u8);
+    v.push(0x0fu8);
+    v.push(0x2cu8);
+    v.push(0xc8u8);
+    return v;
+}
+
+fn __go_sha3_vec_shake128_abc_64() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x58u8);
+    v.push(0x81u8);
+    v.push(0x09u8);
+    v.push(0x2du8);
+    v.push(0xd8u8);
+    v.push(0x18u8);
+    v.push(0xbfu8);
+    v.push(0x5cu8);
+    v.push(0xf8u8);
+    v.push(0xa3u8);
+    v.push(0xddu8);
+    v.push(0xb7u8);
+    v.push(0x93u8);
+    v.push(0xfbu8);
+    v.push(0xcbu8);
+    v.push(0xa7u8);
+    v.push(0x40u8);
+    v.push(0x97u8);
+    v.push(0xd5u8);
+    v.push(0xc5u8);
+    v.push(0x26u8);
+    v.push(0xa6u8);
+    v.push(0xd3u8);
+    v.push(0x5fu8);
+    v.push(0x97u8);
+    v.push(0xb8u8);
+    v.push(0x33u8);
+    v.push(0x51u8);
+    v.push(0x94u8);
+    v.push(0x0fu8);
+    v.push(0x2cu8);
+    v.push(0xc8u8);
+    v.push(0x44u8);
+    v.push(0xc5u8);
+    v.push(0x0au8);
+    v.push(0xf3u8);
+    v.push(0x2au8);
+    v.push(0xcdu8);
+    v.push(0x3fu8);
+    v.push(0x2cu8);
+    v.push(0xddu8);
+    v.push(0x06u8);
+    v.push(0x65u8);
+    v.push(0x68u8);
+    v.push(0x70u8);
+    v.push(0x6fu8);
+    v.push(0x50u8);
+    v.push(0x9bu8);
+    v.push(0xc1u8);
+    v.push(0xbdu8);
+    v.push(0xdeu8);
+    v.push(0x58u8);
+    v.push(0x29u8);
+    v.push(0x5du8);
+    v.push(0xaeu8);
+    v.push(0x3fu8);
+    v.push(0x89u8);
+    v.push(0x1au8);
+    v.push(0x9au8);
+    v.push(0x0fu8);
+    v.push(0xcau8);
+    v.push(0x57u8);
+    v.push(0x83u8);
+    v.push(0x78u8);
+    return v;
+}
+
+fn __go_sha3_vec_shake128_abc_100() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x58u8);
+    v.push(0x81u8);
+    v.push(0x09u8);
+    v.push(0x2du8);
+    v.push(0xd8u8);
+    v.push(0x18u8);
+    v.push(0xbfu8);
+    v.push(0x5cu8);
+    v.push(0xf8u8);
+    v.push(0xa3u8);
+    v.push(0xddu8);
+    v.push(0xb7u8);
+    v.push(0x93u8);
+    v.push(0xfbu8);
+    v.push(0xcbu8);
+    v.push(0xa7u8);
+    v.push(0x40u8);
+    v.push(0x97u8);
+    v.push(0xd5u8);
+    v.push(0xc5u8);
+    v.push(0x26u8);
+    v.push(0xa6u8);
+    v.push(0xd3u8);
+    v.push(0x5fu8);
+    v.push(0x97u8);
+    v.push(0xb8u8);
+    v.push(0x33u8);
+    v.push(0x51u8);
+    v.push(0x94u8);
+    v.push(0x0fu8);
+    v.push(0x2cu8);
+    v.push(0xc8u8);
+    v.push(0x44u8);
+    v.push(0xc5u8);
+    v.push(0x0au8);
+    v.push(0xf3u8);
+    v.push(0x2au8);
+    v.push(0xcdu8);
+    v.push(0x3fu8);
+    v.push(0x2cu8);
+    v.push(0xddu8);
+    v.push(0x06u8);
+    v.push(0x65u8);
+    v.push(0x68u8);
+    v.push(0x70u8);
+    v.push(0x6fu8);
+    v.push(0x50u8);
+    v.push(0x9bu8);
+    v.push(0xc1u8);
+    v.push(0xbdu8);
+    v.push(0xdeu8);
+    v.push(0x58u8);
+    v.push(0x29u8);
+    v.push(0x5du8);
+    v.push(0xaeu8);
+    v.push(0x3fu8);
+    v.push(0x89u8);
+    v.push(0x1au8);
+    v.push(0x9au8);
+    v.push(0x0fu8);
+    v.push(0xcau8);
+    v.push(0x57u8);
+    v.push(0x83u8);
+    v.push(0x78u8);
+    v.push(0x9au8);
+    v.push(0x41u8);
+    v.push(0xf8u8);
+    v.push(0x61u8);
+    v.push(0x12u8);
+    v.push(0x14u8);
+    v.push(0xceu8);
+    v.push(0x61u8);
+    v.push(0x23u8);
+    v.push(0x94u8);
+    v.push(0xdfu8);
+    v.push(0x28u8);
+    v.push(0x6au8);
+    v.push(0x62u8);
+    v.push(0xd1u8);
+    v.push(0xa2u8);
+    v.push(0x25u8);
+    v.push(0x2au8);
+    v.push(0xa9u8);
+    v.push(0x4du8);
+    v.push(0xb9u8);
+    v.push(0xc5u8);
+    v.push(0x38u8);
+    v.push(0x95u8);
+    v.push(0x6cu8);
+    v.push(0x71u8);
+    v.push(0x7du8);
+    v.push(0xc2u8);
+    v.push(0xbeu8);
+    v.push(0xd4u8);
+    v.push(0xf2u8);
+    v.push(0x32u8);
+    v.push(0xa0u8);
+    v.push(0x29u8);
+    v.push(0x4cu8);
+    v.push(0x85u8);
+    return v;
+}
+
+fn __go_sha3_vec_shake256_abc_32() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x48u8);
+    v.push(0x33u8);
+    v.push(0x66u8);
+    v.push(0x60u8);
+    v.push(0x13u8);
+    v.push(0x60u8);
+    v.push(0xa8u8);
+    v.push(0x77u8);
+    v.push(0x1cu8);
+    v.push(0x68u8);
+    v.push(0x63u8);
+    v.push(0x08u8);
+    v.push(0x0cu8);
+    v.push(0xc4u8);
+    v.push(0x11u8);
+    v.push(0x4du8);
+    v.push(0x8du8);
+    v.push(0xb4u8);
+    v.push(0x45u8);
+    v.push(0x30u8);
+    v.push(0xf8u8);
+    v.push(0xf1u8);
+    v.push(0xe1u8);
+    v.push(0xeeu8);
+    v.push(0x4fu8);
+    v.push(0x94u8);
+    v.push(0xeau8);
+    v.push(0x37u8);
+    v.push(0xe7u8);
+    v.push(0x8bu8);
+    v.push(0x57u8);
+    v.push(0x39u8);
+    return v;
+}
+
+fn __go_sha3_vec_shake256_abc_64() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x48u8);
+    v.push(0x33u8);
+    v.push(0x66u8);
+    v.push(0x60u8);
+    v.push(0x13u8);
+    v.push(0x60u8);
+    v.push(0xa8u8);
+    v.push(0x77u8);
+    v.push(0x1cu8);
+    v.push(0x68u8);
+    v.push(0x63u8);
+    v.push(0x08u8);
+    v.push(0x0cu8);
+    v.push(0xc4u8);
+    v.push(0x11u8);
+    v.push(0x4du8);
+    v.push(0x8du8);
+    v.push(0xb4u8);
+    v.push(0x45u8);
+    v.push(0x30u8);
+    v.push(0xf8u8);
+    v.push(0xf1u8);
+    v.push(0xe1u8);
+    v.push(0xeeu8);
+    v.push(0x4fu8);
+    v.push(0x94u8);
+    v.push(0xeau8);
+    v.push(0x37u8);
+    v.push(0xe7u8);
+    v.push(0x8bu8);
+    v.push(0x57u8);
+    v.push(0x39u8);
+    v.push(0xd5u8);
+    v.push(0xa1u8);
+    v.push(0x5bu8);
+    v.push(0xefu8);
+    v.push(0x18u8);
+    v.push(0x6au8);
+    v.push(0x53u8);
+    v.push(0x86u8);
+    v.push(0xc7u8);
+    v.push(0x57u8);
+    v.push(0x44u8);
+    v.push(0xc0u8);
+    v.push(0x52u8);
+    v.push(0x7eu8);
+    v.push(0x1fu8);
+    v.push(0xaau8);
+    v.push(0x9fu8);
+    v.push(0x87u8);
+    v.push(0x26u8);
+    v.push(0xe4u8);
+    v.push(0x62u8);
+    v.push(0xa1u8);
+    v.push(0x2au8);
+    v.push(0x4fu8);
+    v.push(0xebu8);
+    v.push(0x06u8);
+    v.push(0xbdu8);
+    v.push(0x88u8);
+    v.push(0x01u8);
+    v.push(0xe7u8);
+    v.push(0x51u8);
+    v.push(0xe4u8);
+    return v;
+}
+
+fn __go_sha3_vec_shake256_abc_100() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x48u8);
+    v.push(0x33u8);
+    v.push(0x66u8);
+    v.push(0x60u8);
+    v.push(0x13u8);
+    v.push(0x60u8);
+    v.push(0xa8u8);
+    v.push(0x77u8);
+    v.push(0x1cu8);
+    v.push(0x68u8);
+    v.push(0x63u8);
+    v.push(0x08u8);
+    v.push(0x0cu8);
+    v.push(0xc4u8);
+    v.push(0x11u8);
+    v.push(0x4du8);
+    v.push(0x8du8);
+    v.push(0xb4u8);
+    v.push(0x45u8);
+    v.push(0x30u8);
+    v.push(0xf8u8);
+    v.push(0xf1u8);
+    v.push(0xe1u8);
+    v.push(0xeeu8);
+    v.push(0x4fu8);
+    v.push(0x94u8);
+    v.push(0xeau8);
+    v.push(0x37u8);
+    v.push(0xe7u8);
+    v.push(0x8bu8);
+    v.push(0x57u8);
+    v.push(0x39u8);
+    v.push(0xd5u8);
+    v.push(0xa1u8);
+    v.push(0x5bu8);
+    v.push(0xefu8);
+    v.push(0x18u8);
+    v.push(0x6au8);
+    v.push(0x53u8);
+    v.push(0x86u8);
+    v.push(0xc7u8);
+    v.push(0x57u8);
+    v.push(0x44u8);
+    v.push(0xc0u8);
+    v.push(0x52u8);
+    v.push(0x7eu8);
+    v.push(0x1fu8);
+    v.push(0xaau8);
+    v.push(0x9fu8);
+    v.push(0x87u8);
+    v.push(0x26u8);
+    v.push(0xe4u8);
+    v.push(0x62u8);
+    v.push(0xa1u8);
+    v.push(0x2au8);
+    v.push(0x4fu8);
+    v.push(0xebu8);
+    v.push(0x06u8);
+    v.push(0xbdu8);
+    v.push(0x88u8);
+    v.push(0x01u8);
+    v.push(0xe7u8);
+    v.push(0x51u8);
+    v.push(0xe4u8);
+    v.push(0x13u8);
+    v.push(0x85u8);
+    v.push(0x14u8);
+    v.push(0x12u8);
+    v.push(0x04u8);
+    v.push(0xf3u8);
+    v.push(0x29u8);
+    v.push(0x97u8);
+    v.push(0x9fu8);
+    v.push(0xd3u8);
+    v.push(0x04u8);
+    v.push(0x7au8);
+    v.push(0x13u8);
+    v.push(0xc5u8);
+    v.push(0x65u8);
+    v.push(0x77u8);
+    v.push(0x24u8);
+    v.push(0xadu8);
+    v.push(0xa6u8);
+    v.push(0x4du8);
+    v.push(0x24u8);
+    v.push(0x70u8);
+    v.push(0x15u8);
+    v.push(0x7bu8);
+    v.push(0x3cu8);
+    v.push(0xdcu8);
+    v.push(0x28u8);
+    v.push(0x86u8);
+    v.push(0x20u8);
+    v.push(0x94u8);
+    v.push(0x4du8);
+    v.push(0x78u8);
+    v.push(0xdbu8);
+    v.push(0xcdu8);
+    v.push(0xdbu8);
+    v.push(0xd9u8);
+    return v;
+}
+
+fn __go_sha3_vec_shake256_fox_64() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x2fu8);
+    v.push(0x67u8);
+    v.push(0x13u8);
+    v.push(0x43u8);
+    v.push(0xd9u8);
+    v.push(0xb2u8);
+    v.push(0xe1u8);
+    v.push(0x60u8);
+    v.push(0x4du8);
+    v.push(0xc9u8);
+    v.push(0xdcu8);
+    v.push(0xf0u8);
+    v.push(0x75u8);
+    v.push(0x3eu8);
+    v.push(0x5fu8);
+    v.push(0xe1u8);
+    v.push(0x5cu8);
+    v.push(0x7cu8);
+    v.push(0x64u8);
+    v.push(0xa0u8);
+    v.push(0xd2u8);
+    v.push(0x83u8);
+    v.push(0xcbu8);
+    v.push(0xbfu8);
+    v.push(0x72u8);
+    v.push(0x2du8);
+    v.push(0x41u8);
+    v.push(0x1au8);
+    v.push(0x0eu8);
+    v.push(0x36u8);
+    v.push(0xf6u8);
+    v.push(0xcau8);
+    v.push(0x1du8);
+    v.push(0x01u8);
+    v.push(0xd1u8);
+    v.push(0x36u8);
+    v.push(0x9au8);
+    v.push(0x23u8);
+    v.push(0x53u8);
+    v.push(0x9cu8);
+    v.push(0xd8u8);
+    v.push(0x0fu8);
+    v.push(0x7cu8);
+    v.push(0x05u8);
+    v.push(0x4bu8);
+    v.push(0x6eu8);
+    v.push(0x5du8);
+    v.push(0xafu8);
+    v.push(0x9cu8);
+    v.push(0x96u8);
+    v.push(0x2cu8);
+    v.push(0xadu8);
+    v.push(0x5bu8);
+    v.push(0x8eu8);
+    v.push(0xd5u8);
+    v.push(0xbdu8);
+    v.push(0x11u8);
+    v.push(0x99u8);
+    v.push(0x8bu8);
+    v.push(0x40u8);
+    v.push(0xd5u8);
+    v.push(0x73u8);
+    v.push(0x44u8);
+    v.push(0x42u8);
+    return v;
+}
+
+fn __go_sha3_vec_shake128_stream_read1() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x58u8);
+    v.push(0x81u8);
+    v.push(0x09u8);
+    v.push(0x2du8);
+    v.push(0xd8u8);
+    v.push(0x18u8);
+    v.push(0xbfu8);
+    v.push(0x5cu8);
+    v.push(0xf8u8);
+    v.push(0xa3u8);
+    v.push(0xddu8);
+    v.push(0xb7u8);
+    v.push(0x93u8);
+    v.push(0xfbu8);
+    v.push(0xcbu8);
+    v.push(0xa7u8);
+    return v;
+}
+
+fn __go_sha3_vec_shake128_stream_read2() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x40u8);
+    v.push(0x97u8);
+    v.push(0xd5u8);
+    v.push(0xc5u8);
+    v.push(0x26u8);
+    v.push(0xa6u8);
+    v.push(0xd3u8);
+    v.push(0x5fu8);
+    v.push(0x97u8);
+    v.push(0xb8u8);
+    v.push(0x33u8);
+    v.push(0x51u8);
+    v.push(0x94u8);
+    v.push(0x0fu8);
+    v.push(0x2cu8);
+    v.push(0xc8u8);
+    return v;
+}
+
+fn __go_sha3_vec_shake256_read64() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x48u8);
+    v.push(0x33u8);
+    v.push(0x66u8);
+    v.push(0x60u8);
+    v.push(0x13u8);
+    v.push(0x60u8);
+    v.push(0xa8u8);
+    v.push(0x77u8);
+    v.push(0x1cu8);
+    v.push(0x68u8);
+    v.push(0x63u8);
+    v.push(0x08u8);
+    v.push(0x0cu8);
+    v.push(0xc4u8);
+    v.push(0x11u8);
+    v.push(0x4du8);
+    v.push(0x8du8);
+    v.push(0xb4u8);
+    v.push(0x45u8);
+    v.push(0x30u8);
+    v.push(0xf8u8);
+    v.push(0xf1u8);
+    v.push(0xe1u8);
+    v.push(0xeeu8);
+    v.push(0x4fu8);
+    v.push(0x94u8);
+    v.push(0xeau8);
+    v.push(0x37u8);
+    v.push(0xe7u8);
+    v.push(0x8bu8);
+    v.push(0x57u8);
+    v.push(0x39u8);
+    v.push(0xd5u8);
+    v.push(0xa1u8);
+    v.push(0x5bu8);
+    v.push(0xefu8);
+    v.push(0x18u8);
+    v.push(0x6au8);
+    v.push(0x53u8);
+    v.push(0x86u8);
+    v.push(0xc7u8);
+    v.push(0x57u8);
+    v.push(0x44u8);
+    v.push(0xc0u8);
+    v.push(0x52u8);
+    v.push(0x7eu8);
+    v.push(0x1fu8);
+    v.push(0xaau8);
+    v.push(0x9fu8);
+    v.push(0x87u8);
+    v.push(0x26u8);
+    v.push(0xe4u8);
+    v.push(0x62u8);
+    v.push(0xa1u8);
+    v.push(0x2au8);
+    v.push(0x4fu8);
+    v.push(0xebu8);
+    v.push(0x06u8);
+    v.push(0xbdu8);
+    v.push(0x88u8);
+    v.push(0x01u8);
+    v.push(0xe7u8);
+    v.push(0x51u8);
+    v.push(0xe4u8);
+    return v;
+}
+
+fn __go_sha3_vec_shake256_read_after() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x13u8);
+    v.push(0x85u8);
+    v.push(0x14u8);
+    v.push(0x12u8);
+    v.push(0x04u8);
+    v.push(0xf3u8);
+    v.push(0x29u8);
+    v.push(0x97u8);
+    v.push(0x9fu8);
+    v.push(0xd3u8);
+    v.push(0x04u8);
+    v.push(0x7au8);
+    v.push(0x13u8);
+    v.push(0xc5u8);
+    v.push(0x65u8);
+    v.push(0x77u8);
+    v.push(0x24u8);
+    v.push(0xadu8);
+    v.push(0xa6u8);
+    v.push(0x4du8);
+    v.push(0x24u8);
+    v.push(0x70u8);
+    v.push(0x15u8);
+    v.push(0x7bu8);
+    v.push(0x3cu8);
+    v.push(0xdcu8);
+    v.push(0x28u8);
+    v.push(0x86u8);
+    v.push(0x20u8);
+    v.push(0x94u8);
+    v.push(0x4du8);
+    v.push(0x78u8);
+    return v;
+}
+
+fn __go_sha3_vec_cshake128_abc_32() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0xefu8);
+    v.push(0xb2u8);
+    v.push(0x40u8);
+    v.push(0xa8u8);
+    v.push(0xd8u8);
+    v.push(0x78u8);
+    v.push(0x53u8);
+    v.push(0x9bu8);
+    v.push(0xddu8);
+    v.push(0x54u8);
+    v.push(0x04u8);
+    v.push(0xacu8);
+    v.push(0x7eu8);
+    v.push(0x06u8);
+    v.push(0x28u8);
+    v.push(0xf8u8);
+    v.push(0x22u8);
+    v.push(0xfdu8);
+    v.push(0xf6u8);
+    v.push(0xc7u8);
+    v.push(0xaeu8);
+    v.push(0x4eu8);
+    v.push(0xefu8);
+    v.push(0x20u8);
+    v.push(0x25u8);
+    v.push(0x64u8);
+    v.push(0x95u8);
+    v.push(0x8au8);
+    v.push(0x3cu8);
+    v.push(0xf5u8);
+    v.push(0x6eu8);
+    v.push(0x07u8);
+    return v;
+}
+
+fn __go_sha3_vec_cshake256_abc_64() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x44u8);
+    v.push(0x65u8);
+    v.push(0xb8u8);
+    v.push(0xbdu8);
+    v.push(0x9au8);
+    v.push(0x7eu8);
+    v.push(0x8fu8);
+    v.push(0xeau8);
+    v.push(0x02u8);
+    v.push(0xc9u8);
+    v.push(0xbbu8);
+    v.push(0x18u8);
+    v.push(0x7bu8);
+    v.push(0x7du8);
+    v.push(0x59u8);
+    v.push(0x96u8);
+    v.push(0x09u8);
+    v.push(0x5au8);
+    v.push(0x78u8);
+    v.push(0xcfu8);
+    v.push(0x17u8);
+    v.push(0x8eu8);
+    v.push(0xd4u8);
+    v.push(0xb6u8);
+    v.push(0xb1u8);
+    v.push(0xeau8);
+    v.push(0x85u8);
+    v.push(0x40u8);
+    v.push(0xfeu8);
+    v.push(0x6fu8);
+    v.push(0x0bu8);
+    v.push(0xdbu8);
+    v.push(0x1fu8);
+    v.push(0x6fu8);
+    v.push(0xecu8);
+    v.push(0x4au8);
+    v.push(0x9eu8);
+    v.push(0xe8u8);
+    v.push(0x4fu8);
+    v.push(0x40u8);
+    v.push(0x86u8);
+    v.push(0x56u8);
+    v.push(0x6fu8);
+    v.push(0x91u8);
+    v.push(0x7fu8);
+    v.push(0xcfu8);
+    v.push(0xebu8);
+    v.push(0x0eu8);
+    v.push(0xd7u8);
+    v.push(0x35u8);
+    v.push(0xccu8);
+    v.push(0xe1u8);
+    v.push(0x81u8);
+    v.push(0x4du8);
+    v.push(0x0fu8);
+    v.push(0x58u8);
+    v.push(0x9bu8);
+    v.push(0x27u8);
+    v.push(0xa2u8);
+    v.push(0x7bu8);
+    v.push(0x13u8);
+    v.push(0xf5u8);
+    v.push(0xc9u8);
+    v.push(0x2au8);
+    return v;
+}
+
+fn __go_sha3_vec_cshake128_test_custom_abc_32() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x17u8);
+    v.push(0xb5u8);
+    v.push(0x12u8);
+    v.push(0xedu8);
+    v.push(0x6fu8);
+    v.push(0xaeu8);
+    v.push(0xccu8);
+    v.push(0xd1u8);
+    v.push(0x97u8);
+    v.push(0x8eu8);
+    v.push(0xb0u8);
+    v.push(0x09u8);
+    v.push(0xb4u8);
+    v.push(0x0au8);
+    v.push(0xf8u8);
+    v.push(0x7du8);
+    v.push(0x07u8);
+    v.push(0x70u8);
+    v.push(0x16u8);
+    v.push(0x0eu8);
+    v.push(0xdcu8);
+    v.push(0x51u8);
+    v.push(0x2bu8);
+    v.push(0x06u8);
+    v.push(0x6eu8);
+    v.push(0xc0u8);
+    v.push(0xb4u8);
+    v.push(0x4du8);
+    v.push(0x8cu8);
+    v.push(0x4au8);
+    v.push(0x48u8);
+    v.push(0x76u8);
+    return v;
+}
+
+fn __go_sha3_vec_cshake128_emptyns_abc_32() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x58u8);
+    v.push(0x81u8);
+    v.push(0x09u8);
+    v.push(0x2du8);
+    v.push(0xd8u8);
+    v.push(0x18u8);
+    v.push(0xbfu8);
+    v.push(0x5cu8);
+    v.push(0xf8u8);
+    v.push(0xa3u8);
+    v.push(0xddu8);
+    v.push(0xb7u8);
+    v.push(0x93u8);
+    v.push(0xfbu8);
+    v.push(0xcbu8);
+    v.push(0xa7u8);
+    v.push(0x40u8);
+    v.push(0x97u8);
+    v.push(0xd5u8);
+    v.push(0xc5u8);
+    v.push(0x26u8);
+    v.push(0xa6u8);
+    v.push(0xd3u8);
+    v.push(0x5fu8);
+    v.push(0x97u8);
+    v.push(0xb8u8);
+    v.push(0x33u8);
+    v.push(0x51u8);
+    v.push(0x94u8);
+    v.push(0x0fu8);
+    v.push(0x2cu8);
+    v.push(0xc8u8);
+    return v;
+}
+
+fn __go_sha3_vec_cshake_n() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x74u8);
+    v.push(0x65u8);
+    v.push(0x73u8);
+    v.push(0x74u8);
+    return v;
+}
+
+fn __go_sha3_vec_cshake_s() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x63u8);
+    v.push(0x75u8);
+    v.push(0x73u8);
+    v.push(0x74u8);
+    v.push(0x6fu8);
+    v.push(0x6du8);
+    return v;
+}
+
+fn __go_sha3_vec_cshake256_n() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x43u8);
+    v.push(0x53u8);
+    v.push(0x48u8);
+    v.push(0x41u8);
+    v.push(0x4bu8);
+    v.push(0x45u8);
+    v.push(0x32u8);
+    v.push(0x35u8);
+    v.push(0x36u8);
+    return v;
+}
+
+fn __go_sha3_vec_cshake256_s() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x43u8);
+    v.push(0x75u8);
+    v.push(0x73u8);
+    v.push(0x74u8);
+    v.push(0x6fu8);
+    v.push(0x6du8);
+    v.push(0x53u8);
+    v.push(0x74u8);
+    v.push(0x72u8);
+    v.push(0x69u8);
+    v.push(0x6eu8);
+    v.push(0x67u8);
+    return v;
+}
+
+fn __go_sha3_vec_marshal_fresh() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x73u8);
+    v.push(0x68u8);
+    v.push(0x61u8);
+    v.push(0x08u8);
+    v.push(0x88u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    return v;
+}
+
+fn __go_sha3_vec_marshal_abc() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x73u8);
+    v.push(0x68u8);
+    v.push(0x61u8);
+    v.push(0x08u8);
+    v.push(0x88u8);
+    v.push(0x61u8);
+    v.push(0x62u8);
+    v.push(0x63u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x03u8);
+    v.push(0x00u8);
+    return v;
+}
+
+fn __go_sha3_vec_marshal224_fresh() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x73u8);
+    v.push(0x68u8);
+    v.push(0x61u8);
+    v.push(0x08u8);
+    v.push(0x90u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    return v;
+}
+
+fn __go_sha3_vec_marshal_shake128_fresh() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x73u8);
+    v.push(0x68u8);
+    v.push(0x61u8);
+    v.push(0x09u8);
+    v.push(0xa8u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    return v;
+}
+
+fn __go_sha3_vec_marshal_keccak256_fresh() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x73u8);
+    v.push(0x68u8);
+    v.push(0x61u8);
+    v.push(0x0bu8);
+    v.push(0x88u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    return v;
+}
+
+fn __go_sha3_vec_marshal_cshake128_fresh() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x73u8);
+    v.push(0x68u8);
+    v.push(0x61u8);
+    v.push(0x0au8);
+    v.push(0xa8u8);
+    v.push(0x4cu8);
+    v.push(0x64u8);
+    v.push(0x18u8);
+    v.push(0xeeu8);
+    v.push(0xe4u8);
+    v.push(0x06u8);
+    v.push(0xc8u8);
+    v.push(0xbdu8);
+    v.push(0x40u8);
+    v.push(0xeeu8);
+    v.push(0xa6u8);
+    v.push(0x9fu8);
+    v.push(0x69u8);
+    v.push(0xa7u8);
+    v.push(0x6cu8);
+    v.push(0xd4u8);
+    v.push(0xd7u8);
+    v.push(0xd0u8);
+    v.push(0x73u8);
+    v.push(0xcau8);
+    v.push(0xb3u8);
+    v.push(0xbdu8);
+    v.push(0x92u8);
+    v.push(0x81u8);
+    v.push(0xaeu8);
+    v.push(0x6au8);
+    v.push(0xe7u8);
+    v.push(0x6eu8);
+    v.push(0x77u8);
+    v.push(0xb5u8);
+    v.push(0xa4u8);
+    v.push(0x5au8);
+    v.push(0x67u8);
+    v.push(0x36u8);
+    v.push(0x0au8);
+    v.push(0x0eu8);
+    v.push(0x0eu8);
+    v.push(0x5eu8);
+    v.push(0xf3u8);
+    v.push(0x8bu8);
+    v.push(0xadu8);
+    v.push(0x71u8);
+    v.push(0xf9u8);
+    v.push(0xebu8);
+    v.push(0x1du8);
+    v.push(0x33u8);
+    v.push(0x47u8);
+    v.push(0x96u8);
+    v.push(0xf2u8);
+    v.push(0x05u8);
+    v.push(0x1au8);
+    v.push(0xb5u8);
+    v.push(0x4bu8);
+    v.push(0x83u8);
+    v.push(0x93u8);
+    v.push(0x34u8);
+    v.push(0x8fu8);
+    v.push(0xa7u8);
+    v.push(0x10u8);
+    v.push(0x38u8);
+    v.push(0xa1u8);
+    v.push(0x09u8);
+    v.push(0x0fu8);
+    v.push(0x3fu8);
+    v.push(0xa5u8);
+    v.push(0x62u8);
+    v.push(0xeeu8);
+    v.push(0x0eu8);
+    v.push(0x39u8);
+    v.push(0x59u8);
+    v.push(0xbbu8);
+    v.push(0xaeu8);
+    v.push(0xb1u8);
+    v.push(0xc4u8);
+    v.push(0xaau8);
+    v.push(0x75u8);
+    v.push(0x23u8);
+    v.push(0xc6u8);
+    v.push(0xa2u8);
+    v.push(0xf4u8);
+    v.push(0x22u8);
+    v.push(0x57u8);
+    v.push(0x16u8);
+    v.push(0xa3u8);
+    v.push(0xc3u8);
+    v.push(0x0au8);
+    v.push(0x73u8);
+    v.push(0x64u8);
+    v.push(0x18u8);
+    v.push(0x4eu8);
+    v.push(0xbau8);
+    v.push(0x59u8);
+    v.push(0x14u8);
+    v.push(0x35u8);
+    v.push(0xedu8);
+    v.push(0x9bu8);
+    v.push(0xbau8);
+    v.push(0x3eu8);
+    v.push(0x04u8);
+    v.push(0x54u8);
+    v.push(0x45u8);
+    v.push(0x58u8);
+    v.push(0xfdu8);
+    v.push(0x34u8);
+    v.push(0x3fu8);
+    v.push(0x3au8);
+    v.push(0xe9u8);
+    v.push(0x43u8);
+    v.push(0x7cu8);
+    v.push(0xaau8);
+    v.push(0x6au8);
+    v.push(0xc5u8);
+    v.push(0x1cu8);
+    v.push(0xeau8);
+    v.push(0x82u8);
+    v.push(0x37u8);
+    v.push(0xdcu8);
+    v.push(0xd0u8);
+    v.push(0x9bu8);
+    v.push(0xfau8);
+    v.push(0xd7u8);
+    v.push(0x93u8);
+    v.push(0x6du8);
+    v.push(0x88u8);
+    v.push(0x97u8);
+    v.push(0x18u8);
+    v.push(0x8cu8);
+    v.push(0x19u8);
+    v.push(0x0bu8);
+    v.push(0xdbu8);
+    v.push(0x17u8);
+    v.push(0x52u8);
+    v.push(0x09u8);
+    v.push(0x1au8);
+    v.push(0x0eu8);
+    v.push(0x17u8);
+    v.push(0xe1u8);
+    v.push(0xe1u8);
+    v.push(0xd5u8);
+    v.push(0xb4u8);
+    v.push(0xa2u8);
+    v.push(0x81u8);
+    v.push(0xd5u8);
+    v.push(0x3cu8);
+    v.push(0x18u8);
+    v.push(0x7cu8);
+    v.push(0xc4u8);
+    v.push(0xc9u8);
+    v.push(0xa5u8);
+    v.push(0x7bu8);
+    v.push(0xc6u8);
+    v.push(0x59u8);
+    v.push(0xd8u8);
+    v.push(0xa2u8);
+    v.push(0x36u8);
+    v.push(0x3eu8);
+    v.push(0x9au8);
+    v.push(0xb3u8);
+    v.push(0x11u8);
+    v.push(0x17u8);
+    v.push(0x9au8);
+    v.push(0x3cu8);
+    v.push(0x64u8);
+    v.push(0x72u8);
+    v.push(0xccu8);
+    v.push(0x2au8);
+    v.push(0x6eu8);
+    v.push(0x88u8);
+    v.push(0xf2u8);
+    v.push(0xc5u8);
+    v.push(0x69u8);
+    v.push(0xa4u8);
+    v.push(0x6du8);
+    v.push(0x39u8);
+    v.push(0x0fu8);
+    v.push(0x83u8);
+    v.push(0x14u8);
+    v.push(0x3fu8);
+    v.push(0x94u8);
+    v.push(0x6du8);
+    v.push(0x76u8);
+    v.push(0xffu8);
+    v.push(0xb8u8);
+    v.push(0x81u8);
+    v.push(0x30u8);
+    v.push(0x4fu8);
+    v.push(0x88u8);
+    v.push(0xa6u8);
+    v.push(0xb1u8);
+    v.push(0xfau8);
+    v.push(0x27u8);
+    v.push(0x06u8);
+    v.push(0x8fu8);
+    v.push(0xf9u8);
+    v.push(0x6eu8);
+    v.push(0x14u8);
+    v.push(0x5eu8);
+    v.push(0x7bu8);
+    v.push(0xfau8);
+    v.push(0x5bu8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x01u8);
+    v.push(0x20u8);
+    v.push(0x74u8);
+    v.push(0x65u8);
+    v.push(0x73u8);
+    v.push(0x74u8);
+    v.push(0x01u8);
+    v.push(0x30u8);
+    v.push(0x63u8);
+    v.push(0x75u8);
+    v.push(0x73u8);
+    v.push(0x74u8);
+    v.push(0x6fu8);
+    v.push(0x6du8);
+    return v;
+}
+
+fn __go_sha3_vec_badmagic() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x78u8);
+    v.push(0x78u8);
+    v.push(0x78u8);
+    v.push(0x08u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    return v;
+}
+
+fn __go_sha3_vec_badmagic4() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x73u8);
+    v.push(0x68u8);
+    v.push(0x61u8);
+    v.push(0x04u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    return v;
+}
+
+fn __go_sha3_vec_magic() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x73u8);
+    v.push(0x68u8);
+    v.push(0x61u8);
+    v.push(0x08u8);
+    return v;
+}
+
+fn __go_sha3_vec_badfunc() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x73u8);
+    v.push(0x68u8);
+    v.push(0x61u8);
+    v.push(0x08u8);
+    v.push(0x64u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    return v;
+}
+
+fn __go_sha3_vec_badn() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x73u8);
+    v.push(0x68u8);
+    v.push(0x61u8);
+    v.push(0x08u8);
+    v.push(0x88u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0xc8u8);
+    v.push(0x00u8);
+    return v;
+}
+
+fn __go_sha3_vec_badstate() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0x73u8);
+    v.push(0x68u8);
+    v.push(0x61u8);
+    v.push(0x08u8);
+    v.push(0x88u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x07u8);
+    return v;
+}
