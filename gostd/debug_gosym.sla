@@ -1,0 +1,3436 @@
+// debug_gosym_body.sla — Go debug/gosym (Go symbol and line number tables),
+// task 170 wave 2, splice 64.
+// Oracle: Go 1.27.2 debug/gosym — pclntab.go, symtab.go, mirrored under
+// wave2-oracle/debug_gosym/ and sha-verified identical to the box Go tree
+// (/usr/local/go/src/, box 25027) on 2026-11-29. The pure-Python
+// first-principles model in gosym_model.py reproduces Go on synthetic
+// fixtures (MODEL-ALL-OK, 43 checks) and the Go mimic
+// (gosym-mimic_test.go) ran on the box and passed; model vs mimic
+// cross-check XCHECK-ALL-OK (28 keys).
+//
+// Shape: the full public API of Go's debug/gosym, ported faithfully.
+//   - A LineTable is a value struct holding the whole pclntab bytes plus
+//     the parsed header state (version, byte order, quantum, ptrsize,
+//     section offsets, file map). parsePclnTab runs eagerly at
+//     construction; Go parses lazily, but the observable state is the
+//     same (a malformed header leaves version ver11, exactly as Go's
+//     recover path does).
+//   - A Table is a value struct holding syms, funcs, files and objs.
+//     Syms reference their Func by index (func_idx, -1 when none);
+//     Funcs reference their Sym the same way (sym_idx, -1 when the func
+//     came from the go12 functab, whose name lives in go12_name).
+//     Go's *Func/*Sym/*Obj pointers become indices into the table's
+//     vecs; Go's map[string]*Obj Files becomes a vec of name/obj pairs.
+//   - Errors are ptr with target ids; DecodingError messages are built
+//     exactly as Go's Error(): msg + (" 'val'" if a val is present) +
+//     " at byte 0x<hex off>" (negative offs print "-0x<n>").
+//   - Strings are Vec<u8>; byte order is carried as a bool (big).
+//
+// Deliberate deviations, stated plainly:
+// - Go's LineTable.parsePclnTab recovers from panics on malformed
+//   tables and leaves a partially-parsed table; the corpus marks such
+//   a table broken and makes every go12 query return the empty / -1 /
+//   0 result Go's recover paths produce for the same input. For
+//   well-formed tables the two agree exactly.
+// - Go's findFunc / go12Funcs panic-and-recover on a truncated
+//   functab; the corpus returns the empty result instead (same
+//   observable outcome: no funcs found).
+// - Go's Table.LineToPC pre-1.2 path uses Obj.alineFromLine; the
+//   corpus ports it exactly, including the mutated-line error text.
+// - Go caches func names and interned strings in maps; the corpus
+//   reads them fresh from the bytes each time (same strings).
+// - The model (gosym_model.py) does not cover Obj.alineFromLine;
+//   the corpus ports it straight from the Go source instead.
+//
+// Codes claimed (collision-checked against the staging dir + wave2):
+// panics LIVE: none. Reserved: 77624-77627.
+// Error target ids LIVE: 900380 (DecodingError), 900381
+// (UnknownFileError), 900382 (UnknownLineError). Reserved: 900383-900389.
+
+// Pclntab versions (pclntab.go iota: verUnknown=0, ver11=1, ver12=2,
+// ver116=3, ver118=4, ver120=5).
+const GO_GOSYM_VER_UNKNOWN: i64 = 0;
+const GO_GOSYM_VER11: i64 = 1;
+const GO_GOSYM_VER12: i64 = 2;
+const GO_GOSYM_VER116: i64 = 3;
+const GO_GOSYM_VER118: i64 = 4;
+const GO_GOSYM_VER120: i64 = 5;
+
+// Pclntab magics (internal/abi/symtab.go, verified from the box).
+const GO_GOSYM_MAGIC_GO12: u64 = 0xfffffffbu64;
+const GO_GOSYM_MAGIC_GO116: u64 = 0xfffffffau64;
+const GO_GOSYM_MAGIC_GO118: u64 = 0xfffffff0u64;
+const GO_GOSYM_MAGIC_GO120: u64 = 0xfffffff1u64;
+
+// Error target ids.
+const GO_GOSYM_ERR_DECODING: i64 = 900380;
+const GO_GOSYM_ERR_UNKNOWN_FILE: i64 = 900381;
+const GO_GOSYM_ERR_UNKNOWN_LINE: i64 = 900382;
+
+struct GosGosymFileMapEntry {
+    name: Vec<u8>,
+    num: i64,
+}
+
+struct GosGosymLineTable {
+    data: Vec<u8>,
+    data_off: i64,
+    pc: u64,
+    line: i64,
+    version: i64,
+    big: bool,
+    quantum: u64,
+    ptrsize: u64,
+    text_start: u64,
+    functab_off: i64,
+    funcdata_off: i64,
+    funcnametab_off: i64,
+    cutab_off: i64,
+    filetab_off: i64,
+    pctab_off: i64,
+    nfunctab: i64,
+    nfiletab: i64,
+    broken: bool,
+    file_map: Vec<GosGosymFileMapEntry>,
+}
+
+struct GosGosymSym {
+    value: u64,
+    typ: u8,
+    name: Vec<u8>,
+    go_type: u64,
+    go_version: i64,
+    func_idx: i64,
+}
+
+struct GosGosymFunc {
+    entry: u64,
+    end: u64,
+    sym_idx: i64,
+    obj_idx: i64,
+    frame_size: i64,
+    params: Vec<i64>,
+    locals: Vec<i64>,
+    lt: GosGosymLineTable,
+    go12_name: Vec<u8>,
+}
+
+struct GosGosymObj {
+    funcs: Vec<i64>,
+    paths: Vec<i64>,
+}
+
+struct GosGosymFileEntry {
+    name: Vec<u8>,
+    obj: i64,
+}
+
+struct GosGosymTable {
+    syms: Vec<GosGosymSym>,
+    funcs: Vec<GosGosymFunc>,
+    files: Vec<GosGosymFileEntry>,
+    objs: Vec<GosGosymObj>,
+    go12_line: GosGosymLineTable,
+    has_go12_line: bool,
+    version: i64,
+}
+
+struct GosGosymRawSym {
+    value: u64,
+    gotype: u64,
+    typ: u8,
+    name: Vec<u8>,
+}
+
+struct GosGosymTableResult {
+    table: GosGosymTable,
+    err: ptr,
+}
+
+struct GosGosymFuncResult {
+    f: GosGosymFunc,
+    found: bool,
+}
+
+struct GosGosymLineResult {
+    file: Vec<u8>,
+    line: i64,
+    f: GosGosymFunc,
+    found: bool,
+}
+
+struct GosGosymPcResult {
+    pc: u64,
+    f: GosGosymFunc,
+    found: bool,
+    err: ptr,
+}
+
+struct GosGosymSymResult {
+    sym: GosGosymSym,
+    found: bool,
+}
+
+struct GosGosymVarint {
+    val: u64,
+    pos: i64,
+    ok: bool,
+}
+
+struct GosGosymStep {
+    pos: i64,
+    pc: u64,
+    val: i64,
+    ok: bool,
+}
+
+struct GosGosymParse {
+    pos: i64,
+    pc: u64,
+    line: i64,
+}
+
+struct GosGosymStackEnt {
+    path: Vec<u8>,
+    start: i64,
+    offset: i64,
+}
+
+struct GosGosymWalkResult {
+    syms: Vec<GosGosymRawSym>,
+    err: ptr,
+}
+
+struct GosGosymAline {
+    aline: i64,
+    err: ptr,
+}
+
+struct GosGosymFuncData {
+    off: i64,
+    ok: bool,
+}
+
+struct GosGosymU32 {
+    val: u64,
+    ok: bool,
+}
+
+struct GosGosymStr {
+    s: Vec<u8>,
+    ok: bool,
+}
+
+struct GosGosymLinePair {
+    file: Vec<u8>,
+    line: i64,
+}
+
+struct GosGosymFindFileLine {
+    pc: u64,
+    ok: bool,
+}
+
+// ---------- messages (built byte by byte; SLA has no string literals) ----------
+
+fn __go_gosym_msg_unexpected_eof() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x75u8);
+    v.push(0x6eu8);
+    v.push(0x65u8);
+    v.push(0x78u8);
+    v.push(0x70u8);
+    v.push(0x65u8);
+    v.push(0x63u8);
+    v.push(0x74u8);
+    v.push(0x65u8);
+    v.push(0x64u8);
+    v.push(0x20u8);
+    v.push(0x45u8);
+    v.push(0x4fu8);
+    v.push(0x46u8);
+    return v;
+}
+
+fn __go_gosym_msg_invalid_ptr_size() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x69u8);
+    v.push(0x6eu8);
+    v.push(0x76u8);
+    v.push(0x61u8);
+    v.push(0x6cu8);
+    v.push(0x69u8);
+    v.push(0x64u8);
+    v.push(0x20u8);
+    v.push(0x70u8);
+    v.push(0x6fu8);
+    v.push(0x69u8);
+    v.push(0x6eu8);
+    v.push(0x74u8);
+    v.push(0x65u8);
+    v.push(0x72u8);
+    v.push(0x20u8);
+    v.push(0x73u8);
+    v.push(0x69u8);
+    v.push(0x7au8);
+    v.push(0x65u8);
+    return v;
+}
+
+fn __go_gosym_msg_bad_sym_type() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x62u8);
+    v.push(0x61u8);
+    v.push(0x64u8);
+    v.push(0x20u8);
+    v.push(0x73u8);
+    v.push(0x79u8);
+    v.push(0x6du8);
+    v.push(0x62u8);
+    v.push(0x6fu8);
+    v.push(0x6cu8);
+    v.push(0x20u8);
+    v.push(0x74u8);
+    v.push(0x79u8);
+    v.push(0x70u8);
+    v.push(0x65u8);
+    return v;
+}
+
+fn __go_gosym_msg_bad_filename_code() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x62u8);
+    v.push(0x61u8);
+    v.push(0x64u8);
+    v.push(0x20u8);
+    v.push(0x66u8);
+    v.push(0x69u8);
+    v.push(0x6cu8);
+    v.push(0x65u8);
+    v.push(0x6eu8);
+    v.push(0x61u8);
+    v.push(0x6du8);
+    v.push(0x65u8);
+    v.push(0x20u8);
+    v.push(0x63u8);
+    v.push(0x6fu8);
+    v.push(0x64u8);
+    v.push(0x65u8);
+    return v;
+}
+
+fn __go_gosym_msg_unknown_file() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x75u8);
+    v.push(0x6eu8);
+    v.push(0x6bu8);
+    v.push(0x6eu8);
+    v.push(0x6fu8);
+    v.push(0x77u8);
+    v.push(0x6eu8);
+    v.push(0x20u8);
+    v.push(0x66u8);
+    v.push(0x69u8);
+    v.push(0x6cu8);
+    v.push(0x65u8);
+    v.push(0x3au8);
+    v.push(0x20u8);
+    return v;
+}
+
+fn __go_gosym_msg_no_code_at() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x6eu8);
+    v.push(0x6fu8);
+    v.push(0x20u8);
+    v.push(0x63u8);
+    v.push(0x6fu8);
+    v.push(0x64u8);
+    v.push(0x65u8);
+    v.push(0x20u8);
+    v.push(0x61u8);
+    v.push(0x74u8);
+    v.push(0x20u8);
+    return v;
+}
+
+fn __go_gosym_msg_malformed() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x3cu8);
+    v.push(0x6du8);
+    v.push(0x61u8);
+    v.push(0x6cu8);
+    v.push(0x66u8);
+    v.push(0x6fu8);
+    v.push(0x72u8);
+    v.push(0x6du8);
+    v.push(0x65u8);
+    v.push(0x64u8);
+    v.push(0x20u8);
+    v.push(0x73u8);
+    v.push(0x79u8);
+    v.push(0x6du8);
+    v.push(0x62u8);
+    v.push(0x6fu8);
+    v.push(0x6cu8);
+    v.push(0x20u8);
+    v.push(0x74u8);
+    v.push(0x61u8);
+    v.push(0x62u8);
+    v.push(0x6cu8);
+    v.push(0x65u8);
+    v.push(0x3eu8);
+    return v;
+}
+
+// ---------- error constructors ----------
+
+// DecodingError.Error(): msg + (" 'val'" if a val is present) +
+// " at byte 0x<hex off>" (Go %#x: negative offs print "-0x<n>").
+fn __go_gosym_decoding_error(off: i64, msg: Vec<u8>, val: u64, has_val: bool) -> ptr {
+    let v: Vec<u8> = Vec::new();
+    __go_b_append(v, __go_dsa_clone_u8(&msg));
+    if has_val {
+        v.push(0x20u8);
+        v.push(0x27u8);
+        __go_b_append(v, go_strconv_format_uint(val, 10));
+        v.push(0x27u8);
+    };
+    v.push(0x20u8);
+    v.push(0x61u8);
+    v.push(0x74u8);
+    v.push(0x20u8);
+    v.push(0x62u8);
+    v.push(0x79u8);
+    v.push(0x74u8);
+    v.push(0x65u8);
+    v.push(0x20u8);
+    if off < 0 {
+        v.push(0x2du8);
+        v.push(0x30u8);
+        v.push(0x78u8);
+        __go_b_append(v, go_strconv_format_uint((0 - off) as u64, 16));
+    } else {
+        v.push(0x30u8);
+        v.push(0x78u8);
+        __go_b_append(v, go_strconv_format_uint(off as u64, 16));
+    };
+    return go_errors_new_with_id(v, GO_GOSYM_ERR_DECODING);
+}
+
+fn __go_gosym_decoding_error_noval(off: i64, msg: Vec<u8>) -> ptr {
+    return __go_gosym_decoding_error(off, msg, 0, false);
+}
+
+fn __go_gosym_unknown_file_error(file: Vec<u8>) -> ptr {
+    let v: Vec<u8> = Vec::new();
+    __go_b_append(v, __go_gosym_msg_unknown_file());
+    __go_b_append(v, __go_dsa_clone_u8(&file));
+    return go_errors_new_with_id(v, GO_GOSYM_ERR_UNKNOWN_FILE);
+}
+
+fn __go_gosym_unknown_line_error(file: Vec<u8>, line: i64) -> ptr {
+    let v: Vec<u8> = Vec::new();
+    __go_b_append(v, __go_gosym_msg_no_code_at());
+    __go_b_append(v, __go_dsa_clone_u8(&file));
+    v.push(0x3au8);
+    __go_b_append(v, go_strconv_itoa(line));
+    return go_errors_new_with_id(v, GO_GOSYM_ERR_UNKNOWN_LINE);
+}
+
+// ---------- byte readers (callers bounds-check first) ----------
+
+fn __go_gosym_rd_u16(data: Vec<u8>, off: i64, big: bool) -> u64 {
+    let a: u64 = data[off] as u64;
+    let b: u64 = data[off + 1] as u64;
+    if big {
+        return (a << 8) | b;
+    };
+    return (b << 8) | a;
+}
+
+fn __go_gosym_rd_u32(data: Vec<u8>, off: i64, big: bool) -> u64 {
+    let a: u64 = __go_gosym_rd_u16(data, off, big);
+    let b: u64 = __go_gosym_rd_u16(data, off + 2, big);
+    if big {
+        return (a << 16) | b;
+    };
+    return (b << 16) | a;
+}
+
+fn __go_gosym_rd_u64(data: Vec<u8>, off: i64, big: bool) -> u64 {
+    let a: u64 = __go_gosym_rd_u32(data, off, big);
+    let b: u64 = __go_gosym_rd_u32(data, off + 4, big);
+    if big {
+        return (a << 32) | b;
+    };
+    return (b << 32) | a;
+}
+
+// Bounds-checked u32 read; ok is false past the end (Go would panic
+// and its caller would recover, so the caller treats ok=false as the
+// table ending there).
+fn __go_gosym_rd_u32_checked(data: &Vec<u8>, off: i64, big: bool) -> GosGosymU32 {
+    let d = __go_dsa_clone_u8(data);
+    if off < 0 || off + 4 > len(d) {
+        return GosGosymU32 { val: 0, ok: false };
+    };
+    return GosGosymU32 { val: __go_gosym_rd_u32(d, off, big), ok: true };
+}
+
+// NUL-terminated string at absolute offset off; ok is false when off
+// is out of range or no NUL is found (Go would panic; callers recover).
+fn __go_gosym_string_at(data: &Vec<u8>, off: i64) -> GosGosymStr {
+    let d = __go_dsa_clone_u8(data);
+    if off < 0 || off >= len(d) {
+        return GosGosymStr { s: Vec::new(), ok: false };
+    };
+    let out: Vec<u8> = Vec::new();
+    let i = off;
+    while i < len(d) {
+        if d[i] == 0u8 {
+            return GosGosymStr { s: out, ok: true };
+        };
+        out.push(d[i]);
+        i = i + 1;
+    }
+    return GosGosymStr { s: out, ok: false };
+}
+
+// readvarint: Go's LineTable.readvarint. ok is false on truncation.
+// The value is a uint32 in Go, so bits shifted past 32 are dropped.
+fn __go_gosym_readvarint(data: Vec<u8>, pos: i64) -> GosGosymVarint {
+    let v: u64 = 0;
+    let shift: i64 = 0;
+    let p = pos;
+    while true {
+        if p >= len(data) {
+            return GosGosymVarint { val: 0, pos: p, ok: false };
+        };
+        let b: u64 = data[p] as u64;
+        p = p + 1;
+        if shift < 32 {
+            v = v | (((b & 0x7fu64) << (shift as u64)) & 0xffffffffu64);
+        };
+        if (b & 0x80u64) == 0u64 {
+            return GosGosymVarint { val: v, pos: p, ok: true };
+        };
+        shift = shift + 7;
+    }
+    return GosGosymVarint { val: 0, pos: p, ok: false };
+}
+
+// ---------- small byte helpers ----------
+
+fn __go_gosym_last_index_byte(s: Vec<u8>, b: u8) -> i64 {
+    let i = len(s) - 1;
+    while i >= 0 {
+        if s[i] == b {
+            return i;
+        };
+        i = i - 1;
+    }
+    return -1;
+}
+
+fn __go_gosym_index_byte_from(s: Vec<u8>, b: u8, from: i64) -> i64 {
+    let i = from;
+    while i < len(s) {
+        if s[i] == b {
+            return i;
+        };
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn __go_gosym_has_prefix(s: Vec<u8>, pfx: Vec<u8>) -> bool {
+    if len(pfx) > len(s) {
+        return false;
+    };
+    let i = 0;
+    while i < len(pfx) {
+        if s[i] != pfx[i] {
+            return false;
+        };
+        i = i + 1;
+    }
+    return true;
+}
+
+// rewrite_dot: replace the two-byte middle dot (0xC2 0xB7) with '.'.
+fn __go_gosym_rewrite_dot(name: Vec<u8>) -> Vec<u8> {
+    let b = __go_dsa_clone_u8(&name);
+    let w = 0;
+    let i = 0;
+    while i < len(b) {
+        if b[i] == 0xc2u8 {
+            if i + 1 < len(b) {
+                if b[i + 1] == 0xb7u8 {
+                    i = i + 1;
+                    b[i] = 0x2eu8;
+                };
+            };
+        };
+        let c = b[i];
+        b[w] = c;
+        w = w + 1;
+        i = i + 1;
+    }
+    let out = __go_b_slice(b, 0, w);
+    return out;
+}
+
+// nameWithoutInst: mask bracketed expressions with '_'; return the
+// name as-is when the brackets are imbalanced.
+fn __go_gosym_name_without_inst(name: Vec<u8>) -> Vec<u8> {
+    let b = __go_dsa_clone_u8(&name);
+    let n = 0;
+    let i = 0;
+    while i < len(b) {
+        if b[i] == 0x5bu8 {
+            n = n + 1;
+        } else {
+            if b[i] == 0x5du8 {
+                n = n - 1;
+                if n < 0 {
+                    return __go_dsa_clone_u8(&name);
+                };
+            } else {
+                if n > 0 {
+                    b[i] = 0x5fu8;
+                };
+            };
+        };
+        i = i + 1;
+    }
+    if n > 0 {
+        return __go_dsa_clone_u8(&name);
+    };
+    return b;
+}
+
+// ---------- empty values ----------
+
+fn __go_gosym_empty_lt() -> GosGosymLineTable {
+    return GosGosymLineTable { data: Vec::new(), data_off: 0, pc: 0, line: 0, version: 0, big: false, quantum: 0, ptrsize: 0, text_start: 0, functab_off: -1, funcdata_off: -1, funcnametab_off: -1, cutab_off: -1, filetab_off: -1, pctab_off: -1, nfunctab: 0, nfiletab: 0, broken: false, file_map: Vec::new() };
+}
+
+fn __go_gosym_empty_sym() -> GosGosymSym {
+    return GosGosymSym { value: 0, typ: 0, name: Vec::new(), go_type: 0, go_version: 0, func_idx: -1 };
+}
+
+fn __go_gosym_empty_func() -> GosGosymFunc {
+    return GosGosymFunc { entry: 0, end: 0, sym_idx: -1, obj_idx: -1, frame_size: 0, params: Vec::new(), locals: Vec::new(), lt: __go_gosym_empty_lt(), go12_name: Vec::new() };
+}
+
+fn __go_gosym_empty_table() -> GosGosymTable {
+    return GosGosymTable { syms: Vec::new(), funcs: Vec::new(), files: Vec::new(), objs: Vec::new(), go12_line: __go_gosym_empty_lt(), has_go12_line: false, version: 0 };
+}
+
+// Deep-clone a line table (data + file-map names).
+fn __go_gosym_clone_lt(t: &GosGosymLineTable) -> GosGosymLineTable {
+    let fm: Vec<GosGosymFileMapEntry> = Vec::new();
+    let i = 0;
+    while i < len(t.file_map) {
+        let e = t.file_map[i];
+        fm.push(GosGosymFileMapEntry { name: __go_dsa_clone_u8(&e.name), num: e.num });
+        i = i + 1;
+    }
+    return GosGosymLineTable { data: __go_dsa_clone_u8(&t.data), data_off: t.data_off, pc: t.pc, line: t.line, version: t.version, big: t.big, quantum: t.quantum, ptrsize: t.ptrsize, text_start: t.text_start, functab_off: t.functab_off, funcdata_off: t.funcdata_off, funcnametab_off: t.funcnametab_off, cutab_off: t.cutab_off, filetab_off: t.filetab_off, pctab_off: t.pctab_off, nfunctab: t.nfunctab, nfiletab: t.nfiletab, broken: t.broken, file_map: fm };
+}
+
+// ---------- LineTable ----------
+
+fn __go_gosym_lt_is_go12(t: &GosGosymLineTable) -> bool {
+    return t.version >= 2;
+}
+
+// uintptr read at absolute offset off (checked; ok false past the end).
+fn __go_gosym_lt_uintptr(t: &GosGosymLineTable, data: Vec<u8>, off: i64) -> GosGosymU32 {
+    if t.ptrsize == 4 {
+        return __go_gosym_rd_u32_checked(&data, off, t.big);
+    };
+    if off < 0 || off + 8 > len(data) {
+        return GosGosymU32 { val: 0, ok: false };
+    };
+    return GosGosymU32 { val: __go_gosym_rd_u64(data, off, t.big), ok: true };
+}
+
+// offset(word) from parsePclnTab: the pointer-sized word at 8+word*ptrsize.
+fn __go_gosym_lt_offset(t: &GosGosymLineTable, data: Vec<u8>, word: i64) -> GosGosymU32 {
+    let off = 8 + word * (t.ptrsize as i64);
+    return __go_gosym_lt_uintptr(t, data, off);
+}
+
+// Insert into a file map with last-wins (Go's map assignment).
+fn __go_gosym_file_map_put(fm: &Vec<GosGosymFileMapEntry>, name: Vec<u8>, num: i64) -> Vec<GosGosymFileMapEntry> {
+    let out: Vec<GosGosymFileMapEntry> = Vec::new();
+    let found = false;
+    let i = 0;
+    while i < len(fm) {
+        let e = fm[i];
+        if __go_b_eq(__go_dsa_clone_u8(&e.name), __go_dsa_clone_u8(&name)) {
+            out.push(GosGosymFileMapEntry { name: __go_dsa_clone_u8(&e.name), num: num });
+            found = true;
+        } else {
+            out.push(GosGosymFileMapEntry { name: __go_dsa_clone_u8(&e.name), num: e.num });
+        };
+        i = i + 1;
+    }
+    if !found {
+        out.push(GosGosymFileMapEntry { name: name, num: num });
+    };
+    return out;
+}
+
+// Clone a file map (LoopConditionalConsume: a pre-loop binding may not be
+// moved into a struct field inside the loop body, so error paths clone).
+fn __go_gosym_clone_file_map(fm: &Vec<GosGosymFileMapEntry>) -> Vec<GosGosymFileMapEntry> {
+    let out: Vec<GosGosymFileMapEntry> = Vec::new();
+    let i = 0;
+    while i < len(fm) {
+        let e = fm[i];
+        out.push(GosGosymFileMapEntry { name: __go_dsa_clone_u8(&e.name), num: e.num });
+        i = i + 1;
+    }
+    return out;
+}
+
+// Clone a Vec<i64> (same LoopConditionalConsume reason as above).
+fn __go_gosym_clone_i64s(v: &Vec<i64>) -> Vec<i64> {
+    let out: Vec<i64> = Vec::new();
+    let i = 0;
+    while i < len(v) {
+        out.push(v[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+// Clone a Vec<GosGosymRawSym> (same LoopConditionalConsume reason).
+fn __go_gosym_clone_raw_syms(v: &Vec<GosGosymRawSym>) -> Vec<GosGosymRawSym> {
+    let out: Vec<GosGosymRawSym> = Vec::new();
+    let i = 0;
+    while i < len(v) {
+        let s = v[i];
+        out.push(GosGosymRawSym { value: s.value, gotype: s.gotype, typ: s.typ, name: __go_dsa_clone_u8(&s.name) });
+        i = i + 1;
+    }
+    return out;
+}
+
+// parsePclnTab, run eagerly at construction. A malformed header leaves
+// version ver11; a bad section offset marks the table broken.
+fn __go_gosym_parse_pclntab(t: GosGosymLineTable) -> GosGosymLineTable {
+    let pt = t;
+    pt.version = 1;
+    let d = __go_dsa_clone_u8(&pt.data);
+    if len(d) < 16 {
+        return pt;
+    };
+    if d[4] != 0u8 || d[5] != 0u8 {
+        return pt;
+    };
+    if d[6] != 1u8 && d[6] != 2u8 && d[6] != 4u8 {
+        return pt;
+    };
+    if d[7] != 4u8 && d[7] != 8u8 {
+        return pt;
+    };
+    let le = __go_gosym_rd_u32(d, 0, false);
+    let be = __go_gosym_rd_u32(d, 0, true);
+    let big = false;
+    let ver: i64 = 0;
+    if le == GO_GOSYM_MAGIC_GO12 {
+        ver = 2;
+    } else {
+        if be == GO_GOSYM_MAGIC_GO12 {
+            big = true;
+            ver = 2;
+        } else {
+            if le == GO_GOSYM_MAGIC_GO116 {
+                ver = 3;
+            } else {
+                if be == GO_GOSYM_MAGIC_GO116 {
+                    big = true;
+                    ver = 3;
+                } else {
+                    if le == GO_GOSYM_MAGIC_GO118 {
+                        ver = 4;
+                    } else {
+                        if be == GO_GOSYM_MAGIC_GO118 {
+                            big = true;
+                            ver = 4;
+                        } else {
+                            if le == GO_GOSYM_MAGIC_GO120 {
+                                ver = 5;
+                            } else {
+                                if be == GO_GOSYM_MAGIC_GO120 {
+                                    big = true;
+                                    ver = 5;
+                                } else {
+                                    return pt;
+                                };
+                            };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    pt.version = ver;
+    pt.big = big;
+    pt.quantum = d[6] as u64;
+    pt.ptrsize = d[7] as u64;
+    if ver == 4 || ver == 5 {
+        let o0 = __go_gosym_lt_offset(&pt, d, 0);
+        let o1 = __go_gosym_lt_offset(&pt, d, 1);
+        let o3 = __go_gosym_lt_offset(&pt, d, 3);
+        let o4 = __go_gosym_lt_offset(&pt, d, 4);
+        let o5 = __go_gosym_lt_offset(&pt, d, 5);
+        let o6 = __go_gosym_lt_offset(&pt, d, 6);
+        let o7 = __go_gosym_lt_offset(&pt, d, 7);
+        if !o0.ok || !o1.ok || !o3.ok || !o4.ok || !o5.ok || !o6.ok || !o7.ok {
+            pt.broken = true;
+        };
+        pt.nfunctab = (o0.val & 0xffffffffu64) as i64;
+        pt.nfiletab = (o1.val & 0xffffffffu64) as i64;
+        pt.text_start = pt.pc;
+        pt.funcnametab_off = o3.val as i64;
+        pt.cutab_off = o4.val as i64;
+        pt.filetab_off = o5.val as i64;
+        pt.pctab_off = o6.val as i64;
+        pt.funcdata_off = o7.val as i64;
+        pt.functab_off = o7.val as i64;
+        let fsize = (pt.nfunctab * 2 + 1) * 4;
+        if pt.functab_off + fsize > len(d) {
+            pt.broken = true;
+        };
+    } else {
+        if ver == 3 {
+            let o0 = __go_gosym_lt_offset(&pt, d, 0);
+            let o1 = __go_gosym_lt_offset(&pt, d, 1);
+            let o2 = __go_gosym_lt_offset(&pt, d, 2);
+            let o3 = __go_gosym_lt_offset(&pt, d, 3);
+            let o4 = __go_gosym_lt_offset(&pt, d, 4);
+            let o5 = __go_gosym_lt_offset(&pt, d, 5);
+            let o6 = __go_gosym_lt_offset(&pt, d, 6);
+            if !o0.ok || !o1.ok || !o2.ok || !o3.ok || !o4.ok || !o5.ok || !o6.ok {
+                pt.broken = true;
+            };
+            pt.nfunctab = (o0.val & 0xffffffffu64) as i64;
+            pt.nfiletab = (o1.val & 0xffffffffu64) as i64;
+            pt.funcnametab_off = o2.val as i64;
+            pt.cutab_off = o3.val as i64;
+            pt.filetab_off = o4.val as i64;
+            pt.pctab_off = o5.val as i64;
+            pt.funcdata_off = o6.val as i64;
+            pt.functab_off = o6.val as i64;
+            let fsize = (pt.nfunctab * 2 + 1) * (pt.ptrsize as i64);
+            if pt.functab_off + fsize > len(d) {
+                pt.broken = true;
+            };
+        } else {
+            let o0 = __go_gosym_lt_uintptr(&pt, d, 8);
+            if !o0.ok {
+                pt.broken = true;
+            };
+            pt.nfunctab = (o0.val & 0xffffffffu64) as i64;
+            pt.funcdata_off = 0;
+            pt.funcnametab_off = 0;
+            pt.functab_off = 8 + (pt.ptrsize as i64);
+            pt.pctab_off = 0;
+            let fsize = (pt.nfunctab * 2 + 1) * (pt.ptrsize as i64);
+            let fr = __go_gosym_rd_u32_checked(&d, pt.functab_off + fsize, pt.big);
+            if !fr.ok {
+                pt.broken = true;
+            };
+            pt.filetab_off = fr.val as i64;
+            let nr = __go_gosym_rd_u32_checked(&d, pt.filetab_off, pt.big);
+            if !nr.ok {
+                pt.broken = true;
+            };
+            pt.nfiletab = nr.val as i64;
+            if pt.filetab_off + pt.nfiletab * 4 > len(d) {
+                pt.broken = true;
+            };
+        };
+    };
+    if pt.broken {
+        return pt;
+    };
+    // initFileMap, eager.
+    let fm: Vec<GosGosymFileMapEntry> = Vec::new();
+    if ver == 2 {
+        let i = 1;
+        while i < pt.nfiletab {
+            let r = __go_gosym_rd_u32_checked(&d, pt.filetab_off + 4 * i, pt.big);
+            if !r.ok {
+                pt.broken = true;
+                pt.file_map = __go_gosym_clone_file_map(&fm);
+                return pt;
+            };
+            let s = __go_gosym_string_at(&d, r.val as i64);
+            if !s.ok {
+                pt.broken = true;
+                pt.file_map = __go_gosym_clone_file_map(&fm);
+                return pt;
+            };
+            fm = __go_gosym_file_map_put(&fm, __go_dsa_clone_u8(&s.s), i);
+            i = i + 1;
+        }
+    } else {
+        let pos = 0;
+        let i = 0;
+        while i < pt.nfiletab {
+            let s = __go_gosym_string_at(&d, pt.filetab_off + pos);
+            if !s.ok {
+                pt.broken = true;
+                pt.file_map = __go_gosym_clone_file_map(&fm);
+                return pt;
+            };
+            fm = __go_gosym_file_map_put(&fm, __go_dsa_clone_u8(&s.s), pos);
+            pos = pos + len(s.s) + 1;
+            i = i + 1;
+        }
+    };
+    pt.file_map = fm;
+    return pt;
+}
+
+fn go_debug_gosym_new_line_table(data: Vec<u8>, text: u64) -> GosGosymLineTable {
+    let t = GosGosymLineTable { data: data, data_off: 0, pc: text, line: 0, version: 0, big: false, quantum: 0, ptrsize: 0, text_start: 0, functab_off: -1, funcdata_off: -1, funcnametab_off: -1, cutab_off: -1, filetab_off: -1, pctab_off: -1, nfunctab: 0, nfiletab: 0, broken: false, file_map: Vec::new() };
+    return __go_gosym_parse_pclntab(t);
+}
+
+// parse: the old-format pc/line state machine (pclntab.go parse).
+fn __go_gosym_lt_parse(data: Vec<u8>, off: i64, pc: u64, line: i64, target_pc: u64, target_line: i64) -> GosGosymParse {
+    let p = off;
+    let cur_pc = pc;
+    let cur_line = line;
+    while cur_pc <= target_pc && cur_line != target_line && p < len(data) {
+        let code: u64 = data[p] as u64;
+        p = p + 1;
+        let is_default = false;
+        if code == 0u64 {
+            if len(data) - p < 4 {
+                p = len(data);
+            } else {
+                let v = __go_gosym_rd_u32(data, p, true);
+                p = p + 4;
+                cur_line = cur_line + (v as i64);
+            };
+        } else {
+            if code <= 64u64 {
+                cur_line = cur_line + (code as i64);
+            } else {
+                if code <= 128u64 {
+                    cur_line = cur_line - ((code - 64u64) as i64);
+                } else {
+                    cur_pc = cur_pc + (code - 128u64);
+                    is_default = true;
+                };
+            };
+        };
+        if !is_default {
+            cur_pc = cur_pc + 1u64;
+        };
+    }
+    return GosGosymParse { pos: p, pc: cur_pc, line: cur_line };
+}
+
+// slice: a fresh table over the remaining old-format bytes.
+fn __go_gosym_lt_slice(t: &GosGosymLineTable, pc: u64) -> GosGosymLineTable {
+    let d = __go_dsa_clone_u8(&t.data);
+    let r = __go_gosym_lt_parse(d, t.data_off, t.pc, t.line, pc, -1);
+    return GosGosymLineTable { data: __go_dsa_clone_u8(&t.data), data_off: r.pos, pc: r.pc, line: r.line, version: 0, big: false, quantum: 0, ptrsize: 0, text_start: 0, functab_off: -1, funcdata_off: -1, funcnametab_off: -1, cutab_off: -1, filetab_off: -1, pctab_off: -1, nfunctab: 0, nfiletab: 0, broken: false, file_map: Vec::new() };
+}
+
+fn __go_gosym_lt_pc_to_line(t: &GosGosymLineTable, pc: u64) -> i64 {
+    if __go_gosym_lt_is_go12(t) {
+        return __go_gosym_go12_pc_to_line(t, pc);
+    };
+    let d = __go_dsa_clone_u8(&t.data);
+    let r = __go_gosym_lt_parse(d, t.data_off, t.pc, t.line, pc, -1);
+    return r.line;
+}
+
+fn __go_gosym_lt_line_to_pc(t: &GosGosymLineTable, line: i64, maxpc: u64) -> u64 {
+    if __go_gosym_lt_is_go12(t) {
+        return 0;
+    };
+    let d = __go_dsa_clone_u8(&t.data);
+    let r = __go_gosym_lt_parse(d, t.data_off, t.pc, t.line, maxpc, line);
+    if r.line != line {
+        return 0;
+    };
+    return r.pc - 1u64;
+}
+
+fn go_debug_gosym_line_table_pc_to_line(lt: &GosGosymLineTable, pc: u64) -> i64 {
+    return __go_gosym_lt_pc_to_line(lt, pc);
+}
+
+fn go_debug_gosym_line_table_line_to_pc(lt: &GosGosymLineTable, line: i64, maxpc: u64) -> u64 {
+    return __go_gosym_lt_line_to_pc(lt, line, maxpc);
+}
+
+// ---------- functab / funcData ----------
+
+fn __go_gosym_functab_field_size(t: &GosGosymLineTable) -> i64 {
+    if t.version >= 4 {
+        return 4;
+    };
+    return t.ptrsize as i64;
+}
+
+fn __go_gosym_functab_uint(t: &GosGosymLineTable, data: Vec<u8>, off: i64) -> u64 {
+    let sz = __go_gosym_functab_field_size(t);
+    if sz == 4 {
+        let r = __go_gosym_rd_u32_checked(&data, off, t.big);
+        if r.ok {
+            return r.val;
+        };
+        return 0;
+    };
+    if off < 0 || off + 8 > len(data) {
+        return 0;
+    };
+    return __go_gosym_rd_u64(data, off, t.big);
+}
+
+fn __go_gosym_functab_pc(t: &GosGosymLineTable, i: i64) -> u64 {
+    let sz = __go_gosym_functab_field_size(t);
+    let d = __go_dsa_clone_u8(&t.data);
+    let off = t.functab_off + 2 * i * sz;
+    let u = __go_gosym_functab_uint(t, d, off);
+    if t.version >= 4 {
+        return u + t.text_start;
+    };
+    return u;
+}
+
+fn __go_gosym_functab_func_off(t: &GosGosymLineTable, i: i64) -> u64 {
+    let sz = __go_gosym_functab_field_size(t);
+    let d = __go_dsa_clone_u8(&t.data);
+    let off = t.functab_off + (2 * i + 1) * sz;
+    return __go_gosym_functab_uint(t, d, off);
+}
+
+fn __go_gosym_func_data(t: &GosGosymLineTable, i: i64) -> GosGosymFuncData {
+    let d = __go_dsa_clone_u8(&t.data);
+    let fo = __go_gosym_functab_func_off(t, i);
+    let off = t.funcdata_off + (fo as i64);
+    if off < 0 || off >= len(d) {
+        return GosGosymFuncData { off: 0, ok: false };
+    };
+    return GosGosymFuncData { off: off, ok: true };
+}
+
+fn __go_gosym_func_data_field(t: &GosGosymLineTable, fd: &GosGosymFuncData, n: i64) -> u64 {
+    let sz0 = t.ptrsize as i64;
+    let sz0b = sz0;
+    if t.version >= 4 {
+        sz0b = 4;
+    };
+    let off = fd.off + sz0b + (n - 1) * 4;
+    let d = __go_dsa_clone_u8(&t.data);
+    let r = __go_gosym_rd_u32_checked(&d, off, t.big);
+    if r.ok {
+        return r.val;
+    };
+    return 0;
+}
+
+fn __go_gosym_func_data_entry_pc(t: &GosGosymLineTable, fd: &GosGosymFuncData) -> u64 {
+    let d = __go_dsa_clone_u8(&t.data);
+    if t.version >= 4 {
+        let r = __go_gosym_rd_u32_checked(&d, fd.off, t.big);
+        if r.ok {
+            return r.val + t.text_start;
+        };
+        return 0;
+    };
+    if t.ptrsize == 4 {
+        let r = __go_gosym_rd_u32_checked(&d, fd.off, t.big);
+        if r.ok {
+            return r.val;
+        };
+        return 0;
+    };
+    if fd.off < 0 || fd.off + 8 > len(d) {
+        return 0;
+    };
+    return __go_gosym_rd_u64(d, fd.off, t.big);
+}
+
+fn __go_gosym_func_name(t: &GosGosymLineTable, off: u64) -> Vec<u8> {
+    let r = __go_gosym_string_at(&t.data, t.funcnametab_off + (off as i64));
+    return r.s;
+}
+
+fn __go_gosym_lt_string(t: &GosGosymLineTable, off: u64) -> Vec<u8> {
+    let r = __go_gosym_string_at(&t.data, off as i64);
+    return r.s;
+}
+
+fn __go_gosym_string_from(t: &GosGosymLineTable, arr_off: i64, off: u64) -> Vec<u8> {
+    let r = __go_gosym_string_at(&t.data, arr_off + (off as i64));
+    return r.s;
+}
+
+// go12Funcs: funcs derived from the Go 1.2+ pcln table.
+fn __go_gosym_go12_funcs(t: &GosGosymLineTable) -> Vec<GosGosymFunc> {
+    let funcs: Vec<GosGosymFunc> = Vec::new();
+    if t.broken {
+        return funcs;
+    };
+    let i = 0;
+    while i < t.nfunctab {
+        let entry = __go_gosym_functab_pc(t, i);
+        let end = __go_gosym_functab_pc(t, i + 1);
+        let fd = __go_gosym_func_data(t, i);
+        let frame: i64 = 0;
+        let nm: Vec<u8> = Vec::new();
+        if fd.ok {
+            frame = __go_gosym_func_data_field(t, &fd, 3) as i64;
+            nm = __go_gosym_func_name(t, __go_gosym_func_data_field(t, &fd, 1));
+        };
+        funcs.push(GosGosymFunc { entry: entry, end: end, sym_idx: -1, obj_idx: 0, frame_size: frame, params: Vec::new(), locals: Vec::new(), lt: __go_gosym_clone_lt(t), go12_name: nm });
+        i = i + 1;
+    }
+    return funcs;
+}
+
+// findFunc: the funcData for pc, or not ok when pc is outside the table.
+fn __go_gosym_find_func(t: &GosGosymLineTable, pc: u64) -> GosGosymFuncData {
+    if t.broken {
+        return GosGosymFuncData { off: 0, ok: false };
+    };
+    let first = __go_gosym_functab_pc(t, 0);
+    let last = __go_gosym_functab_pc(t, t.nfunctab);
+    if pc < first || pc >= last {
+        return GosGosymFuncData { off: 0, ok: false };
+    };
+    let lo = 0;
+    let hi = t.nfunctab;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if __go_gosym_functab_pc(t, mid) > pc {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        };
+    }
+    let idx = lo - 1;
+    return __go_gosym_func_data(t, idx);
+}
+
+// step: advance to the next pc/value pair in the encoded table.
+fn __go_gosym_step(t: &GosGosymLineTable, data: Vec<u8>, pos: i64, pc: u64, val: i64, first: bool) -> GosGosymStep {
+    let r1 = __go_gosym_readvarint(data, pos);
+    if !r1.ok {
+        return GosGosymStep { pos: pos, pc: pc, val: val, ok: false };
+    };
+    let uv = r1.val;
+    if uv == 0u64 && !first {
+        return GosGosymStep { pos: r1.pos, pc: pc, val: val, ok: false };
+    };
+    let vdelta: i64 = 0;
+    if (uv & 1u64) != 0u64 {
+        vdelta = 0 - ((uv >> 1) as i64) - 1;
+    } else {
+        vdelta = (uv >> 1) as i64;
+    };
+    let r2 = __go_gosym_readvarint(data, r1.pos);
+    if !r2.ok {
+        return GosGosymStep { pos: r1.pos, pc: pc, val: val, ok: false };
+    };
+    let pcdelta = (r2.val * t.quantum) & 0xffffffffu64;
+    return GosGosymStep { pos: r2.pos, pc: pc + pcdelta, val: val + vdelta, ok: true };
+}
+
+// pcvalue: the value associated with targetpc in the table at off.
+fn __go_gosym_pcvalue(t: &GosGosymLineTable, off: i64, entry: u64, targetpc: u64) -> i64 {
+    let d = __go_dsa_clone_u8(&t.data);
+    let val: i64 = -1;
+    let pc = entry;
+    let cur_pos = t.pctab_off + off;
+    while true {
+        let s = __go_gosym_step(t, d, cur_pos, pc, val, pc == entry);
+        if !s.ok {
+            return -1;
+        };
+        if targetpc < s.pc {
+            return s.val;
+        };
+        cur_pos = s.pos;
+        pc = s.pc;
+        val = s.val;
+    }
+    return -1;
+}
+
+// findFileLine: scan one function for a pc in the given file on the
+// given line. ok is false when a cutab read runs past the end (Go
+// would panic and its caller would recover to 0).
+fn __go_gosym_find_file_line(t: &GosGosymLineTable, entry: u64, filetab: i64, linetab: i64, filenum: i64, line: i64, cutab_base: i64) -> GosGosymFindFileLine {
+    if filetab == 0 || linetab == 0 {
+        return GosGosymFindFileLine { pc: 0, ok: true };
+    };
+    let d = __go_dsa_clone_u8(&t.data);
+    let fp = t.pctab_off + filetab;
+    let fl = t.pctab_off + linetab;
+    let file_val: i64 = -1;
+    let file_pc = entry;
+    let line_val: i64 = -1;
+    let line_pc = entry;
+    let file_start_pc = file_pc;
+    while true {
+        let s = __go_gosym_step(t, d, fp, file_pc, file_val, file_pc == entry);
+        if !s.ok {
+            return GosGosymFindFileLine { pc: 0, ok: true };
+        };
+        fp = s.pos;
+        file_pc = s.pc;
+        file_val = s.val;
+        let file_index = file_val;
+        if t.version >= 3 {
+            if file_val < 0 {
+                return GosGosymFindFileLine { pc: 0, ok: false };
+            };
+            let r = __go_gosym_rd_u32_checked(&d, cutab_base + file_val * 4, t.big);
+            if !r.ok {
+                return GosGosymFindFileLine { pc: 0, ok: false };
+            };
+            file_index = r.val as i64;
+        };
+        if file_index == filenum && file_start_pc < file_pc {
+            let line_start_pc = line_pc;
+            while line_pc < file_pc {
+                let s2 = __go_gosym_step(t, d, fl, line_pc, line_val, line_pc == entry);
+                if !s2.ok {
+                    break;
+                };
+                fl = s2.pos;
+                line_pc = s2.pc;
+                line_val = s2.val;
+                if line_val == line {
+                    if file_start_pc <= line_start_pc {
+                        return GosGosymFindFileLine { pc: line_start_pc, ok: true };
+                    };
+                    if file_start_pc < line_pc {
+                        return GosGosymFindFileLine { pc: file_start_pc, ok: true };
+                    };
+                };
+                line_start_pc = line_pc;
+            }
+        };
+        file_start_pc = file_pc;
+    }
+    return GosGosymFindFileLine { pc: 0, ok: true };
+}
+
+fn __go_gosym_go12_pc_to_line(t: &GosGosymLineTable, pc: u64) -> i64 {
+    if t.broken {
+        return -1;
+    };
+    let f = __go_gosym_find_func(t, pc);
+    if !f.ok {
+        return -1;
+    };
+    let entry = __go_gosym_func_data_entry_pc(t, &f);
+    let linetab = __go_gosym_func_data_field(t, &f, 6) as i64;
+    return __go_gosym_pcvalue(t, linetab, entry, pc);
+}
+
+fn __go_gosym_go12_pc_to_file(t: &GosGosymLineTable, pc: u64) -> Vec<u8> {
+    if t.broken {
+        return Vec::new();
+    };
+    let f = __go_gosym_find_func(t, pc);
+    if !f.ok {
+        return Vec::new();
+    };
+    let entry = __go_gosym_func_data_entry_pc(t, &f);
+    let filetab = __go_gosym_func_data_field(t, &f, 5) as i64;
+    let fno = __go_gosym_pcvalue(t, filetab, entry, pc);
+    if t.version == 2 {
+        if fno <= 0 {
+            return Vec::new();
+        };
+        let r = __go_gosym_rd_u32_checked(&t.data, t.filetab_off + 4 * fno, t.big);
+        if !r.ok {
+            return Vec::new();
+        };
+        return __go_gosym_lt_string(t, r.val);
+    };
+    if fno < 0 {
+        return Vec::new();
+    };
+    let cuoff = __go_gosym_func_data_field(t, &f, 8);
+    let r = __go_gosym_rd_u32_checked(&t.data, t.cutab_off + ((cuoff as i64) + fno) * 4, t.big);
+    if !r.ok {
+        return Vec::new();
+    };
+    if r.val != 0xffffffffu64 {
+        return __go_gosym_string_from(t, t.filetab_off, r.val);
+    };
+    return Vec::new();
+}
+
+fn __go_gosym_go12_line_to_pc(t: &GosGosymLineTable, file: Vec<u8>, line: i64) -> u64 {
+    if t.broken {
+        return 0;
+    };
+    let filenum: i64 = -1;
+    let found = false;
+    let k = 0;
+    while k < len(t.file_map) {
+        if __go_b_eq(__go_dsa_clone_u8(&t.file_map[k].name), __go_dsa_clone_u8(&file)) {
+            filenum = t.file_map[k].num;
+            found = true;
+        };
+        k = k + 1;
+    }
+    if !found {
+        return 0;
+    };
+    let i = 0;
+    while i < t.nfunctab {
+        let f = __go_gosym_func_data(t, i);
+        if !f.ok {
+            return 0;
+        };
+        let entry = __go_gosym_func_data_entry_pc(t, &f);
+        let filetab = __go_gosym_func_data_field(t, &f, 5) as i64;
+        let linetab = __go_gosym_func_data_field(t, &f, 6) as i64;
+        let cutab_base: i64 = -1;
+        if t.version >= 3 {
+            let cuoff = __go_gosym_func_data_field(t, &f, 8);
+            if cuoff == 0xffffffffu64 {
+                i = i + 1;
+                continue;
+            };
+            cutab_base = t.cutab_off + (cuoff as i64) * 4;
+        };
+        let r = __go_gosym_find_file_line(t, entry, filetab, linetab, filenum, line, cutab_base);
+        if !r.ok {
+            return 0;
+        };
+        if r.pc != 0 {
+            return r.pc;
+        };
+        i = i + 1;
+    }
+    return 0;
+}
+
+// ---------- walksymtab ----------
+
+// walksymtab decodes the raw symbol stream into raw syms (symtab.go
+// walksymtab, with the callback inlined: the two passes NewTable does
+// become one collection pass plus the name-building pass in NewTable).
+fn __go_gosym_walksymtab(data: Vec<u8>) -> GosGosymWalkResult {
+    let syms: Vec<GosGosymRawSym> = Vec::new();
+    if len(data) == 0 {
+        return GosGosymWalkResult { syms: syms, err: go_errors_nil() };
+    };
+    let d = __go_dsa_clone_u8(&data);
+    let big = true;
+    let new_table = false;
+    if len(d) >= 6 && d[0] == 0xfeu8 && d[1] == 0xffu8 && d[2] == 0xffu8 && d[3] == 0xffu8 && d[4] == 0u8 && d[5] == 0u8 {
+        d = __go_b_slice(d, 6, len(d));
+        big = false;
+    } else {
+        if len(d) >= 7 && d[0] == 0xffu8 && d[1] == 0xffu8 && d[2] == 0xffu8 && d[3] == 0xfdu8 && d[4] == 0u8 && d[5] == 0u8 && d[6] == 0u8 {
+            new_table = true;
+        } else {
+            if len(d) >= 7 && d[0] == 0xfdu8 && d[1] == 0xffu8 && d[2] == 0xffu8 && d[3] == 0xffu8 && d[4] == 0u8 && d[5] == 0u8 && d[6] == 0u8 {
+                new_table = true;
+                big = false;
+            };
+        };
+    };
+    let ptrsz: i64 = 0;
+    if new_table {
+        if len(d) < 8 {
+            return GosGosymWalkResult { syms: syms, err: __go_gosym_decoding_error_noval(len(d), __go_gosym_msg_unexpected_eof()) };
+        };
+        ptrsz = d[7] as i64;
+        if ptrsz != 4 && ptrsz != 8 {
+            return GosGosymWalkResult { syms: syms, err: __go_gosym_decoding_error(7, __go_gosym_msg_invalid_ptr_size(), ptrsz as u64, true) };
+        };
+        d = __go_b_slice(d, 8, len(d));
+    };
+    let pos = 0;
+    while len(d) - pos >= 4 {
+        let value: u64 = 0;
+        let gotype: u64 = 0;
+        let typ: u8 = 0;
+        if new_table {
+            let tb = d[pos];
+            typ = tb & 0x3fu8;
+            let wide = (tb & 0x40u8) != 0u8;
+            let has_gt = (tb & 0x80u8) != 0u8;
+            if typ < 26u8 {
+                typ = typ + 0x41u8;
+            } else {
+                typ = typ + 0x61u8 - 26u8;
+            };
+            pos = pos + 1;
+            if wide {
+                if len(d) - pos < ptrsz {
+                    return GosGosymWalkResult { syms: __go_gosym_clone_raw_syms(&syms), err: __go_gosym_decoding_error_noval(len(d), __go_gosym_msg_unexpected_eof()) };
+                };
+                if ptrsz == 8 {
+                    value = __go_gosym_rd_u64(d, pos, big);
+                } else {
+                    value = __go_gosym_rd_u32(d, pos, big);
+                };
+                pos = pos + ptrsz;
+            } else {
+                let shift: i64 = 0;
+                value = 0;
+                while true {
+                    if pos >= len(d) {
+                        return GosGosymWalkResult { syms: __go_gosym_clone_raw_syms(&syms), err: __go_gosym_decoding_error_noval(len(d), __go_gosym_msg_unexpected_eof()) };
+                    };
+                    if (d[pos] & 0x80u8) == 0u8 {
+                        break;
+                    };
+                    if shift < 64 {
+                        value = value | (((d[pos] & 0x7fu8) as u64) << (shift as u64));
+                    };
+                    shift = shift + 7;
+                    pos = pos + 1;
+                }
+                if pos >= len(d) {
+                    return GosGosymWalkResult { syms: __go_gosym_clone_raw_syms(&syms), err: __go_gosym_decoding_error_noval(len(d), __go_gosym_msg_unexpected_eof()) };
+                };
+                if shift < 64 {
+                    value = value | ((d[pos] as u64) << (shift as u64));
+                };
+                pos = pos + 1;
+            };
+            if has_gt {
+                if len(d) - pos < ptrsz {
+                    return GosGosymWalkResult { syms: __go_gosym_clone_raw_syms(&syms), err: __go_gosym_decoding_error_noval(len(d), __go_gosym_msg_unexpected_eof()) };
+                };
+                if ptrsz == 8 {
+                    gotype = __go_gosym_rd_u64(d, pos, big);
+                } else {
+                    gotype = __go_gosym_rd_u32(d, pos, big);
+                };
+                pos = pos + ptrsz;
+            };
+        } else {
+            value = __go_gosym_rd_u32(d, pos, big);
+            if len(d) - pos < 5 {
+                return GosGosymWalkResult { syms: __go_gosym_clone_raw_syms(&syms), err: __go_gosym_decoding_error(pos + 4, __go_gosym_msg_bad_sym_type(), 0, true) };
+            };
+            typ = d[pos + 4];
+            if (typ & 0x80u8) == 0u8 {
+                return GosGosymWalkResult { syms: __go_gosym_clone_raw_syms(&syms), err: __go_gosym_decoding_error(pos + 4, __go_gosym_msg_bad_sym_type(), typ as u64, true) };
+            };
+            typ = typ & 0x7fu8;
+            pos = pos + 5;
+        };
+        // Name.
+        let nscan = pos;
+        let nnul = 0;
+        while nscan < len(d) {
+            if d[nscan] == 0u8 {
+                nnul = 1;
+                break;
+            };
+            nscan = nscan + 1;
+        }
+        let nstart = nscan;
+        if typ == 0x7au8 || typ == 0x5au8 {
+            nstart = nscan + nnul;
+            let j = nstart;
+            while j + 2 <= len(d) {
+                if d[j] == 0u8 && d[j + 1] == 0u8 {
+                    nnul = 2;
+                    break;
+                };
+                j = j + 2;
+            }
+            nscan = j;
+        };
+        if len(d) < nscan + nnul {
+            return GosGosymWalkResult { syms: __go_gosym_clone_raw_syms(&syms), err: __go_gosym_decoding_error_noval(len(d), __go_gosym_msg_unexpected_eof()) };
+        };
+        let name = __go_b_slice(d, nstart, nscan);
+        pos = nscan + nnul;
+        if !new_table {
+            if len(d) - pos < 4 {
+                return GosGosymWalkResult { syms: __go_gosym_clone_raw_syms(&syms), err: __go_gosym_decoding_error_noval(len(d), __go_gosym_msg_unexpected_eof()) };
+            };
+            gotype = __go_gosym_rd_u32(d, pos, big);
+            pos = pos + 4;
+        };
+        syms.push(GosGosymRawSym { value: value, gotype: gotype, typ: typ, name: name });
+    }
+    return GosGosymWalkResult { syms: syms, err: go_errors_nil() };
+}
+
+// ---------- NewTable ----------
+
+fn __go_gosym_name_runtime_etext() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x72u8);
+    v.push(0x75u8);
+    v.push(0x6eu8);
+    v.push(0x74u8);
+    v.push(0x69u8);
+    v.push(0x6du8);
+    v.push(0x65u8);
+    v.push(0x2eu8);
+    v.push(0x65u8);
+    v.push(0x74u8);
+    v.push(0x65u8);
+    v.push(0x78u8);
+    v.push(0x74u8);
+    return v;
+}
+
+fn __go_gosym_name_etext() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x65u8);
+    v.push(0x74u8);
+    v.push(0x65u8);
+    v.push(0x78u8);
+    v.push(0x74u8);
+    return v;
+}
+
+fn go_debug_gosym_new_table(symtab: Vec<u8>, pcln: &GosGosymLineTable) -> GosGosymTableResult {
+    let pcln_owned = __go_gosym_clone_lt(pcln);
+    let walk = __go_gosym_walksymtab(symtab);
+    if walk.err != go_errors_nil() {
+        return GosGosymTableResult { table: __go_gosym_empty_table(), err: walk.err };
+    };
+    let raw = walk.syms;
+    let syms: Vec<GosGosymSym> = Vec::new();
+    let fname: Vec<GosGosymFileMapEntry> = Vec::new();
+    let nf = 0;
+    let ri = 0;
+    while ri < len(raw) {
+        let rs = raw[ri];
+        let nm: Vec<u8> = Vec::new();
+        if rs.typ == 0x7au8 || rs.typ == 0x5au8 {
+            let k = 0;
+            while k + 2 <= len(rs.name) {
+                let code = ((rs.name[k] as u64) << 8) | (rs.name[k + 1] as u64);
+                let found = false;
+                let elt: Vec<u8> = Vec::new();
+                let fi = 0;
+                while fi < len(fname) {
+                    if fname[fi].num == (code as i64) {
+                        elt = __go_dsa_clone_u8(&fname[fi].name);
+                        found = true;
+                    };
+                    fi = fi + 1;
+                }
+                if !found {
+                    return GosGosymTableResult { table: __go_gosym_empty_table(), err: __go_gosym_decoding_error(-1, __go_gosym_msg_bad_filename_code(), code, true) };
+                };
+                if len(nm) > 0 {
+                    if nm[len(nm) - 1] != 0x2fu8 {
+                        nm.push(0x2fu8);
+                    };
+                };
+                __go_b_append(nm, elt);
+                k = k + 2;
+            }
+        } else {
+            nm = __go_gosym_rewrite_dot(__go_dsa_clone_u8(&rs.name));
+        };
+        let ts = GosGosymSym { value: rs.value, typ: rs.typ, name: nm, go_type: rs.gotype, go_version: pcln_owned.version, func_idx: -1 };
+        if rs.typ == 0x54u8 || rs.typ == 0x74u8 || rs.typ == 0x4cu8 || rs.typ == 0x6cu8 {
+            nf = nf + 1;
+        };
+        if rs.typ == 0x66u8 {
+            fname = __go_gosym_file_map_put(&fname, __go_dsa_clone_u8(&ts.name), (rs.value & 0xffffu64) as i64);
+        };
+        syms.push(ts);
+        ri = ri + 1;
+    }
+    let go12 = pcln_owned.version >= 2;
+    let funcs: Vec<GosGosymFunc> = Vec::new();
+    let files: Vec<GosGosymFileEntry> = Vec::new();
+    let objs: Vec<GosGosymObj> = Vec::new();
+    let sym_func: Vec<i64> = Vec::new();
+    let si0 = 0;
+    while si0 < len(syms) {
+        sym_func.push(-1);
+        si0 = si0 + 1;
+    }
+    if go12 {
+        let fi = 0;
+        while fi < len(pcln_owned.file_map) {
+            files.push(GosGosymFileEntry { name: __go_dsa_clone_u8(&pcln_owned.file_map[fi].name), obj: 0 });
+            fi = fi + 1;
+        }
+    };
+    let cur_lt = __go_gosym_clone_lt(&pcln_owned);
+    let have_obj = false;
+    let cur_funcs: Vec<i64> = Vec::new();
+    let cur_paths: Vec<i64> = Vec::new();
+    let obj_idx: i64 = -1;
+    let i = 0;
+    while i < len(syms) {
+        let s = syms[i];
+        if s.typ == 0x5au8 || s.typ == 0x7au8 {
+            if go12 {
+                i = i + 1;
+                continue;
+            };
+            if have_obj {
+                objs.push(GosGosymObj { funcs: __go_gosym_clone_i64s(&cur_funcs), paths: __go_gosym_clone_i64s(&cur_paths) });
+                cur_funcs = Vec::new();
+                cur_paths = Vec::new();
+            };
+            obj_idx = len(objs);
+            have_obj = true;
+            let end = i + 1;
+            while end < len(syms) {
+                let te = syms[end].typ;
+                if te != 0x5au8 && te != 0x7au8 {
+                    break;
+                };
+                end = end + 1;
+            }
+            let j = i;
+            while j < end {
+                cur_paths.push(j);
+                j = j + 1;
+            }
+            let depth = 0;
+            let j2 = i;
+            while j2 < end {
+                let s2 = syms[j2];
+                if len(s2.name) == 0 {
+                    depth = depth - 1;
+                } else {
+                    if depth == 0 {
+                        files.push(GosGosymFileEntry { name: __go_dsa_clone_u8(&s2.name), obj: obj_idx });
+                    };
+                    depth = depth + 1;
+                };
+                j2 = j2 + 1;
+            }
+            i = end;
+            continue;
+        };
+        if s.typ == 0x54u8 || s.typ == 0x74u8 || s.typ == 0x4cu8 || s.typ == 0x6cu8 {
+            if len(funcs) > 0 {
+                let lf = funcs.pop().unwrap_or_default();
+                lf.end = s.value;
+                funcs.push(lf);
+            };
+            if __go_b_eq(__go_dsa_clone_u8(&s.name), __go_gosym_name_runtime_etext()) {
+                i = i + 1;
+                continue;
+            };
+            if __go_b_eq(__go_dsa_clone_u8(&s.name), __go_gosym_name_etext()) {
+                i = i + 1;
+                continue;
+            };
+            let end = i + 1;
+            while end < len(syms) {
+                let te = syms[end].typ;
+                if te == 0x54u8 || te == 0x74u8 || te == 0x4cu8 || te == 0x6cu8 || te == 0x5au8 || te == 0x7au8 {
+                    break;
+                };
+                end = end + 1;
+            }
+            let frame: i64 = 0;
+            let params: Vec<i64> = Vec::new();
+            let locals: Vec<i64> = Vec::new();
+            let j = i;
+            while j < end {
+                let sj = syms[j];
+                if sj.typ == 0x6du8 {
+                    frame = sj.value as i64;
+                };
+                if sj.typ == 0x70u8 {
+                    params.push(j);
+                };
+                if sj.typ == 0x61u8 {
+                    locals.push(j);
+                };
+                j = j + 1;
+            }
+            let flt = __go_gosym_empty_lt();
+            if go12 {
+                flt = __go_gosym_clone_lt(&pcln_owned);
+            } else {
+                let sl = __go_gosym_lt_slice(&cur_lt, s.value);
+                cur_lt = sl;
+                flt = __go_gosym_clone_lt(&cur_lt);
+            };
+            let fidx = len(funcs);
+            sym_func[i] = fidx;
+            let oidx = obj_idx;
+            if go12 {
+                oidx = 0;
+            };
+            funcs.push(GosGosymFunc { entry: s.value, end: 0, sym_idx: i, obj_idx: oidx, frame_size: frame, params: params, locals: locals, lt: flt, go12_name: Vec::new() });
+            cur_funcs.push(fidx);
+            i = end;
+            continue;
+        };
+        i = i + 1;
+    }
+    if go12 && nf == 0 {
+        funcs = __go_gosym_go12_funcs(&pcln_owned);
+    };
+    if go12 {
+        let allf: Vec<i64> = Vec::new();
+        let q = 0;
+        while q < len(funcs) {
+            allf.push(q);
+            q = q + 1;
+        }
+        objs.push(GosGosymObj { funcs: allf, paths: Vec::new() });
+    } else {
+        if have_obj {
+            objs.push(GosGosymObj { funcs: cur_funcs, paths: cur_paths });
+        };
+    };
+    let final_syms: Vec<GosGosymSym> = Vec::new();
+    let ri2 = 0;
+    while ri2 < len(syms) {
+        let s3 = syms[ri2];
+        final_syms.push(GosGosymSym { value: s3.value, typ: s3.typ, name: s3.name, go_type: s3.go_type, go_version: s3.go_version, func_idx: sym_func[ri2] });
+        ri2 = ri2 + 1;
+    }
+    let pver = pcln_owned.version;
+    let table = GosGosymTable { syms: final_syms, funcs: funcs, files: files, objs: objs, go12_line: pcln_owned, has_go12_line: go12, version: pver };
+    return GosGosymTableResult { table: table, err: go_errors_nil() };
+}
+
+// ---------- Table methods ----------
+
+fn __go_gosym_func_name(t: &GosGosymTable, f: &GosGosymFunc) -> Vec<u8> {
+    if f.sym_idx >= 0 {
+        return __go_dsa_clone_u8(&t.syms[f.sym_idx].name);
+    };
+    return __go_dsa_clone_u8(&f.go12_name);
+}
+
+fn go_debug_gosym_table_pc_to_func(t: &GosGosymTable, pc: u64) -> GosGosymFuncResult {
+    let lo = 0;
+    let hi = len(t.funcs);
+    while lo < hi {
+        let m = lo + (hi - lo) / 2;
+        let f = t.funcs[m];
+        if pc < f.entry {
+            hi = m;
+        } else {
+            if f.entry <= pc && pc < f.end {
+                return GosGosymFuncResult { f: f, found: true };
+            } else {
+                lo = m + 1;
+            };
+        };
+    }
+    return GosGosymFuncResult { f: __go_gosym_empty_func(), found: false };
+}
+
+fn go_debug_gosym_table_pc_to_line(t: &GosGosymTable, pc: u64) -> GosGosymLineResult {
+    let r = go_debug_gosym_table_pc_to_func(t, pc);
+    if !r.found {
+        return GosGosymLineResult { file: Vec::new(), line: 0, f: __go_gosym_empty_func(), found: false };
+    };
+    let f = r.f;
+    if t.has_go12_line {
+        let file = __go_gosym_go12_pc_to_file(&t.go12_line, pc);
+        let line = __go_gosym_go12_pc_to_line(&t.go12_line, pc);
+        return GosGosymLineResult { file: file, line: line, f: f, found: true };
+    };
+    let aline = __go_gosym_lt_pc_to_line(&f.lt, pc);
+    let pair = __go_gosym_obj_line_from_aline(t, f.obj_idx, aline);
+    return GosGosymLineResult { file: pair.file, line: pair.line, f: f, found: true };
+}
+
+fn go_debug_gosym_table_line_to_pc(t: &GosGosymTable, file: Vec<u8>, line: i64) -> GosGosymPcResult {
+    let obj: i64 = -1;
+    let found = false;
+    let k = 0;
+    while k < len(t.files) {
+        if __go_b_eq(__go_dsa_clone_u8(&t.files[k].name), __go_dsa_clone_u8(&file)) {
+            obj = t.files[k].obj;
+            found = true;
+        };
+        k = k + 1;
+    }
+    if !found {
+        return GosGosymPcResult { pc: 0, f: __go_gosym_empty_func(), found: false, err: __go_gosym_unknown_file_error(file) };
+    };
+    if t.has_go12_line {
+        let pc = __go_gosym_go12_line_to_pc(&t.go12_line, __go_dsa_clone_u8(&file), line);
+        if pc == 0 {
+            return GosGosymPcResult { pc: 0, f: __go_gosym_empty_func(), found: false, err: __go_gosym_unknown_line_error(file, line) };
+        };
+        let r = go_debug_gosym_table_pc_to_func(t, pc);
+        return GosGosymPcResult { pc: pc, f: r.f, found: true, err: go_errors_nil() };
+    };
+    let a = __go_gosym_obj_aline_from_line(t, obj, __go_dsa_clone_u8(&file), line);
+    if a.err != go_errors_nil() {
+        return GosGosymPcResult { pc: 0, f: __go_gosym_empty_func(), found: false, err: a.err };
+    };
+    let oi = 0;
+    while oi < len(t.objs[obj].funcs) {
+        let fi = t.objs[obj].funcs[oi];
+        let f = t.funcs[fi];
+        let pc = __go_gosym_lt_line_to_pc(&f.lt, a.aline, f.end);
+        if pc != 0 {
+            return GosGosymPcResult { pc: pc, f: f, found: true, err: go_errors_nil() };
+        };
+        oi = oi + 1;
+    }
+    return GosGosymPcResult { pc: 0, f: __go_gosym_empty_func(), found: false, err: __go_gosym_unknown_line_error(file, line) };
+}
+
+fn go_debug_gosym_table_lookup_sym(t: &GosGosymTable, name: Vec<u8>) -> GosGosymSymResult {
+    let i = 0;
+    while i < len(t.syms) {
+        let s = t.syms[i];
+        if s.typ == 0x54u8 || s.typ == 0x74u8 || s.typ == 0x4cu8 || s.typ == 0x6cu8 || s.typ == 0x44u8 || s.typ == 0x64u8 || s.typ == 0x42u8 || s.typ == 0x62u8 {
+            if __go_b_eq(__go_dsa_clone_u8(&s.name), __go_dsa_clone_u8(&name)) {
+                return GosGosymSymResult { sym: s, found: true };
+            };
+        };
+        i = i + 1;
+    }
+    return GosGosymSymResult { sym: __go_gosym_empty_sym(), found: false };
+}
+
+fn go_debug_gosym_table_lookup_func(t: &GosGosymTable, name: Vec<u8>) -> GosGosymFuncResult {
+    let i = 0;
+    while i < len(t.funcs) {
+        let f = t.funcs[i];
+        let fn_name = __go_gosym_func_name(t, &f);
+        if __go_b_eq(fn_name, __go_dsa_clone_u8(&name)) {
+            return GosGosymFuncResult { f: f, found: true };
+        };
+        i = i + 1;
+    }
+    return GosGosymFuncResult { f: __go_gosym_empty_func(), found: false };
+}
+
+fn go_debug_gosym_table_sym_by_addr(t: &GosGosymTable, addr: u64) -> GosGosymSymResult {
+    let i = 0;
+    while i < len(t.syms) {
+        let s = t.syms[i];
+        if s.typ == 0x54u8 || s.typ == 0x74u8 || s.typ == 0x4cu8 || s.typ == 0x6cu8 || s.typ == 0x44u8 || s.typ == 0x64u8 || s.typ == 0x42u8 || s.typ == 0x62u8 {
+            if s.value == addr {
+                return GosGosymSymResult { sym: s, found: true };
+            };
+        };
+        i = i + 1;
+    }
+    return GosGosymSymResult { sym: __go_gosym_empty_sym(), found: false };
+}
+
+// ---------- Obj methods (legacy pre-1.2 path) ----------
+
+fn __go_gosym_obj_line_from_aline(t: &GosGosymTable, obj_idx: i64, aline: i64) -> GosGosymLinePair {
+    let stack: Vec<GosGosymStackEnt> = Vec::new();
+    let has_tos = false;
+    let pi = 0;
+    while pi < len(t.objs[obj_idx].paths) {
+        let si = t.objs[obj_idx].paths[pi];
+        let sym = t.syms[si];
+        let val = sym.value as i64;
+        if val > aline {
+            break;
+        };
+        if val == 1 {
+            let ns: Vec<GosGosymStackEnt> = Vec::new();
+            ns.push(GosGosymStackEnt { path: __go_dsa_clone_u8(&sym.name), start: val, offset: 0 });
+            stack = ns;
+            has_tos = true;
+        } else {
+            if len(sym.name) == 0 {
+                if !has_tos {
+                    return GosGosymLinePair { file: __go_gosym_msg_malformed(), line: 0 };
+                };
+                let popped = stack.pop().unwrap_or_default();
+                if len(stack) > 0 {
+                    let top = stack.pop().unwrap_or_default();
+                    top.offset = top.offset + val - popped.start;
+                    stack.push(top);
+                };
+                if len(stack) == 0 {
+                    has_tos = false;
+                };
+            } else {
+                stack.push(GosGosymStackEnt { path: __go_dsa_clone_u8(&sym.name), start: val, offset: 0 });
+                has_tos = true;
+            };
+        };
+        pi = pi + 1;
+    }
+    if !has_tos {
+        return GosGosymLinePair { file: Vec::new(), line: 0 };
+    };
+    let top = stack.pop().unwrap_or_default();
+    return GosGosymLinePair { file: top.path, line: aline - top.start - top.offset + 1 };
+}
+
+fn __go_gosym_obj_aline_from_line(t: &GosGosymTable, obj_idx: i64, path: Vec<u8>, line: i64) -> GosGosymAline {
+    if line < 1 {
+        return GosGosymAline { aline: 0, err: __go_gosym_unknown_line_error(path, line) };
+    };
+    let npaths = len(t.objs[obj_idx].paths);
+    let oi = 0;
+    while oi < npaths {
+        let si = t.objs[obj_idx].paths[oi];
+        let sym = t.syms[si];
+        if __go_b_eq(__go_dsa_clone_u8(&sym.name), __go_dsa_clone_u8(&path)) {
+            let depth = 0;
+            let incstart = 0;
+            let line2 = line + (sym.value as i64);
+            let ji = oi;
+            while ji < npaths {
+                let sj = t.syms[t.objs[obj_idx].paths[ji]];
+                let val = sj.value as i64;
+                if depth == 1 && val >= line2 {
+                    return GosGosymAline { aline: line2 - 1, err: go_errors_nil() };
+                };
+                if len(sj.name) == 0 {
+                    depth = depth - 1;
+                    if depth == 0 {
+                        break;
+                    } else {
+                        if depth == 1 {
+                            line2 = line2 + val - incstart;
+                        };
+                    };
+                } else {
+                    if depth == 1 {
+                        incstart = val;
+                    };
+                    depth = depth + 1;
+                };
+                ji = ji + 1;
+            }
+            return GosGosymAline { aline: 0, err: __go_gosym_unknown_line_error(path, line2) };
+        };
+        oi = oi + 1;
+    }
+    return GosGosymAline { aline: 0, err: __go_gosym_unknown_file_error(path) };
+}
+
+// ---------- Sym name methods ----------
+
+fn __go_gosym_last_index_byte_from(s: Vec<u8>, b: u8, from: i64) -> i64 {
+    let i = len(s) - 1;
+    while i >= from {
+        if s[i] == b {
+            return i;
+        };
+        i = i - 1;
+    }
+    return -1;
+}
+
+fn __go_gosym_pfx_go_colon() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x67u8);
+    v.push(0x6fu8);
+    v.push(0x3au8);
+    return v;
+}
+
+fn __go_gosym_pfx_type_colon() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x74u8);
+    v.push(0x79u8);
+    v.push(0x70u8);
+    v.push(0x65u8);
+    v.push(0x3au8);
+    return v;
+}
+
+fn __go_gosym_pfx_go_dot() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x67u8);
+    v.push(0x6fu8);
+    v.push(0x2eu8);
+    return v;
+}
+
+fn __go_gosym_pfx_type_dot() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x74u8);
+    v.push(0x79u8);
+    v.push(0x70u8);
+    v.push(0x65u8);
+    v.push(0x2eu8);
+    return v;
+}
+
+fn go_debug_gosym_sym_static(s: &GosGosymSym) -> bool {
+    return s.typ >= 0x61u8;
+}
+
+fn go_debug_gosym_sym_package_name(s: &GosGosymSym) -> Vec<u8> {
+    let masked = __go_gosym_name_without_inst(__go_dsa_clone_u8(&s.name));
+    if s.go_version >= 5 {
+        if __go_gosym_has_prefix(__go_dsa_clone_u8(&masked), __go_gosym_pfx_go_colon()) {
+            return Vec::new();
+        };
+        if __go_gosym_has_prefix(__go_dsa_clone_u8(&masked), __go_gosym_pfx_type_colon()) {
+            return Vec::new();
+        };
+    };
+    if s.go_version <= 4 {
+        if __go_gosym_has_prefix(__go_dsa_clone_u8(&masked), __go_gosym_pfx_go_dot()) {
+            return Vec::new();
+        };
+        if __go_gosym_has_prefix(__go_dsa_clone_u8(&masked), __go_gosym_pfx_type_dot()) {
+            return Vec::new();
+        };
+    };
+    let pathend = __go_gosym_last_index_byte(__go_dsa_clone_u8(&masked), 0x2fu8);
+    let pe = pathend;
+    if pe < 0 {
+        pe = 0;
+    };
+    let i = __go_gosym_index_byte_from(__go_dsa_clone_u8(&masked), 0x2eu8, pe);
+    if i != -1 {
+        return __go_b_slice(__go_dsa_clone_u8(&s.name), 0, i);
+    };
+    return Vec::new();
+}
+
+fn go_debug_gosym_sym_receiver_name(s: &GosGosymSym) -> Vec<u8> {
+    let masked = __go_gosym_name_without_inst(__go_dsa_clone_u8(&s.name));
+    let pathend = __go_gosym_last_index_byte(__go_dsa_clone_u8(&masked), 0x2fu8);
+    let pe = pathend;
+    if pe < 0 {
+        pe = 0;
+    };
+    let l = __go_gosym_index_byte_from(__go_dsa_clone_u8(&masked), 0x2eu8, pe);
+    let r = __go_gosym_last_index_byte_from(__go_dsa_clone_u8(&masked), 0x2eu8, pe);
+    if l == -1 || r == -1 || l == r {
+        return Vec::new();
+    };
+    return __go_b_slice(__go_dsa_clone_u8(&s.name), l + 1, r);
+}
+
+fn go_debug_gosym_sym_base_name(s: &GosGosymSym) -> Vec<u8> {
+    let masked = __go_gosym_name_without_inst(__go_dsa_clone_u8(&s.name));
+    let i = __go_gosym_last_index_byte(__go_dsa_clone_u8(&masked), 0x2eu8);
+    if i != -1 {
+        return __go_b_slice(__go_dsa_clone_u8(&s.name), i + 1, len(s.name));
+    };
+    return __go_dsa_clone_u8(&s.name);
+}
+// debug_gosym_demo.sla — demos for Go debug/gosym (task 170 wave 2,
+// splice 64). Each demo builds the model fixture tables (gosym_tables.sla,
+// byte-exact copies of the model fixtures) and checks the public API
+// against the model expectations (expectations.json). Demos return
+// GosGosymDemoResult { n, s, err }: n is the assertion count on success,
+// -1 on failure.
+
+struct GosGosymDemoResult {
+    n: i64,
+    s: Vec<u8>,
+    err: ptr,
+}
+
+fn __go_gosym_demo_eq(a: Vec<u8>, b: Vec<u8>) -> bool {
+    return __go_b_eq(a, b);
+}
+
+fn __go_gosym_demo_fail() -> GosGosymDemoResult {
+    return GosGosymDemoResult { n: -1, s: Vec::new(), err: go_errors_nil() };
+}
+
+fn __go_gosym_demo_fail_err(e: ptr) -> GosGosymDemoResult {
+    return GosGosymDemoResult { n: -1, s: Vec::new(), err: e };
+}
+
+// Demo 1: NewTable on the fixture; sym/func/file/obj counts and identities.
+fn go_debug_gosym_demo_new_table() -> GosGosymDemoResult {
+    let lt = go_debug_gosym_new_line_table(__go_gosym_tables_pcln(), 0x1000u64);
+    if lt.version != 5 || lt.nfunctab != 2 || lt.nfiletab != 2 {
+        return __go_gosym_demo_fail();
+    };
+    let r = go_debug_gosym_new_table(__go_gosym_tables_symtab(), &lt);
+    if r.err != go_errors_nil() {
+        return __go_gosym_demo_fail_err(r.err);
+    };
+    let t = r.table;
+    if len(t.syms) != 10 || len(t.funcs) != 4 || len(t.files) != 2 || len(t.objs) != 1 {
+        return __go_gosym_demo_fail();
+    };
+    if !__go_gosym_demo_eq(__go_dsa_clone_u8(&t.files[0].name), __go_gosym_tables_str_main_go()) {
+        return __go_gosym_demo_fail();
+    };
+    if !__go_gosym_demo_eq(__go_dsa_clone_u8(&t.files[1].name), __go_gosym_tables_str_lib_go()) {
+        return __go_gosym_demo_fail();
+    };
+    let f0 = t.funcs[0];
+    if f0.entry != 0x1000u64 || f0.end != 0x1010u64 || !__go_gosym_demo_eq(__go_gosym_func_name(&t, &f0), __go_gosym_tables_str_main_main()) {
+        return __go_gosym_demo_fail();
+    };
+    let f1 = t.funcs[1];
+    if f1.entry != 0x1010u64 || f1.end != 0x1020u64 || !__go_gosym_demo_eq(__go_gosym_func_name(&t, &f1), __go_gosym_tables_str_main_local()) {
+        return __go_gosym_demo_fail();
+    };
+    let f2 = t.funcs[2];
+    if f2.entry != 0x1020u64 || f2.end != 0x1030u64 || !__go_gosym_demo_eq(__go_gosym_func_name(&t, &f2), __go_gosym_tables_str_main_helper()) {
+        return __go_gosym_demo_fail();
+    };
+    let f3 = t.funcs[3];
+    if f3.entry != 0x1030u64 || f3.end != 0x1040u64 || !__go_gosym_demo_eq(__go_gosym_func_name(&t, &f3), __go_gosym_tables_str_main_fn_method()) {
+        return __go_gosym_demo_fail();
+    };
+    if f0.frame_size != 0 || f1.frame_size != 0 {
+        return __go_gosym_demo_fail();
+    };
+    let ds = go_debug_gosym_table_lookup_sym(&t, __go_gosym_tables_str_main_data());
+    if !ds.found || ds.sym.value != 0x2000u64 {
+        return __go_gosym_demo_fail();
+    };
+    let bs = go_debug_gosym_table_lookup_sym(&t, __go_gosym_tables_str_main_bss());
+    if !bs.found || bs.sym.value != 0x3000u64 {
+        return __go_gosym_demo_fail();
+    };
+    return GosGosymDemoResult { n: 14, s: Vec::new(), err: go_errors_nil() };
+}
+
+// Demo 2: PCToFunc / PCToLine / LineTable PCToLine.
+fn go_debug_gosym_demo_pc_to_line() -> GosGosymDemoResult {
+    let lt = go_debug_gosym_new_line_table(__go_gosym_tables_pcln(), 0x1000u64);
+    if go_debug_gosym_line_table_pc_to_line(&lt, 0x1000u64) != 10 {
+        return __go_gosym_demo_fail();
+    };
+    if go_debug_gosym_line_table_pc_to_line(&lt, 0x1028u64) != 31 {
+        return __go_gosym_demo_fail();
+    };
+    if go_debug_gosym_line_table_pc_to_line(&lt, 0x1040u64) != -1 {
+        return __go_gosym_demo_fail();
+    };
+    let r = go_debug_gosym_new_table(__go_gosym_tables_symtab(), &lt);
+    if r.err != go_errors_nil() {
+        return __go_gosym_demo_fail_err(r.err);
+    };
+    let t = r.table;
+    let p1 = go_debug_gosym_table_pc_to_line(&t, 0x1005u64);
+    if !p1.found || p1.line != 10 || !__go_gosym_demo_eq(__go_dsa_clone_u8(&p1.file), __go_gosym_tables_str_main_go()) || !__go_gosym_demo_eq(__go_gosym_func_name(&t, &p1.f), __go_gosym_tables_str_main_main()) {
+        return __go_gosym_demo_fail();
+    };
+    let p2 = go_debug_gosym_table_pc_to_line(&t, 0x1015u64);
+    if !p2.found || p2.line != 11 || !__go_gosym_demo_eq(__go_dsa_clone_u8(&p2.file), __go_gosym_tables_str_lib_go()) || !__go_gosym_demo_eq(__go_gosym_func_name(&t, &p2.f), __go_gosym_tables_str_main_local()) {
+        return __go_gosym_demo_fail();
+    };
+    let p3 = go_debug_gosym_table_pc_to_line(&t, 0x1035u64);
+    if !p3.found || p3.line != 31 || !__go_gosym_demo_eq(__go_dsa_clone_u8(&p3.file), __go_gosym_tables_str_lib_go()) || !__go_gosym_demo_eq(__go_gosym_func_name(&t, &p3.f), __go_gosym_tables_str_main_fn_method()) {
+        return __go_gosym_demo_fail();
+    };
+    let p4 = go_debug_gosym_table_pc_to_line(&t, 0x1040u64);
+    if p4.found {
+        return __go_gosym_demo_fail();
+    };
+    let pf = go_debug_gosym_table_pc_to_func(&t, 0x1000u64);
+    if !pf.found || !__go_gosym_demo_eq(__go_gosym_func_name(&t, &pf.f), __go_gosym_tables_str_main_main()) {
+        return __go_gosym_demo_fail();
+    };
+    let pn = go_debug_gosym_table_pc_to_func(&t, 0xfffu64);
+    if pn.found {
+        return __go_gosym_demo_fail();
+    };
+    return GosGosymDemoResult { n: 9, s: Vec::new(), err: go_errors_nil() };
+}
+
+// Demo 3: LineToPC, including UnknownFileError / UnknownLineError.
+fn go_debug_gosym_demo_line_to_pc() -> GosGosymDemoResult {
+    let lt = go_debug_gosym_new_line_table(__go_gosym_tables_pcln(), 0x1000u64);
+    let r = go_debug_gosym_new_table(__go_gosym_tables_symtab(), &lt);
+    if r.err != go_errors_nil() {
+        return __go_gosym_demo_fail_err(r.err);
+    };
+    let t = r.table;
+    let l1 = go_debug_gosym_table_line_to_pc(&t, __go_gosym_tables_str_main_go(), 10);
+    if !l1.found || l1.pc != 0x1000u64 || !__go_gosym_demo_eq(__go_gosym_func_name(&t, &l1.f), __go_gosym_tables_str_main_main()) {
+        return __go_gosym_demo_fail();
+    };
+    let l2 = go_debug_gosym_table_line_to_pc(&t, __go_gosym_tables_str_lib_go(), 12);
+    if !l2.found || l2.pc != 0x1018u64 || !__go_gosym_demo_eq(__go_gosym_func_name(&t, &l2.f), __go_gosym_tables_str_main_local()) {
+        return __go_gosym_demo_fail();
+    };
+    let l3 = go_debug_gosym_table_line_to_pc(&t, __go_gosym_tables_str_lib_go(), 30);
+    if !l3.found || l3.pc != 0x1020u64 || !__go_gosym_demo_eq(__go_gosym_func_name(&t, &l3.f), __go_gosym_tables_str_main_helper()) {
+        return __go_gosym_demo_fail();
+    };
+    let l4 = go_debug_gosym_table_line_to_pc(&t, __go_gosym_tables_str_main_go(), 99);
+    if l4.found || l4.err == go_errors_nil() {
+        return __go_gosym_demo_fail();
+    };
+    if go_errors_target_id(l4.err) != 900382 {
+        return __go_gosym_demo_fail();
+    };
+    if !__go_gosym_demo_eq(go_errors_error_string(l4.err), __go_gosym_tables_str_err_unknown_line()) {
+        return __go_gosym_demo_fail();
+    };
+    let l5 = go_debug_gosym_table_line_to_pc(&t, __go_gosym_tables_str_nope_go(), 1);
+    if l5.found || l5.err == go_errors_nil() {
+        return __go_gosym_demo_fail();
+    };
+    if go_errors_target_id(l5.err) != 900381 {
+        return __go_gosym_demo_fail();
+    };
+    if !__go_gosym_demo_eq(go_errors_error_string(l5.err), __go_gosym_tables_str_err_unknown_file()) {
+        return __go_gosym_demo_fail();
+    };
+    return GosGosymDemoResult { n: 7, s: Vec::new(), err: go_errors_nil() };
+}
+
+// Demo 4: LookupSym / LookupFunc / SymByAddr / Static.
+fn go_debug_gosym_demo_lookup() -> GosGosymDemoResult {
+    let lt = go_debug_gosym_new_line_table(__go_gosym_tables_pcln(), 0x1000u64);
+    let r = go_debug_gosym_new_table(__go_gosym_tables_symtab(), &lt);
+    if r.err != go_errors_nil() {
+        return __go_gosym_demo_fail_err(r.err);
+    };
+    let t = r.table;
+    let s1 = go_debug_gosym_table_lookup_sym(&t, __go_gosym_tables_str_main_data());
+    if !s1.found || s1.sym.value != 0x2000u64 || s1.sym.go_type != 0x4000u64 {
+        return __go_gosym_demo_fail();
+    };
+    let s2 = go_debug_gosym_table_lookup_sym(&t, __go_gosym_tables_str_main_nope());
+    if s2.found {
+        return __go_gosym_demo_fail();
+    };
+    let f1 = go_debug_gosym_table_lookup_func(&t, __go_gosym_tables_str_main_helper());
+    if !f1.found || f1.f.entry != 0x1020u64 {
+        return __go_gosym_demo_fail();
+    };
+    let f2 = go_debug_gosym_table_lookup_func(&t, __go_gosym_tables_str_nope());
+    if f2.found {
+        return __go_gosym_demo_fail();
+    };
+    let a1 = go_debug_gosym_table_sym_by_addr(&t, 0x3000u64);
+    if !a1.found || !__go_gosym_demo_eq(__go_dsa_clone_u8(&a1.sym.name), __go_gosym_tables_str_main_bss()) {
+        return __go_gosym_demo_fail();
+    };
+    let a2 = go_debug_gosym_table_sym_by_addr(&t, 0x9999u64);
+    if a2.found {
+        return __go_gosym_demo_fail();
+    };
+    let loc = go_debug_gosym_table_lookup_sym(&t, __go_gosym_tables_str_main_local());
+    if !loc.found || !go_debug_gosym_sym_static(&loc.sym) {
+        return __go_gosym_demo_fail();
+    };
+    let main = go_debug_gosym_table_lookup_sym(&t, __go_gosym_tables_str_main_main());
+    if !main.found || go_debug_gosym_sym_static(&main.sym) {
+        return __go_gosym_demo_fail();
+    };
+    return GosGosymDemoResult { n: 8, s: Vec::new(), err: go_errors_nil() };
+}
+
+// Demo 5: Sym name methods (PackageName / ReceiverName / BaseName),
+// including the go:/type: rules and bracket masking.
+fn go_debug_gosym_demo_sym_names() -> GosGosymDemoResult {
+    let lt = go_debug_gosym_new_line_table(__go_gosym_tables_pcln(), 0x1000u64);
+    let r = go_debug_gosym_new_table(__go_gosym_tables_symtab(), &lt);
+    if r.err != go_errors_nil() {
+        return __go_gosym_demo_fail_err(r.err);
+    };
+    let t = r.table;
+    let m = go_debug_gosym_table_lookup_sym(&t, __go_gosym_tables_str_main_main());
+    if !m.found {
+        return __go_gosym_demo_fail();
+    };
+    if !__go_gosym_demo_eq(go_debug_gosym_sym_package_name(&m.sym), __go_gosym_tables_str_main()) {
+        return __go_gosym_demo_fail();
+    };
+    if len(go_debug_gosym_sym_receiver_name(&m.sym)) != 0 {
+        return __go_gosym_demo_fail();
+    };
+    if !__go_gosym_demo_eq(go_debug_gosym_sym_base_name(&m.sym), __go_gosym_tables_str_main()) {
+        return __go_gosym_demo_fail();
+    };
+    let fm = go_debug_gosym_table_lookup_sym(&t, __go_gosym_tables_str_main_fn_method());
+    if !fm.found {
+        return __go_gosym_demo_fail();
+    };
+    if !__go_gosym_demo_eq(go_debug_gosym_sym_package_name(&fm.sym), __go_gosym_tables_str_main()) {
+        return __go_gosym_demo_fail();
+    };
+    if !__go_gosym_demo_eq(go_debug_gosym_sym_receiver_name(&fm.sym), __go_gosym_tables_str_fn_recv()) {
+        return __go_gosym_demo_fail();
+    };
+    if !__go_gosym_demo_eq(go_debug_gosym_sym_base_name(&fm.sym), __go_gosym_tables_str_method_base()) {
+        return __go_gosym_demo_fail();
+    };
+    let s_go = GosGosymSym { value: 0, typ: 0x54u8, name: __go_gosym_tables_str_go_foo_colon(), go_type: 0, go_version: 5, func_idx: -1 };
+    if len(go_debug_gosym_sym_package_name(&s_go)) != 0 {
+        return __go_gosym_demo_fail();
+    };
+    let s_ty = GosGosymSym { value: 0, typ: 0x54u8, name: __go_gosym_tables_str_type_bar_colon(), go_type: 0, go_version: 5, func_idx: -1 };
+    if len(go_debug_gosym_sym_package_name(&s_ty)) != 0 {
+        return __go_gosym_demo_fail();
+    };
+    let s_abc = GosGosymSym { value: 0, typ: 0x54u8, name: __go_gosym_tables_str_abc_pkg_fn(), go_type: 0, go_version: 5, func_idx: -1 };
+    if !__go_gosym_demo_eq(go_debug_gosym_sym_package_name(&s_abc), __go_gosym_tables_str_abc()) {
+        return __go_gosym_demo_fail();
+    };
+    if !__go_gosym_demo_eq(go_debug_gosym_sym_base_name(&s_abc), __go_gosym_tables_str_fn_name()) {
+        return __go_gosym_demo_fail();
+    };
+    let s_rec = GosGosymSym { value: 0, typ: 0x54u8, name: __go_gosym_tables_str_abc_pkg_recv_method(), go_type: 0, go_version: 5, func_idx: -1 };
+    if !__go_gosym_demo_eq(go_debug_gosym_sym_receiver_name(&s_rec), __go_gosym_tables_str_pkg_recv()) {
+        return __go_gosym_demo_fail();
+    };
+    if !__go_gosym_demo_eq(go_debug_gosym_sym_base_name(&s_rec), __go_gosym_tables_str_method()) {
+        return __go_gosym_demo_fail();
+    };
+    let s_x = GosGosymSym { value: 0, typ: 0x54u8, name: __go_gosym_tables_str_xy_z_fn(), go_type: 0, go_version: 5, func_idx: -1 };
+    if !__go_gosym_demo_eq(go_debug_gosym_sym_package_name(&s_x), __go_gosym_tables_str_xy_z()) {
+        return __go_gosym_demo_fail();
+    };
+    let s_godot = GosGosymSym { value: 0, typ: 0x54u8, name: __go_gosym_tables_str_go_foo_dot(), go_type: 0, go_version: 4, func_idx: -1 };
+    if len(go_debug_gosym_sym_package_name(&s_godot)) != 0 {
+        return __go_gosym_demo_fail();
+    };
+    let s_tydot = GosGosymSym { value: 0, typ: 0x54u8, name: __go_gosym_tables_str_type_bar_dot(), go_type: 0, go_version: 4, func_idx: -1 };
+    if len(go_debug_gosym_sym_package_name(&s_tydot)) != 0 {
+        return __go_gosym_demo_fail();
+    };
+    return GosGosymDemoResult { n: 16, s: Vec::new(), err: go_errors_nil() };
+}
+
+// Demo 6: decoding errors, the go12-funcs path (no text syms), and the
+// old-format line table.
+fn go_debug_gosym_demo_errors() -> GosGosymDemoResult {
+    let lt = go_debug_gosym_new_line_table(__go_gosym_tables_pcln(), 0x1000u64);
+    let e1 = go_debug_gosym_new_table(__go_gosym_tables_short_symtab(), &lt);
+    if e1.err == go_errors_nil() {
+        return __go_gosym_demo_fail();
+    };
+    if go_errors_target_id(e1.err) != 900380 {
+        return __go_gosym_demo_fail();
+    };
+    if !__go_gosym_demo_eq(go_errors_error_string(e1.err), __go_gosym_tables_str_err_eof()) {
+        return __go_gosym_demo_fail();
+    };
+    let e2 = go_debug_gosym_new_table(__go_gosym_tables_badptr_symtab(), &lt);
+    if e2.err == go_errors_nil() {
+        return __go_gosym_demo_fail();
+    };
+    if go_errors_target_id(e2.err) != 900380 {
+        return __go_gosym_demo_fail();
+    };
+    if !__go_gosym_demo_eq(go_errors_error_string(e2.err), __go_gosym_tables_str_err_badptr()) {
+        return __go_gosym_demo_fail();
+    };
+    let e3 = go_debug_gosym_new_table(__go_gosym_tables_badtype_symtab(), &lt);
+    if e3.err == go_errors_nil() {
+        return __go_gosym_demo_fail();
+    };
+    if go_errors_target_id(e3.err) != 900380 {
+        return __go_gosym_demo_fail();
+    };
+    if !__go_gosym_demo_eq(go_errors_error_string(e3.err), __go_gosym_tables_str_err_badtype()) {
+        return __go_gosym_demo_fail();
+    };
+    let nt = go_debug_gosym_new_table(__go_gosym_tables_symtab_notext(), &lt);
+    if nt.err != go_errors_nil() {
+        return __go_gosym_demo_fail_err(nt.err);
+    };
+    if len(nt.table.funcs) != 2 {
+        return __go_gosym_demo_fail();
+    };
+    let df0 = nt.table.funcs[0];
+    if !__go_gosym_demo_eq(__go_gosym_func_name(&nt.table, &df0), __go_gosym_tables_str_main_main()) {
+        return __go_gosym_demo_fail();
+    };
+    let df1 = nt.table.funcs[1];
+    if !__go_gosym_demo_eq(__go_gosym_func_name(&nt.table, &df1), __go_gosym_tables_str_main_helper()) {
+        return __go_gosym_demo_fail();
+    };
+    if nt.table.funcs[0].frame_size != 8 || nt.table.funcs[1].frame_size != 16 {
+        return __go_gosym_demo_fail();
+    };
+    let ls = go_debug_gosym_table_lookup_sym(&nt.table, __go_gosym_tables_str_main_helper());
+    if ls.found {
+        return __go_gosym_demo_fail();
+    };
+    let lf = go_debug_gosym_table_lookup_func(&nt.table, __go_gosym_tables_str_main_helper());
+    if !lf.found || lf.f.entry != 0x1020u64 {
+        return __go_gosym_demo_fail();
+    };
+    let olt = go_debug_gosym_new_line_table(__go_gosym_tables_old(), 0x1000u64);
+    if olt.version != 1 {
+        return __go_gosym_demo_fail();
+    };
+    if go_debug_gosym_line_table_pc_to_line(&olt, 0x1002u64) != 7 {
+        return __go_gosym_demo_fail();
+    };
+    if go_debug_gosym_line_table_line_to_pc(&olt, 7, 0x1002u64) != 0x1001u64 {
+        return __go_gosym_demo_fail();
+    };
+    if go_debug_gosym_line_table_line_to_pc(&olt, 9, 0x1002u64) != 0u64 {
+        return __go_gosym_demo_fail();
+    };
+    let bad = go_debug_gosym_new_line_table(__go_gosym_tables_bad_magic(), 0x1000u64);
+    if bad.version != 1 {
+        return __go_gosym_demo_fail();
+    };
+    return GosGosymDemoResult { n: 17, s: Vec::new(), err: go_errors_nil() };
+}
+// gosym_tables.sla — fixture byte arrays + demo strings for
+// debug/gosym (task 170 wave 2, splice 64). Generated by
+// gen_gosym_tables.py from the model fixtures in
+// wave2-oracle/debug_gosym/ (fixture_*.bin, byte-exact).
+
+fn __go_gosym_tables_pcln() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0xf1u8);
+    v.push(0xffu8);
+    v.push(0xffu8);
+    v.push(0xffu8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x01u8);
+    v.push(0x08u8);
+    v.push(0x02u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x02u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0xceu8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0xe4u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0xecu8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0xb4u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x48u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x14u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x20u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x40u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x40u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x08u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x03u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x08u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x0au8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x20u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x0au8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x10u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x0fu8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x12u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x15u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x1eu8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x02u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x02u8);
+    v.push(0x10u8);
+    v.push(0x02u8);
+    v.push(0x10u8);
+    v.push(0x00u8);
+    v.push(0x16u8);
+    v.push(0x08u8);
+    v.push(0x02u8);
+    v.push(0x10u8);
+    v.push(0x02u8);
+    v.push(0x08u8);
+    v.push(0x00u8);
+    v.push(0x02u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x04u8);
+    v.push(0x20u8);
+    v.push(0x00u8);
+    v.push(0x3eu8);
+    v.push(0x08u8);
+    v.push(0x02u8);
+    v.push(0x18u8);
+    v.push(0x00u8);
+    v.push(0x6du8);
+    v.push(0x61u8);
+    v.push(0x69u8);
+    v.push(0x6eu8);
+    v.push(0x2eu8);
+    v.push(0x6du8);
+    v.push(0x61u8);
+    v.push(0x69u8);
+    v.push(0x6eu8);
+    v.push(0x00u8);
+    v.push(0x6du8);
+    v.push(0x61u8);
+    v.push(0x69u8);
+    v.push(0x6eu8);
+    v.push(0x2eu8);
+    v.push(0x68u8);
+    v.push(0x65u8);
+    v.push(0x6cu8);
+    v.push(0x70u8);
+    v.push(0x65u8);
+    v.push(0x72u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x08u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x6du8);
+    v.push(0x61u8);
+    v.push(0x69u8);
+    v.push(0x6eu8);
+    v.push(0x2eu8);
+    v.push(0x67u8);
+    v.push(0x6fu8);
+    v.push(0x00u8);
+    v.push(0x6cu8);
+    v.push(0x69u8);
+    v.push(0x62u8);
+    v.push(0x2eu8);
+    v.push(0x67u8);
+    v.push(0x6fu8);
+    v.push(0x00u8);
+    return v;
+}
+
+fn __go_gosym_tables_symtab() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0xfdu8);
+    v.push(0xffu8);
+    v.push(0xffu8);
+    v.push(0xffu8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x08u8);
+    v.push(0x1fu8);
+    v.push(0x01u8);
+    v.push(0x6du8);
+    v.push(0x61u8);
+    v.push(0x69u8);
+    v.push(0x6eu8);
+    v.push(0x2eu8);
+    v.push(0x67u8);
+    v.push(0x6fu8);
+    v.push(0x00u8);
+    v.push(0x13u8);
+    v.push(0x80u8);
+    v.push(0x20u8);
+    v.push(0x6du8);
+    v.push(0x61u8);
+    v.push(0x69u8);
+    v.push(0x6eu8);
+    v.push(0x2eu8);
+    v.push(0x6du8);
+    v.push(0x61u8);
+    v.push(0x69u8);
+    v.push(0x6eu8);
+    v.push(0x00u8);
+    v.push(0x2du8);
+    v.push(0x90u8);
+    v.push(0x20u8);
+    v.push(0x6du8);
+    v.push(0x61u8);
+    v.push(0x69u8);
+    v.push(0x6eu8);
+    v.push(0x2eu8);
+    v.push(0x6cu8);
+    v.push(0x6fu8);
+    v.push(0x63u8);
+    v.push(0x61u8);
+    v.push(0x6cu8);
+    v.push(0x00u8);
+    v.push(0x13u8);
+    v.push(0xa0u8);
+    v.push(0x20u8);
+    v.push(0x6du8);
+    v.push(0x61u8);
+    v.push(0x69u8);
+    v.push(0x6eu8);
+    v.push(0x2eu8);
+    v.push(0x68u8);
+    v.push(0x65u8);
+    v.push(0x6cu8);
+    v.push(0x70u8);
+    v.push(0x65u8);
+    v.push(0x72u8);
+    v.push(0x00u8);
+    v.push(0x13u8);
+    v.push(0xb0u8);
+    v.push(0x20u8);
+    v.push(0x6du8);
+    v.push(0x61u8);
+    v.push(0x69u8);
+    v.push(0x6eu8);
+    v.push(0x2eu8);
+    v.push(0x66u8);
+    v.push(0x6eu8);
+    v.push(0xc2u8);
+    v.push(0xb7u8);
+    v.push(0x6du8);
+    v.push(0x65u8);
+    v.push(0x74u8);
+    v.push(0x68u8);
+    v.push(0x6fu8);
+    v.push(0x64u8);
+    v.push(0x00u8);
+    v.push(0x13u8);
+    v.push(0xc0u8);
+    v.push(0x20u8);
+    v.push(0x72u8);
+    v.push(0x75u8);
+    v.push(0x6eu8);
+    v.push(0x74u8);
+    v.push(0x69u8);
+    v.push(0x6du8);
+    v.push(0x65u8);
+    v.push(0x2eu8);
+    v.push(0x65u8);
+    v.push(0x74u8);
+    v.push(0x65u8);
+    v.push(0x78u8);
+    v.push(0x74u8);
+    v.push(0x00u8);
+    v.push(0x03u8);
+    v.push(0x80u8);
+    v.push(0x40u8);
+    v.push(0x6du8);
+    v.push(0x61u8);
+    v.push(0x69u8);
+    v.push(0x6eu8);
+    v.push(0x2eu8);
+    v.push(0x64u8);
+    v.push(0x61u8);
+    v.push(0x74u8);
+    v.push(0x61u8);
+    v.push(0x00u8);
+    v.push(0x01u8);
+    v.push(0x80u8);
+    v.push(0x60u8);
+    v.push(0x6du8);
+    v.push(0x61u8);
+    v.push(0x69u8);
+    v.push(0x6eu8);
+    v.push(0x2eu8);
+    v.push(0x62u8);
+    v.push(0x73u8);
+    v.push(0x73u8);
+    v.push(0x00u8);
+    v.push(0x33u8);
+    v.push(0x00u8);
+    v.push(0x78u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x01u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x19u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x01u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    return v;
+}
+
+fn __go_gosym_tables_symtab_notext() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0xfdu8);
+    v.push(0xffu8);
+    v.push(0xffu8);
+    v.push(0xffu8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x08u8);
+    v.push(0x1fu8);
+    v.push(0x01u8);
+    v.push(0x6du8);
+    v.push(0x61u8);
+    v.push(0x69u8);
+    v.push(0x6eu8);
+    v.push(0x2eu8);
+    v.push(0x67u8);
+    v.push(0x6fu8);
+    v.push(0x00u8);
+    v.push(0x03u8);
+    v.push(0x80u8);
+    v.push(0x40u8);
+    v.push(0x6du8);
+    v.push(0x61u8);
+    v.push(0x69u8);
+    v.push(0x6eu8);
+    v.push(0x2eu8);
+    v.push(0x64u8);
+    v.push(0x61u8);
+    v.push(0x74u8);
+    v.push(0x61u8);
+    v.push(0x00u8);
+    v.push(0x01u8);
+    v.push(0x80u8);
+    v.push(0x60u8);
+    v.push(0x6du8);
+    v.push(0x61u8);
+    v.push(0x69u8);
+    v.push(0x6eu8);
+    v.push(0x2eu8);
+    v.push(0x62u8);
+    v.push(0x73u8);
+    v.push(0x73u8);
+    v.push(0x00u8);
+    v.push(0x33u8);
+    v.push(0x00u8);
+    v.push(0x78u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x01u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x19u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x01u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    return v;
+}
+
+fn __go_gosym_tables_old() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x05u8);
+    v.push(0x81u8);
+    v.push(0x02u8);
+    return v;
+}
+
+fn __go_gosym_tables_short_symtab() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0xfdu8);
+    v.push(0xffu8);
+    v.push(0xffu8);
+    v.push(0xffu8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    return v;
+}
+
+fn __go_gosym_tables_badptr_symtab() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0xfdu8);
+    v.push(0xffu8);
+    v.push(0xffu8);
+    v.push(0xffu8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x03u8);
+    return v;
+}
+
+fn __go_gosym_tables_badtype_symtab() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x01u8);
+    v.push(0x10u8);
+    v.push(0x6eu8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    v.push(0x00u8);
+    return v;
+}
+
+fn __go_gosym_tables_bad_magic() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x01u8);
+    v.push(0x02u8);
+    v.push(0x03u8);
+    v.push(0x04u8);
+    v.push(0x01u8);
+    v.push(0x02u8);
+    v.push(0x03u8);
+    v.push(0x04u8);
+    v.push(0x01u8);
+    v.push(0x02u8);
+    v.push(0x03u8);
+    v.push(0x04u8);
+    v.push(0x01u8);
+    v.push(0x02u8);
+    v.push(0x03u8);
+    v.push(0x04u8);
+    v.push(0x01u8);
+    v.push(0x02u8);
+    v.push(0x03u8);
+    v.push(0x04u8);
+    v.push(0x01u8);
+    v.push(0x02u8);
+    v.push(0x03u8);
+    v.push(0x04u8);
+    v.push(0x01u8);
+    v.push(0x02u8);
+    v.push(0x03u8);
+    v.push(0x04u8);
+    v.push(0x01u8);
+    v.push(0x02u8);
+    v.push(0x03u8);
+    v.push(0x04u8);
+    return v;
+}
+
+fn __go_gosym_tables_str_main_go() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x6du8);
+    v.push(0x61u8);
+    v.push(0x69u8);
+    v.push(0x6eu8);
+    v.push(0x2eu8);
+    v.push(0x67u8);
+    v.push(0x6fu8);
+    return v;
+}
+
+fn __go_gosym_tables_str_lib_go() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x6cu8);
+    v.push(0x69u8);
+    v.push(0x62u8);
+    v.push(0x2eu8);
+    v.push(0x67u8);
+    v.push(0x6fu8);
+    return v;
+}
+
+fn __go_gosym_tables_str_main_main() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x6du8);
+    v.push(0x61u8);
+    v.push(0x69u8);
+    v.push(0x6eu8);
+    v.push(0x2eu8);
+    v.push(0x6du8);
+    v.push(0x61u8);
+    v.push(0x69u8);
+    v.push(0x6eu8);
+    return v;
+}
+
+fn __go_gosym_tables_str_main_local() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x6du8);
+    v.push(0x61u8);
+    v.push(0x69u8);
+    v.push(0x6eu8);
+    v.push(0x2eu8);
+    v.push(0x6cu8);
+    v.push(0x6fu8);
+    v.push(0x63u8);
+    v.push(0x61u8);
+    v.push(0x6cu8);
+    return v;
+}
+
+fn __go_gosym_tables_str_main_helper() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x6du8);
+    v.push(0x61u8);
+    v.push(0x69u8);
+    v.push(0x6eu8);
+    v.push(0x2eu8);
+    v.push(0x68u8);
+    v.push(0x65u8);
+    v.push(0x6cu8);
+    v.push(0x70u8);
+    v.push(0x65u8);
+    v.push(0x72u8);
+    return v;
+}
+
+fn __go_gosym_tables_str_main_fn_method() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x6du8);
+    v.push(0x61u8);
+    v.push(0x69u8);
+    v.push(0x6eu8);
+    v.push(0x2eu8);
+    v.push(0x66u8);
+    v.push(0x6eu8);
+    v.push(0x2eu8);
+    v.push(0x6du8);
+    v.push(0x65u8);
+    v.push(0x74u8);
+    v.push(0x68u8);
+    v.push(0x6fu8);
+    v.push(0x64u8);
+    return v;
+}
+
+fn __go_gosym_tables_str_main_data() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x6du8);
+    v.push(0x61u8);
+    v.push(0x69u8);
+    v.push(0x6eu8);
+    v.push(0x2eu8);
+    v.push(0x64u8);
+    v.push(0x61u8);
+    v.push(0x74u8);
+    v.push(0x61u8);
+    return v;
+}
+
+fn __go_gosym_tables_str_main_bss() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x6du8);
+    v.push(0x61u8);
+    v.push(0x69u8);
+    v.push(0x6eu8);
+    v.push(0x2eu8);
+    v.push(0x62u8);
+    v.push(0x73u8);
+    v.push(0x73u8);
+    return v;
+}
+
+fn __go_gosym_tables_str_main_nope() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x6du8);
+    v.push(0x61u8);
+    v.push(0x69u8);
+    v.push(0x6eu8);
+    v.push(0x2eu8);
+    v.push(0x6eu8);
+    v.push(0x6fu8);
+    v.push(0x70u8);
+    v.push(0x65u8);
+    return v;
+}
+
+fn __go_gosym_tables_str_nope_go() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x6eu8);
+    v.push(0x6fu8);
+    v.push(0x70u8);
+    v.push(0x65u8);
+    v.push(0x2eu8);
+    v.push(0x67u8);
+    v.push(0x6fu8);
+    return v;
+}
+
+fn __go_gosym_tables_str_nope() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x6eu8);
+    v.push(0x6fu8);
+    v.push(0x70u8);
+    v.push(0x65u8);
+    return v;
+}
+
+fn __go_gosym_tables_str_abc_pkg_fn() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x61u8);
+    v.push(0x2fu8);
+    v.push(0x62u8);
+    v.push(0x2fu8);
+    v.push(0x63u8);
+    v.push(0x2eu8);
+    v.push(0x50u8);
+    v.push(0x6bu8);
+    v.push(0x67u8);
+    v.push(0x2eu8);
+    v.push(0x46u8);
+    v.push(0x6eu8);
+    return v;
+}
+
+fn __go_gosym_tables_str_abc_pkg_recv_method() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x61u8);
+    v.push(0x2fu8);
+    v.push(0x62u8);
+    v.push(0x2fu8);
+    v.push(0x63u8);
+    v.push(0x2eu8);
+    v.push(0x50u8);
+    v.push(0x6bu8);
+    v.push(0x67u8);
+    v.push(0x2eu8);
+    v.push(0x52u8);
+    v.push(0x65u8);
+    v.push(0x63u8);
+    v.push(0x76u8);
+    v.push(0x2eu8);
+    v.push(0x4du8);
+    v.push(0x65u8);
+    v.push(0x74u8);
+    v.push(0x68u8);
+    v.push(0x6fu8);
+    v.push(0x64u8);
+    return v;
+}
+
+fn __go_gosym_tables_str_abc() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x61u8);
+    v.push(0x2fu8);
+    v.push(0x62u8);
+    v.push(0x2fu8);
+    v.push(0x63u8);
+    return v;
+}
+
+fn __go_gosym_tables_str_pkg_recv() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x50u8);
+    v.push(0x6bu8);
+    v.push(0x67u8);
+    v.push(0x2eu8);
+    v.push(0x52u8);
+    v.push(0x65u8);
+    v.push(0x63u8);
+    v.push(0x76u8);
+    return v;
+}
+
+fn __go_gosym_tables_str_method() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x4du8);
+    v.push(0x65u8);
+    v.push(0x74u8);
+    v.push(0x68u8);
+    v.push(0x6fu8);
+    v.push(0x64u8);
+    return v;
+}
+
+fn __go_gosym_tables_str_fn_name() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x46u8);
+    v.push(0x6eu8);
+    return v;
+}
+
+fn __go_gosym_tables_str_main() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x6du8);
+    v.push(0x61u8);
+    v.push(0x69u8);
+    v.push(0x6eu8);
+    return v;
+}
+
+fn __go_gosym_tables_str_fn_recv() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x66u8);
+    v.push(0x6eu8);
+    return v;
+}
+
+fn __go_gosym_tables_str_method_base() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x6du8);
+    v.push(0x65u8);
+    v.push(0x74u8);
+    v.push(0x68u8);
+    v.push(0x6fu8);
+    v.push(0x64u8);
+    return v;
+}
+
+fn __go_gosym_tables_str_go_foo_colon() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x67u8);
+    v.push(0x6fu8);
+    v.push(0x3au8);
+    v.push(0x66u8);
+    v.push(0x6fu8);
+    v.push(0x6fu8);
+    return v;
+}
+
+fn __go_gosym_tables_str_type_bar_colon() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x74u8);
+    v.push(0x79u8);
+    v.push(0x70u8);
+    v.push(0x65u8);
+    v.push(0x3au8);
+    v.push(0x62u8);
+    v.push(0x61u8);
+    v.push(0x72u8);
+    return v;
+}
+
+fn __go_gosym_tables_str_go_foo_dot() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x67u8);
+    v.push(0x6fu8);
+    v.push(0x2eu8);
+    v.push(0x66u8);
+    v.push(0x6fu8);
+    v.push(0x6fu8);
+    return v;
+}
+
+fn __go_gosym_tables_str_type_bar_dot() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x74u8);
+    v.push(0x79u8);
+    v.push(0x70u8);
+    v.push(0x65u8);
+    v.push(0x2eu8);
+    v.push(0x62u8);
+    v.push(0x61u8);
+    v.push(0x72u8);
+    return v;
+}
+
+fn __go_gosym_tables_str_xy_z_fn() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x78u8);
+    v.push(0x5bu8);
+    v.push(0x79u8);
+    v.push(0x2fu8);
+    v.push(0x7au8);
+    v.push(0x5du8);
+    v.push(0x2eu8);
+    v.push(0x46u8);
+    v.push(0x6eu8);
+    return v;
+}
+
+fn __go_gosym_tables_str_xy_z() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x78u8);
+    v.push(0x5bu8);
+    v.push(0x79u8);
+    v.push(0x2fu8);
+    v.push(0x7au8);
+    v.push(0x5du8);
+    return v;
+}
+
+fn __go_gosym_tables_str_err_eof() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x75u8);
+    v.push(0x6eu8);
+    v.push(0x65u8);
+    v.push(0x78u8);
+    v.push(0x70u8);
+    v.push(0x65u8);
+    v.push(0x63u8);
+    v.push(0x74u8);
+    v.push(0x65u8);
+    v.push(0x64u8);
+    v.push(0x20u8);
+    v.push(0x45u8);
+    v.push(0x4fu8);
+    v.push(0x46u8);
+    v.push(0x20u8);
+    v.push(0x61u8);
+    v.push(0x74u8);
+    v.push(0x20u8);
+    v.push(0x62u8);
+    v.push(0x79u8);
+    v.push(0x74u8);
+    v.push(0x65u8);
+    v.push(0x20u8);
+    v.push(0x30u8);
+    v.push(0x78u8);
+    v.push(0x37u8);
+    return v;
+}
+
+fn __go_gosym_tables_str_err_badptr() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x69u8);
+    v.push(0x6eu8);
+    v.push(0x76u8);
+    v.push(0x61u8);
+    v.push(0x6cu8);
+    v.push(0x69u8);
+    v.push(0x64u8);
+    v.push(0x20u8);
+    v.push(0x70u8);
+    v.push(0x6fu8);
+    v.push(0x69u8);
+    v.push(0x6eu8);
+    v.push(0x74u8);
+    v.push(0x65u8);
+    v.push(0x72u8);
+    v.push(0x20u8);
+    v.push(0x73u8);
+    v.push(0x69u8);
+    v.push(0x7au8);
+    v.push(0x65u8);
+    v.push(0x20u8);
+    v.push(0x27u8);
+    v.push(0x33u8);
+    v.push(0x27u8);
+    v.push(0x20u8);
+    v.push(0x61u8);
+    v.push(0x74u8);
+    v.push(0x20u8);
+    v.push(0x62u8);
+    v.push(0x79u8);
+    v.push(0x74u8);
+    v.push(0x65u8);
+    v.push(0x20u8);
+    v.push(0x30u8);
+    v.push(0x78u8);
+    v.push(0x37u8);
+    return v;
+}
+
+fn __go_gosym_tables_str_err_badtype() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x62u8);
+    v.push(0x61u8);
+    v.push(0x64u8);
+    v.push(0x20u8);
+    v.push(0x73u8);
+    v.push(0x79u8);
+    v.push(0x6du8);
+    v.push(0x62u8);
+    v.push(0x6fu8);
+    v.push(0x6cu8);
+    v.push(0x20u8);
+    v.push(0x74u8);
+    v.push(0x79u8);
+    v.push(0x70u8);
+    v.push(0x65u8);
+    v.push(0x20u8);
+    v.push(0x27u8);
+    v.push(0x31u8);
+    v.push(0x36u8);
+    v.push(0x27u8);
+    v.push(0x20u8);
+    v.push(0x61u8);
+    v.push(0x74u8);
+    v.push(0x20u8);
+    v.push(0x62u8);
+    v.push(0x79u8);
+    v.push(0x74u8);
+    v.push(0x65u8);
+    v.push(0x20u8);
+    v.push(0x30u8);
+    v.push(0x78u8);
+    v.push(0x34u8);
+    return v;
+}
+
+fn __go_gosym_tables_str_err_unknown_file() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x75u8);
+    v.push(0x6eu8);
+    v.push(0x6bu8);
+    v.push(0x6eu8);
+    v.push(0x6fu8);
+    v.push(0x77u8);
+    v.push(0x6eu8);
+    v.push(0x20u8);
+    v.push(0x66u8);
+    v.push(0x69u8);
+    v.push(0x6cu8);
+    v.push(0x65u8);
+    v.push(0x3au8);
+    v.push(0x20u8);
+    v.push(0x6eu8);
+    v.push(0x6fu8);
+    v.push(0x70u8);
+    v.push(0x65u8);
+    v.push(0x2eu8);
+    v.push(0x67u8);
+    v.push(0x6fu8);
+    return v;
+}
+
+fn __go_gosym_tables_str_err_unknown_line() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(0x6eu8);
+    v.push(0x6fu8);
+    v.push(0x20u8);
+    v.push(0x63u8);
+    v.push(0x6fu8);
+    v.push(0x64u8);
+    v.push(0x65u8);
+    v.push(0x20u8);
+    v.push(0x61u8);
+    v.push(0x74u8);
+    v.push(0x20u8);
+    v.push(0x6du8);
+    v.push(0x61u8);
+    v.push(0x69u8);
+    v.push(0x6eu8);
+    v.push(0x2eu8);
+    v.push(0x67u8);
+    v.push(0x6fu8);
+    v.push(0x3au8);
+    v.push(0x39u8);
+    v.push(0x39u8);
+    return v;
+}

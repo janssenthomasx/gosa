@@ -85,6 +85,8 @@ bca196f32aa7fc7014554831047a4ec564ed0acadaeda0b7678cab43777f2041  gostd/MANIFEST
 cc9acf3b443b0a4c1e7fa4708eda5847b0639539ca16c0aeff39159f3395921a  gostd/MANIFEST-debug_dwarf.md
 95b2afdf2761769673ba5422c576c05b656c68a5ae052579f0a4938d0160c525  gostd/debug_elf.sla
 2258657b4610ff5a23a9b31cd97dc57ae487649ade81f35264304f1907cd3564  gostd/MANIFEST-debug_elf.md
+ca557756d14c3cdc0b8e36b79e98dc14984eefa38aeff4eee7be9462c8b46424  gostd/debug_gosym.sla
+5a0b09c14d2a979bc144b97ea0f27b4696dfab220229ef4caecc7d9b9c974691  gostd/MANIFEST-debug_gosym.md
 4616690ab58de4053dfc51b93265e31be7c1035ce845d5bca48289e916c72c8a  gostd/MANIFEST-crypto_md5.md
 258faeaed576543a3a611a28d20b316639e55071bb55711472c9b39209a02890  gostd/MANIFEST-crypto_hpke.md
 04fa46117546374f8d72d0775ed020980082873badc66a656f3b0c21a619c8a8  gostd/MANIFEST-crypto_hmac.md
@@ -170,3 +172,4 @@ Updated 2026-11-29 ~20:20 CST per Muse relay 23053 (crypto/subtle batch, same te
 Updated 2026-11-29 ~23:16 CST per Muse relay 23214 (debug/dwarf batch, same terms as crypto/subtle): added the 2 debug/dwarf files landing with this batch; the other 103 lines unchanged. Total 105 files. Pushed to gosa main in the same commit as the debug/dwarf files.
 Updated 2026-11-29 ~23:27 CST per Muse relay 23214 (debug/elf batch, same terms as debug/dwarf; standing rule: push directly on completion, no release wait): added the 2 debug/elf files landing with this batch; the other 105 lines unchanged. Total 107 files. Pushed to gosa main in the same commit as the debug/elf files.
 Updated 2026-11-29 ~23:5x CST per Muse relay 23243 (crypto/md5 landed-defect fix: unmarshal s0..s3 one byte late, fixed to marshal b[4..7] offsets + executed round-trip test; same terms as debug/elf): REPLACED the 2 crypto/md5 entry lines with the fixed files' shas; the other 105 lines unchanged. Total 107 files. Pushed to gosa main in the same commit as the fixed crypto/md5 files.
+Updated 2026-11-30 ~01:28 CST per Muse relay 23214 (debug/gosym batch, same terms as debug/elf; standing rule: push directly on completion, no release wait): added the 2 debug/gosym files landing with this batch; the other 107 lines unchanged. Total 109 files. Pushed to gosa main in the same commit as the debug/gosym files.
