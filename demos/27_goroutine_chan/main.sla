@@ -6,9 +6,11 @@
 
 fn producer(out: Chan<i64>, done: Chan<bool>) -> void {
     let i = 1;
-    while (i <= 100) {
-        out.send((i * i));
-        i = (i + 1);
+    {
+        while (i <= 100) {
+            out.send((i * i));
+            i = (i + 1);
+        }
     }
     done.send(true);
 }
@@ -19,13 +21,15 @@ fn main() -> i32 {
     let __t1 = thread::spawn(^|| producer(ch, done));
     let total = 0;
     let remaining = true;
-    while remaining {
-        select {
-            case let (v, __t2) = ch.recv() {
-                total = (total + v);
-            }
-            case let (__t3, __t4) = done.recv() {
-                remaining = false;
+    {
+        while remaining {
+            select {
+                case let (v, __t2) = ch.recv() {
+                    total = (total + v);
+                }
+                case let (__t3, __t4) = done.recv() {
+                    remaining = false;
+                }
             }
         }
     }

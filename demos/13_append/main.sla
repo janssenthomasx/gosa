@@ -14,9 +14,11 @@ fn main() -> i32 {
     println("{}", len(s));
     println("{}", (s[0] + s[1]));
     let i = 0;
-    while (i < len(s)) {
-        println("{}", s[i]);
-        i = i + 1;
+    {
+        while (i < len(s)) {
+            println("{}", s[i]);
+            i = i + 1;
+        }
     }
     s.push((s[0] + s[1]));
     println("{}", s[2]);

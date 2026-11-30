@@ -20,9 +20,11 @@ fn main() -> i32 {
     } else {
         println("{}", 0);
     };
-    while b {
-        println("{}", 99);
-        break;
+    {
+        while b {
+            println("{}", 99);
+            break;
+        }
     }
     return 0;
 }

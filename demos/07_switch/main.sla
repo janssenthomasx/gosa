@@ -27,17 +27,19 @@ fn main() -> i32 {
         },
     };
     let i = 0;
-    while (i < 5) {
-        i = i + 1;
-        switch i {
-            2 => {
-                continue;
-            },
-            4 => {
-            },
-            default => {},
-        };
-        println("{}", i);
+    {
+        while (i < 5) {
+            i = i + 1;
+            switch i {
+                2 => {
+                    continue;
+                },
+                4 => {
+                },
+                default => {},
+            };
+            println("{}", i);
+        }
     }
     return 0;
 }

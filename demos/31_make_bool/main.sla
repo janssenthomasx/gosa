@@ -1,0 +1,43 @@
+@import "sa_std/io/print.sai"
+@import "sa_std/fmt.sai"
+@import "sa_std/vec.sa"
+
+fn main() -> i32 {
+    let n = 20;
+    let comp = Vec::new();
+    let __t1 = 0;
+    while __t1 < (n + 1) {
+        comp.push(false);
+        __t1 = __t1 + 1;
+    }
+    {
+        let i = 2;
+        while ((i * i) <= n) {
+            if (!comp[i]) {
+                {
+                    let j = (i * i);
+                    while (j <= n) {
+                        comp[j] = true;
+                        j = (j + i);
+                    }
+                }
+            };
+            i = i + 1;
+        }
+    }
+    let cnt = 0;
+    let sum = 0;
+    {
+        let v = 2;
+        while (v <= n) {
+            if (!comp[v]) {
+                cnt = cnt + 1;
+                sum = (sum + v);
+            };
+            v = v + 1;
+        }
+    }
+    println("primes={} sum={}", cnt, sum);
+    return 0;
+}
+
