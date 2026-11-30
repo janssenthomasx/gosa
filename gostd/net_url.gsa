@@ -1,0 +1,3706 @@
+// net/url (Go 1.27.2) - corpus, tsgo closure item 6, package 76.
+// Ports: Parse, ParseRequestURI, QueryEscape, QueryUnescape, PathEscape,
+// PathUnescape, User, UserPassword, Userinfo methods, Values (Get, Set,
+// Add, Del, Has, Encode, Clone), ParseQuery, URL.String, EscapedPath,
+// EscapedFragment, RequestURI, Redacted, IsAbs, Hostname, Port, Query,
+// ResolveReference, JoinPath, URL.JoinPath, MarshalBinary,
+// UnmarshalBinary, Clone. Strings are Vec<u8> (Go strings are byte
+// strings; percent-escapes can produce non-UTF-8 bytes). Values is an
+// ordered association list (Vec of key plus values Vec), following the
+// maps.sla precedent: the splice HashMap key-enumeration surface is
+// flagged UNCONFIRMED, so no HashMap is used here. URL is FLAT (no
+// nested Userinfo pointer): username, password, password_set and
+// user_set live on GosNetUrl directly; GosNetUrlUserinfo is a
+// standalone struct for User, UserPassword and the String method.
+// NOT ported: url.Error type (error identity is the target id),
+// ValidEncoded as a public fn (internal only), netip (not landed:
+// the corpus carries its own IPv6 validator, byte-exact against
+// netip.ParseAddr on the oracle cases), godebug urlstrictcolons
+// (default strict behaviour only: http/https multi-colon hosts are
+// errors; the urlstrictcolons=0 mode from TestParseStrictIpv6 is
+// environment-dependent and is not in the oracle), URL.String on a
+// nil URL (no nil spelling in SLA). JSON/gob are not part of net/url.
+// Model/mimic/XCHECK: 776 cases, 0 mismatches vs real Go 1.27.2.
+// Target ids: 900441 INVALID_URL_ESCAPE, 900442 INVALID_HOST,
+// 900443 INVALID_CONTROL_CHAR, 900444 EMPTY_URL, 900445 MISSING_SCHEME,
+// 900446 FIRST_SEGMENT_COLON, 900447 INVALID_URI_FOR_REQUEST,
+// 900448 INVALID_USERINFO, 900449 QUERY_PARAM_LIMIT,
+// 900450 INVALID_SEMICOLON. 900429 stays unassigned.
+// Panics: none live (reserved from 77648). 23243: REAL - URL has a
+// marshal surface (MarshalBinary/UnmarshalBinary/AppendBinary are
+// ported; AppendBinary is MarshalBinary with a prefix, covered by the
+// same round-trip; demo 6 checks Parse(MarshalBinary(u)) == u).
+// Deviations: (1) All Go errors become target ids instead of Go
+// panics or *url.Error values (900419 precedent); error message
+// strings are Go-like but XCHECK compares target ids only. (2) IPv6
+// validation is a hand-written transliteration of netip.ParseAddr
+// acceptance (hex groups, single :: compression, embedded IPv4 tail,
+// %zone); it matches netip on every oracle case including the
+// TestParseErrors IPv6 table. (3) urlstrictcolons defaults to strict
+// (see above). (4) Values is an ordered list, not a Go map: Encode
+// sorts keys (go_slices_sort_str) exactly like Go; Get returns the
+// first value; duplicate keys keep insertion order. (5) JoinPath
+// takes elems as Vec<Vec<u8>> (Go takes variadic strings).
+
+const GO_NET_URL_ERR_INVALID_ESCAPE: i64 = 900441;
+const GO_NET_URL_ERR_INVALID_HOST: i64 = 900442;
+const GO_NET_URL_ERR_INVALID_CTL: i64 = 900443;
+const GO_NET_URL_ERR_EMPTY_URL: i64 = 900444;
+const GO_NET_URL_ERR_MISSING_SCHEME: i64 = 900445;
+const GO_NET_URL_ERR_FIRST_SEGMENT_COLON: i64 = 900446;
+const GO_NET_URL_ERR_INVALID_URI_FOR_REQUEST: i64 = 900447;
+const GO_NET_URL_ERR_INVALID_USERINFO: i64 = 900448;
+const GO_NET_URL_ERR_QUERY_PARAM_LIMIT: i64 = 900449;
+const GO_NET_URL_ERR_INVALID_SEMICOLON: i64 = 900450;
+
+struct GosNetUrl {
+    scheme: Vec<u8>,
+    opaque: Vec<u8>,
+    username: Vec<u8>,
+    password: Vec<u8>,
+    password_set: bool,
+    user_set: bool,
+    host: Vec<u8>,
+    path: Vec<u8>,
+    raw_path: Vec<u8>,
+    raw_query: Vec<u8>,
+    fragment: Vec<u8>,
+    raw_fragment: Vec<u8>,
+    force_query: bool,
+    omit_host: bool,
+}
+
+struct GosNetUrlUserinfo {
+    username: Vec<u8>,
+    password: Vec<u8>,
+    password_set: bool,
+}
+
+struct GosNetUrlValuePair {
+    key: Vec<u8>,
+    values: Vec<Vec<u8>>,
+}
+
+struct GosNetUrlValues {
+    entries: Vec<GosNetUrlValuePair>,
+}
+
+struct GosNetUrlCutResult {
+    before: Vec<u8>,
+    after: Vec<u8>,
+    found: bool,
+}
+
+struct GosNetUrlSchemeResult {
+    scheme: Vec<u8>,
+    rest: Vec<u8>,
+    err: *GosError,
+}
+
+struct GosNetUrlParseResult {
+    url: GosNetUrl,
+    err: *GosError,
+}
+
+struct GosNetUrlUnescapeResult {
+    value: Vec<u8>,
+    err: *GosError,
+}
+
+struct GosNetUrlQueryResult {
+    values: GosNetUrlValues,
+    err: *GosError,
+}
+
+struct GosNetUrlHostResult {
+    host: Vec<u8>,
+    err: *GosError,
+}
+
+struct GosNetUrlAuthorityResult {
+    username: Vec<u8>,
+    password: Vec<u8>,
+    password_set: bool,
+    user_set: bool,
+    host: Vec<u8>,
+    err: *GosError,
+}
+
+struct GosNetUrlHostPortResult {
+    host: Vec<u8>,
+    port: Vec<u8>,
+}
+
+struct GosNetUrlPasswordResult {
+    value: Vec<u8>,
+    set: bool,
+}
+
+struct GosNetUrlJoinPathResult {
+    value: Vec<u8>,
+    err: *GosError,
+}
+
+struct GosNetUrlBytesResult {
+    value: Vec<u8>,
+    err: *GosError,
+}
+
+struct GosNetUrlDemoResult {
+    n: i64,
+    s: Vec<u8>,
+    err: *GosError,
+}
+
+
+fn __go_net_url_lit_err_escape() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(105u8); v.push(110u8); v.push(118u8); v.push(97u8); v.push(108u8); v.push(105u8); v.push(100u8); v.push(32u8);
+    v.push(85u8); v.push(82u8); v.push(76u8); v.push(32u8); v.push(101u8); v.push(115u8); v.push(99u8); v.push(97u8);
+    v.push(112u8); v.push(101u8);
+    return v;
+}
+fn __go_net_url_lit_err_host() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(105u8); v.push(110u8); v.push(118u8); v.push(97u8); v.push(108u8); v.push(105u8); v.push(100u8); v.push(32u8);
+    v.push(104u8); v.push(111u8); v.push(115u8); v.push(116u8);
+    return v;
+}
+fn __go_net_url_lit_err_ctl() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(110u8); v.push(101u8); v.push(116u8); v.push(47u8); v.push(117u8); v.push(114u8); v.push(108u8); v.push(58u8);
+    v.push(32u8); v.push(105u8); v.push(110u8); v.push(118u8); v.push(97u8); v.push(108u8); v.push(105u8); v.push(100u8);
+    v.push(32u8); v.push(99u8); v.push(111u8); v.push(110u8); v.push(116u8); v.push(114u8); v.push(111u8); v.push(108u8);
+    v.push(32u8); v.push(99u8); v.push(104u8); v.push(97u8); v.push(114u8); v.push(97u8); v.push(99u8); v.push(116u8);
+    v.push(101u8); v.push(114u8); v.push(32u8); v.push(105u8); v.push(110u8); v.push(32u8); v.push(85u8); v.push(82u8);
+    v.push(76u8);
+    return v;
+}
+fn __go_net_url_lit_err_empty() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(101u8); v.push(109u8); v.push(112u8); v.push(116u8); v.push(121u8); v.push(32u8); v.push(117u8); v.push(114u8);
+    v.push(108u8);
+    return v;
+}
+fn __go_net_url_lit_err_scheme() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(109u8); v.push(105u8); v.push(115u8); v.push(115u8); v.push(105u8); v.push(110u8); v.push(103u8); v.push(32u8);
+    v.push(112u8); v.push(114u8); v.push(111u8); v.push(116u8); v.push(111u8); v.push(99u8); v.push(111u8); v.push(108u8);
+    v.push(32u8); v.push(115u8); v.push(99u8); v.push(104u8); v.push(101u8); v.push(109u8); v.push(101u8);
+    return v;
+}
+fn __go_net_url_lit_err_colon() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(102u8); v.push(105u8); v.push(114u8); v.push(115u8); v.push(116u8); v.push(32u8); v.push(112u8); v.push(97u8);
+    v.push(116u8); v.push(104u8); v.push(32u8); v.push(115u8); v.push(101u8); v.push(103u8); v.push(109u8); v.push(101u8);
+    v.push(110u8); v.push(116u8); v.push(32u8); v.push(105u8); v.push(110u8); v.push(32u8); v.push(85u8); v.push(82u8);
+    v.push(76u8); v.push(32u8); v.push(99u8); v.push(97u8); v.push(110u8); v.push(110u8); v.push(111u8); v.push(116u8);
+    v.push(32u8); v.push(99u8); v.push(111u8); v.push(110u8); v.push(116u8); v.push(97u8); v.push(105u8); v.push(110u8);
+    v.push(32u8); v.push(99u8); v.push(111u8); v.push(108u8); v.push(111u8); v.push(110u8);
+    return v;
+}
+fn __go_net_url_lit_err_requri() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(105u8); v.push(110u8); v.push(118u8); v.push(97u8); v.push(108u8); v.push(105u8); v.push(100u8); v.push(32u8);
+    v.push(85u8); v.push(82u8); v.push(73u8); v.push(32u8); v.push(102u8); v.push(111u8); v.push(114u8); v.push(32u8);
+    v.push(114u8); v.push(101u8); v.push(113u8); v.push(117u8); v.push(101u8); v.push(115u8); v.push(116u8);
+    return v;
+}
+fn __go_net_url_lit_err_userinfo() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(110u8); v.push(101u8); v.push(116u8); v.push(47u8); v.push(117u8); v.push(114u8); v.push(108u8); v.push(58u8);
+    v.push(32u8); v.push(105u8); v.push(110u8); v.push(118u8); v.push(97u8); v.push(108u8); v.push(105u8); v.push(100u8);
+    v.push(32u8); v.push(117u8); v.push(115u8); v.push(101u8); v.push(114u8); v.push(105u8); v.push(110u8); v.push(102u8);
+    v.push(111u8);
+    return v;
+}
+fn __go_net_url_lit_err_limit() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(110u8); v.push(117u8); v.push(109u8); v.push(98u8); v.push(101u8); v.push(114u8); v.push(32u8); v.push(111u8);
+    v.push(102u8); v.push(32u8); v.push(85u8); v.push(82u8); v.push(76u8); v.push(32u8); v.push(113u8); v.push(117u8);
+    v.push(101u8); v.push(114u8); v.push(121u8); v.push(32u8); v.push(112u8); v.push(97u8); v.push(114u8); v.push(97u8);
+    v.push(109u8); v.push(101u8); v.push(116u8); v.push(101u8); v.push(114u8); v.push(115u8); v.push(32u8); v.push(101u8);
+    v.push(120u8); v.push(99u8); v.push(101u8); v.push(101u8); v.push(100u8); v.push(101u8); v.push(100u8); v.push(32u8);
+    v.push(108u8); v.push(105u8); v.push(109u8); v.push(105u8); v.push(116u8);
+    return v;
+}
+fn __go_net_url_lit_err_semi() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(105u8); v.push(110u8); v.push(118u8); v.push(97u8); v.push(108u8); v.push(105u8); v.push(100u8); v.push(32u8);
+    v.push(115u8); v.push(101u8); v.push(109u8); v.push(105u8); v.push(99u8); v.push(111u8); v.push(108u8); v.push(111u8);
+    v.push(110u8); v.push(32u8); v.push(115u8); v.push(101u8); v.push(112u8); v.push(97u8); v.push(114u8); v.push(97u8);
+    v.push(116u8); v.push(111u8); v.push(114u8); v.push(32u8); v.push(105u8); v.push(110u8); v.push(32u8); v.push(113u8);
+    v.push(117u8); v.push(101u8); v.push(114u8); v.push(121u8);
+    return v;
+}
+fn __go_net_url_lit_xxxxx() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(120u8); v.push(120u8); v.push(120u8); v.push(120u8); v.push(120u8);
+    return v;
+}
+fn __go_net_url_lit_colon2() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(58u8); v.push(58u8);
+    return v;
+}
+fn __go_net_url_lit_25() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(37u8); v.push(50u8); v.push(53u8);
+    return v;
+}
+fn __go_net_url_lit_qmark() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(63u8);
+    return v;
+}
+fn __go_net_url_lit_amp() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(38u8);
+    return v;
+}
+fn __go_net_url_lit_dot() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(46u8);
+    return v;
+}
+fn __go_net_url_lit_dotdot() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(46u8); v.push(46u8);
+    return v;
+}
+fn __go_net_url_lit_star() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(42u8);
+    return v;
+}
+fn __go_net_url_lit_http() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(104u8); v.push(116u8); v.push(116u8); v.push(112u8);
+    return v;
+}
+fn __go_net_url_lit_https() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(104u8); v.push(116u8); v.push(116u8); v.push(112u8); v.push(115u8);
+    return v;
+}
+fn __go_net_url_lit_slash() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(47u8);
+    return v;
+}
+
+fn __go_net_url_table_byte(c: u8) -> u8 {
+    if c == 33u8 { return 76u8; };
+    if c == 34u8 { return 12u8; };
+    if c == 36u8 { return 95u8; };
+    if c == 38u8 { return 95u8; };
+    if c == 39u8 { return 12u8; };
+    if c == 40u8 { return 76u8; };
+    if c == 41u8 { return 76u8; };
+    if c == 42u8 { return 76u8; };
+    if c == 43u8 { return 95u8; };
+    if c == 44u8 { return 93u8; };
+    if c == 45u8 { return 127u8; };
+    if c == 46u8 { return 127u8; };
+    if c == 47u8 { return 65u8; };
+    if c == 48u8 { return 255u8; };
+    if c == 49u8 { return 255u8; };
+    if c == 50u8 { return 255u8; };
+    if c == 51u8 { return 255u8; };
+    if c == 52u8 { return 255u8; };
+    if c == 53u8 { return 255u8; };
+    if c == 54u8 { return 255u8; };
+    if c == 55u8 { return 255u8; };
+    if c == 56u8 { return 255u8; };
+    if c == 57u8 { return 255u8; };
+    if c == 58u8 { return 79u8; };
+    if c == 59u8 { return 93u8; };
+    if c == 60u8 { return 12u8; };
+    if c == 61u8 { return 95u8; };
+    if c == 62u8 { return 12u8; };
+    if c == 63u8 { return 64u8; };
+    if c == 64u8 { return 67u8; };
+    if c == 65u8 { return 255u8; };
+    if c == 66u8 { return 255u8; };
+    if c == 67u8 { return 255u8; };
+    if c == 68u8 { return 255u8; };
+    if c == 69u8 { return 255u8; };
+    if c == 70u8 { return 255u8; };
+    if c == 71u8 { return 127u8; };
+    if c == 72u8 { return 127u8; };
+    if c == 73u8 { return 127u8; };
+    if c == 74u8 { return 127u8; };
+    if c == 75u8 { return 127u8; };
+    if c == 76u8 { return 127u8; };
+    if c == 77u8 { return 127u8; };
+    if c == 78u8 { return 127u8; };
+    if c == 79u8 { return 127u8; };
+    if c == 80u8 { return 127u8; };
+    if c == 81u8 { return 127u8; };
+    if c == 82u8 { return 127u8; };
+    if c == 83u8 { return 127u8; };
+    if c == 84u8 { return 127u8; };
+    if c == 85u8 { return 127u8; };
+    if c == 86u8 { return 127u8; };
+    if c == 87u8 { return 127u8; };
+    if c == 88u8 { return 127u8; };
+    if c == 89u8 { return 127u8; };
+    if c == 90u8 { return 127u8; };
+    if c == 91u8 { return 12u8; };
+    if c == 93u8 { return 12u8; };
+    if c == 95u8 { return 127u8; };
+    if c == 97u8 { return 255u8; };
+    if c == 98u8 { return 255u8; };
+    if c == 99u8 { return 255u8; };
+    if c == 100u8 { return 255u8; };
+    if c == 101u8 { return 255u8; };
+    if c == 102u8 { return 255u8; };
+    if c == 103u8 { return 127u8; };
+    if c == 104u8 { return 127u8; };
+    if c == 105u8 { return 127u8; };
+    if c == 106u8 { return 127u8; };
+    if c == 107u8 { return 127u8; };
+    if c == 108u8 { return 127u8; };
+    if c == 109u8 { return 127u8; };
+    if c == 110u8 { return 127u8; };
+    if c == 111u8 { return 127u8; };
+    if c == 112u8 { return 127u8; };
+    if c == 113u8 { return 127u8; };
+    if c == 114u8 { return 127u8; };
+    if c == 115u8 { return 127u8; };
+    if c == 116u8 { return 127u8; };
+    if c == 117u8 { return 127u8; };
+    if c == 118u8 { return 127u8; };
+    if c == 119u8 { return 127u8; };
+    if c == 120u8 { return 127u8; };
+    if c == 121u8 { return 127u8; };
+    if c == 122u8 { return 127u8; };
+    if c == 126u8 { return 127u8; };
+    return 0u8;
+}
+
+
+fn __go_net_url_is_hex(c: u8) -> bool {
+    return ((__go_net_url_table_byte(c) as u64) & 128u64) != 0u64;
+}
+
+fn __go_net_url_unhex(c: u8) -> u64 {
+    return 9u64 * ((c as u64) >> 6u64) + ((c as u64) & 15u64);
+}
+
+fn __go_net_url_should_escape(c: u8, mode: u8) -> bool {
+    return ((__go_net_url_table_byte(c) as u64) & (mode as u64)) == 0u64;
+}
+
+fn __go_net_url_hex_digit(v: u64) -> u8 {
+    if v < 10u64 { return (48u64 + v) as u8; };
+    return (55u64 + v) as u8;
+}
+
+fn __go_net_url_slice(b: Vec<u8>, lo: i64, hi: i64) -> Vec<u8> {
+    let out: Vec<u8> = Vec::new();
+    let i = lo;
+    while i < hi {
+        out.push(b[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn __go_net_url_cut_byte(s: Vec<u8>, sep: u8) -> GosNetUrlCutResult {
+    let idx = go_strings_index_byte(s, sep);
+    if idx < 0 {
+        return GosNetUrlCutResult { before: s, after: Vec::new(), found: false };
+    };
+    return GosNetUrlCutResult { before: __go_net_url_slice(s, 0, idx), after: __go_net_url_slice(s, idx + 1, len(s)), found: true };
+}
+
+fn __go_net_url_cut(s: Vec<u8>, sep: Vec<u8>) -> GosNetUrlCutResult {
+    let idx = go_strings_index(s, sep);
+    if idx < 0 {
+        return GosNetUrlCutResult { before: s, after: Vec::new(), found: false };
+    };
+    return GosNetUrlCutResult { before: __go_net_url_slice(s, 0, idx), after: __go_net_url_slice(s, idx + len(sep), len(s)), found: true };
+}
+
+fn __go_net_url_concat(a: Vec<u8>, b: Vec<u8>) -> Vec<u8> {
+    let out = go_bytes_clone(a);
+    let i = 0i64;
+    while i < len(b) {
+        out.push(b[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn __go_net_url_concat_byte(a: Vec<u8>, b: u8) -> Vec<u8> {
+    let out = go_bytes_clone(a);
+    out.push(b);
+    return out;
+}
+
+fn __go_net_url_starts_with(s: Vec<u8>, c: u8) -> bool {
+    if len(s) == 0 { return false; };
+    return s[0] == c;
+}
+
+fn __go_net_url_starts_with_2slash(s: Vec<u8>) -> bool {
+    if len(s) < 2 { return false; };
+    if s[0] != 47u8 { return false; };
+    return s[1] == 47u8;
+}
+
+fn __go_net_url_starts_with_3slash(s: Vec<u8>) -> bool {
+    if len(s) < 3 { return false; };
+    if s[0] != 47u8 { return false; };
+    if s[1] != 47u8 { return false; };
+    return s[2] == 47u8;
+}
+
+fn __go_net_url_ends_with(s: Vec<u8>, c: u8) -> bool {
+    if len(s) == 0 { return false; };
+    return s[len(s) - 1] == c;
+}
+
+fn __go_net_url_is_alpha(c: u8) -> bool {
+    if c >= 65u8 {
+        if c <= 90u8 { return true; };
+    };
+    if c >= 97u8 {
+        if c <= 122u8 { return true; };
+    };
+    return false;
+}
+
+fn __go_net_url_is_scheme_cont(c: u8) -> bool {
+    if c >= 48u8 {
+        if c <= 57u8 { return true; };
+    };
+    if c == 43u8 { return true; };
+    if c == 45u8 { return true; };
+    if c == 46u8 { return true; };
+    return false;
+}
+
+fn __go_net_url_last_index_byte(s: Vec<u8>, c: u8) -> i64 {
+    let i = len(s) - 1;
+    while i >= 0 {
+        if s[i] == c { return i; };
+        i = i - 1;
+    }
+    return -1;
+}
+
+fn __go_net_url_empty() -> GosNetUrl {
+    return GosNetUrl { scheme: Vec::new(), opaque: Vec::new(), username: Vec::new(), password: Vec::new(), password_set: false, user_set: false, host: Vec::new(), path: Vec::new(), raw_path: Vec::new(), raw_query: Vec::new(), fragment: Vec::new(), raw_fragment: Vec::new(), force_query: false, omit_host: false };
+}
+
+fn __go_net_url_clone(u: &GosNetUrl) -> GosNetUrl {
+    return GosNetUrl { scheme: go_bytes_clone(u.scheme), opaque: go_bytes_clone(u.opaque), username: go_bytes_clone(u.username), password: go_bytes_clone(u.password), password_set: u.password_set, user_set: u.user_set, host: go_bytes_clone(u.host), path: go_bytes_clone(u.path), raw_path: go_bytes_clone(u.raw_path), raw_query: go_bytes_clone(u.raw_query), fragment: go_bytes_clone(u.fragment), raw_fragment: go_bytes_clone(u.raw_fragment), force_query: u.force_query, omit_host: u.omit_host };
+}
+
+fn __go_net_url_new_values() -> GosNetUrlValues {
+    return GosNetUrlValues { entries: Vec::new() };
+}
+
+fn __go_net_url_clone_vec_vec(v: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = Vec::new();
+    let i = 0i64;
+    while i < len(v) {
+        out.push(go_bytes_clone(v[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+
+
+fn __go_net_url_escape(s: Vec<u8>, mode: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec::new();
+    let j = 0i64;
+    while j < len(s) {
+        let c = s[j];
+        if c == 32u8 {
+            if mode == 32u8 {
+                out.push(43u8);
+            } else {
+                out.push(37u8);
+                out.push(__go_net_url_hex_digit((c as u64) >> 4u64));
+                out.push(__go_net_url_hex_digit((c as u64) & 15u64));
+            };
+        } else {
+            if __go_net_url_should_escape(c, mode) {
+                out.push(37u8);
+                out.push(__go_net_url_hex_digit((c as u64) >> 4u64));
+                out.push(__go_net_url_hex_digit((c as u64) & 15u64));
+            } else {
+                out.push(c);
+            };
+        };
+        j = j + 1;
+    }
+    return out;
+}
+
+fn __go_net_url_unescape(s: Vec<u8>, mode: u8) -> GosNetUrlUnescapeResult {
+    let n = 0i64;
+    let has_plus = false;
+    let i = 0i64;
+    while i < len(s) {
+        let c = s[i];
+        if c == 37u8 {
+            n = n + 1;
+            if i + 2 >= len(s) {
+                return GosNetUrlUnescapeResult { value: Vec::new(), err: go_errors_new_with_id(__go_net_url_lit_err_escape(), GO_NET_URL_ERR_INVALID_ESCAPE) };
+            };
+            if !__go_net_url_is_hex(s[i + 1]) {
+                return GosNetUrlUnescapeResult { value: Vec::new(), err: go_errors_new_with_id(__go_net_url_lit_err_escape(), GO_NET_URL_ERR_INVALID_ESCAPE) };
+            };
+            if !__go_net_url_is_hex(s[i + 2]) {
+                return GosNetUrlUnescapeResult { value: Vec::new(), err: go_errors_new_with_id(__go_net_url_lit_err_escape(), GO_NET_URL_ERR_INVALID_ESCAPE) };
+            };
+            if mode == 4u8 {
+                if __go_net_url_unhex(s[i + 1]) < 8u64 {
+                    if !go_bytes_equal(__go_net_url_slice(s, i, i + 3), __go_net_url_lit_25()) {
+                        return GosNetUrlUnescapeResult { value: Vec::new(), err: go_errors_new_with_id(__go_net_url_lit_err_escape(), GO_NET_URL_ERR_INVALID_ESCAPE) };
+                    };
+                };
+            };
+            if mode == 8u8 {
+                let v = (__go_net_url_unhex(s[i + 1]) << 4u64) | __go_net_url_unhex(s[i + 2]);
+                if !go_bytes_equal(__go_net_url_slice(s, i, i + 3), __go_net_url_lit_25()) {
+                    if v != 32u64 {
+                        if __go_net_url_should_escape(v as u8, 4u8) {
+                            return GosNetUrlUnescapeResult { value: Vec::new(), err: go_errors_new_with_id(__go_net_url_lit_err_escape(), GO_NET_URL_ERR_INVALID_ESCAPE) };
+                        };
+                    };
+                };
+            };
+            i = i + 3;
+        } else {
+            if c == 43u8 {
+                if mode == 32u8 { has_plus = true; };
+                i = i + 1;
+            } else {
+                if mode == 4u8 {
+                    if s[i] < 128u8 {
+                        if __go_net_url_should_escape(s[i], mode) {
+                            return GosNetUrlUnescapeResult { value: Vec::new(), err: go_errors_new_with_id(__go_net_url_lit_err_host(), GO_NET_URL_ERR_INVALID_HOST) };
+                        };
+                    };
+                } else {
+                    if mode == 8u8 {
+                        if s[i] < 128u8 {
+                            if __go_net_url_should_escape(s[i], mode) {
+                                return GosNetUrlUnescapeResult { value: Vec::new(), err: go_errors_new_with_id(__go_net_url_lit_err_host(), GO_NET_URL_ERR_INVALID_HOST) };
+                            };
+                        };
+                    };
+                };
+                i = i + 1;
+            };
+        };
+    }
+    if n == 0 {
+        if !has_plus {
+            return GosNetUrlUnescapeResult { value: s, err: go_errors_nil() };
+        };
+    };
+    let plus = 43u8;
+    if mode == 32u8 { plus = 32u8; };
+    let out: Vec<u8> = Vec::new();
+    let j = 0i64;
+    while j < len(s) {
+        let c = s[j];
+        if c == 37u8 {
+            let v = ((__go_net_url_unhex(s[j + 1]) << 4u64) | __go_net_url_unhex(s[j + 2])) as u8;
+            out.push(v);
+            j = j + 3;
+        } else {
+            if c == 43u8 {
+                out.push(plus);
+            } else {
+                out.push(c);
+            };
+            j = j + 1;
+        };
+    }
+    return GosNetUrlUnescapeResult { value: out, err: go_errors_nil() };
+}
+
+
+
+fn __go_net_url_split_byte(s: Vec<u8>, sep: u8) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = Vec::new();
+    let start = 0i64;
+    let i = 0i64;
+    while i < len(s) {
+        if s[i] == sep {
+            out.push(__go_net_url_slice(s, start, i));
+            start = i + 1;
+        };
+        i = i + 1;
+    }
+    out.push(__go_net_url_slice(s, start, len(s)));
+    return out;
+}
+
+fn __go_net_url_ipv4_octet(p: Vec<u8>) -> bool {
+    if len(p) == 0 { return false; };
+    if len(p) > 3 { return false; };
+    if len(p) > 1 {
+        if p[0] == 48u8 { return false; };
+    };
+    let v = 0i64;
+    let i = 0i64;
+    while i < len(p) {
+        if p[i] < 48u8 { return false; };
+        if p[i] > 57u8 { return false; };
+        v = v * 10 + ((p[i] as i64) - 48);
+        i = i + 1;
+    }
+    if v > 255 { return false; };
+    return true;
+}
+
+fn __go_net_url_valid_ipv4(s: Vec<u8>) -> bool {
+    let c1 = __go_net_url_cut_byte(s, 46u8);
+    if !c1.found { return false; };
+    let c2 = __go_net_url_cut_byte(c1.after, 46u8);
+    if !c2.found { return false; };
+    let c3 = __go_net_url_cut_byte(c2.after, 46u8);
+    if !c3.found { return false; };
+    if !__go_net_url_ipv4_octet(c1.before) { return false; };
+    if !__go_net_url_ipv4_octet(c2.before) { return false; };
+    if !__go_net_url_ipv4_octet(c3.before) { return false; };
+    if !__go_net_url_ipv4_octet(c3.after) { return false; };
+    return true;
+}
+
+fn __go_net_url_is_hex_group(g: Vec<u8>) -> bool {
+    if len(g) == 0 { return false; };
+    if len(g) > 4 { return false; };
+    let i = 0i64;
+    while i < len(g) {
+        if !__go_net_url_is_hex(g[i]) { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn __go_net_url_valid_ipv6(s: Vec<u8>) -> bool {
+    if len(s) == 0 { return false; };
+    let ip = s;
+    let pct = go_strings_index_byte(s, 37u8);
+    if pct >= 0 {
+        let zone = __go_net_url_slice(s, pct + 1, len(s));
+        if len(zone) == 0 { return false; };
+        if go_strings_index_byte(zone, 37u8) >= 0 { return false; };
+        ip = __go_net_url_slice(s, 0, pct);
+        if len(ip) == 0 { return false; };
+    };
+    let cc = __go_net_url_cut(ip, __go_net_url_lit_colon2());
+    if cc.found {
+        if go_strings_index(cc.before, __go_net_url_lit_colon2()) >= 0 { return false; };
+        if go_strings_index(cc.after, __go_net_url_lit_colon2()) >= 0 { return false; };
+        let lg: Vec<Vec<u8>> = Vec::new();
+        if len(cc.before) > 0 { lg = __go_net_url_split_byte(cc.before, 58u8); };
+        let rg: Vec<Vec<u8>> = Vec::new();
+        if len(cc.after) > 0 { rg = __go_net_url_split_byte(cc.after, 58u8); };
+        let total = len(lg) + len(rg);
+        let tail = false;
+        if len(rg) > 0 {
+            let last = rg[len(rg) - 1];
+            if go_strings_index_byte(last, 46u8) >= 0 {
+                if !__go_net_url_valid_ipv4(last) { return false; };
+                tail = true;
+                total = total + 1;
+            };
+        };
+        if total > 7 { return false; };
+        let i = 0i64;
+        while i < len(lg) {
+            if !__go_net_url_is_hex_group(lg[i]) { return false; };
+            i = i + 1;
+        }
+        let rlim = len(rg);
+        if tail { rlim = len(rg) - 1; };
+        let j = 0i64;
+        while j < rlim {
+            if !__go_net_url_is_hex_group(rg[j]) { return false; };
+            j = j + 1;
+        }
+        return true;
+    } else {
+        let groups = __go_net_url_split_byte(ip, 58u8);
+        let total = len(groups);
+        let tail = false;
+        if len(groups) > 0 {
+            let last = groups[len(groups) - 1];
+            if go_strings_index_byte(last, 46u8) >= 0 {
+                if !__go_net_url_valid_ipv4(last) { return false; };
+                tail = true;
+                total = total + 1;
+            };
+        };
+        if total != 8 { return false; };
+        let glim = len(groups);
+        if tail { glim = len(groups) - 1; };
+        let i = 0i64;
+        while i < glim {
+            if !__go_net_url_is_hex_group(groups[i]) { return false; };
+            i = i + 1;
+        }
+        return true;
+    };
+}
+
+fn __go_net_url_valid_optional_port(port: Vec<u8>) -> bool {
+    if len(port) == 0 { return true; };
+    if port[0] != 58u8 { return false; };
+    let i = 1i64;
+    while i < len(port) {
+        if port[i] < 48u8 { return false; };
+        if port[i] > 57u8 { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn __go_net_url_valid_userinfo(s: Vec<u8>) -> bool {
+    let i = 0i64;
+    while i < len(s) {
+        let c = s[i];
+        if c >= 128u8 { return false; };
+        let ok = false;
+        if c >= 65u8 {
+            if c <= 90u8 { ok = true; };
+        };
+        if c >= 97u8 {
+            if c <= 122u8 { ok = true; };
+        };
+        if c >= 48u8 {
+            if c <= 57u8 { ok = true; };
+        };
+        if c == 45u8 { ok = true; };
+        if c == 46u8 { ok = true; };
+        if c == 95u8 { ok = true; };
+        if c == 58u8 { ok = true; };
+        if c == 126u8 { ok = true; };
+        if c == 33u8 { ok = true; };
+        if c == 36u8 { ok = true; };
+        if c == 38u8 { ok = true; };
+        if c == 39u8 { ok = true; };
+        if c == 40u8 { ok = true; };
+        if c == 41u8 { ok = true; };
+        if c == 42u8 { ok = true; };
+        if c == 43u8 { ok = true; };
+        if c == 44u8 { ok = true; };
+        if c == 59u8 { ok = true; };
+        if c == 61u8 { ok = true; };
+        if c == 37u8 { ok = true; };
+        if c == 64u8 { ok = true; };
+        if !ok { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn __go_net_url_string_contains_ctl_byte(s: Vec<u8>) -> bool {
+    let i = 0i64;
+    while i < len(s) {
+        if s[i] < 32u8 { return true; };
+        if s[i] == 127u8 { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn __go_net_url_get_scheme(raw: Vec<u8>) -> GosNetUrlSchemeResult {
+    let i = 0i64;
+    while i < len(raw) {
+        let c = raw[i];
+        if __go_net_url_is_alpha(c) {
+            i = i + 1;
+        } else {
+            if __go_net_url_is_scheme_cont(c) {
+                if i == 0 {
+                    return GosNetUrlSchemeResult { scheme: Vec::new(), rest: raw, err: go_errors_nil() };
+                };
+                i = i + 1;
+            } else {
+                if c == 58u8 {
+                    if i == 0 {
+                        return GosNetUrlSchemeResult { scheme: Vec::new(), rest: Vec::new(), err: go_errors_new_with_id(__go_net_url_lit_err_scheme(), GO_NET_URL_ERR_MISSING_SCHEME) };
+                    };
+                    return GosNetUrlSchemeResult { scheme: __go_net_url_slice(raw, 0, i), rest: __go_net_url_slice(raw, i + 1, len(raw)), err: go_errors_nil() };
+                } else {
+                    return GosNetUrlSchemeResult { scheme: Vec::new(), rest: raw, err: go_errors_nil() };
+                };
+            };
+        };
+    }
+    return GosNetUrlSchemeResult { scheme: Vec::new(), rest: raw, err: go_errors_nil() };
+}
+
+
+
+fn __go_net_url_finish_bracket_host(unesc_host: Vec<u8>, unesc_port: Vec<u8>) -> GosNetUrlHostResult {
+    if !__go_net_url_valid_ipv6(unesc_host) {
+        return GosNetUrlHostResult { host: Vec::new(), err: go_errors_new_with_id(__go_net_url_lit_err_host(), GO_NET_URL_ERR_INVALID_HOST) };
+    };
+    let out: Vec<u8> = Vec::new();
+    out.push(91u8);
+    out = __go_net_url_concat(out, unesc_host);
+    out.push(93u8);
+    out = __go_net_url_concat(out, unesc_port);
+    return GosNetUrlHostResult { host: out, err: go_errors_nil() };
+}
+
+fn __go_net_url_parse_host(scheme: Vec<u8>, host: Vec<u8>) -> GosNetUrlHostResult {
+    let open_idx = __go_net_url_last_index_byte(host, 91u8);
+    if open_idx > 0 {
+        return GosNetUrlHostResult { host: Vec::new(), err: go_errors_new_with_id(__go_net_url_lit_err_host(), GO_NET_URL_ERR_INVALID_HOST) };
+    };
+    if open_idx == 0 {
+        let close_idx = __go_net_url_last_index_byte(host, 93u8);
+        if close_idx < 0 {
+            return GosNetUrlHostResult { host: Vec::new(), err: go_errors_new_with_id(__go_net_url_lit_err_host(), GO_NET_URL_ERR_INVALID_HOST) };
+        };
+        let colon_port = __go_net_url_slice(host, close_idx + 1, len(host));
+        if !__go_net_url_valid_optional_port(colon_port) {
+            return GosNetUrlHostResult { host: Vec::new(), err: go_errors_new_with_id(__go_net_url_lit_err_host(), GO_NET_URL_ERR_INVALID_HOST) };
+        };
+        let unesc_port = __go_net_url_unescape(colon_port, 4u8);
+        if unesc_port.err != go_errors_nil() {
+            return GosNetUrlHostResult { host: Vec::new(), err: unesc_port.err };
+        };
+        let hostname = __go_net_url_slice(host, 1, close_idx);
+        let zone_idx = go_strings_index(hostname, __go_net_url_lit_25());
+        if zone_idx >= 0 {
+            let hp = __go_net_url_unescape(__go_net_url_slice(hostname, 0, zone_idx), 4u8);
+            if hp.err != go_errors_nil() {
+                return GosNetUrlHostResult { host: Vec::new(), err: hp.err };
+            };
+            let zp = __go_net_url_unescape(__go_net_url_slice(hostname, zone_idx, len(hostname)), 8u8);
+            if zp.err != go_errors_nil() {
+                return GosNetUrlHostResult { host: Vec::new(), err: zp.err };
+            };
+            return __go_net_url_finish_bracket_host(__go_net_url_concat(hp.value, zp.value), unesc_port.value);
+        } else {
+            let hh = __go_net_url_unescape(hostname, 4u8);
+            if hh.err != go_errors_nil() {
+                return GosNetUrlHostResult { host: Vec::new(), err: hh.err };
+            };
+            return __go_net_url_finish_bracket_host(hh.value, unesc_port.value);
+        };
+    };
+    let colon = go_strings_index_byte(host, 58u8);
+    if colon >= 0 {
+        let last = __go_net_url_last_index_byte(host, 58u8);
+        if last != colon {
+            let is_http = false;
+            if go_bytes_equal(scheme, __go_net_url_lit_http()) {
+                is_http = true;
+            } else {
+                if go_bytes_equal(scheme, __go_net_url_lit_https()) { is_http = true; };
+            };
+            if !is_http { colon = last; };
+        };
+        let colon_port = __go_net_url_slice(host, colon, len(host));
+        if !__go_net_url_valid_optional_port(colon_port) {
+            return GosNetUrlHostResult { host: Vec::new(), err: go_errors_new_with_id(__go_net_url_lit_err_host(), GO_NET_URL_ERR_INVALID_HOST) };
+        };
+    };
+    let h = __go_net_url_unescape(host, 4u8);
+    if h.err != go_errors_nil() {
+        return GosNetUrlHostResult { host: Vec::new(), err: h.err };
+    };
+    return GosNetUrlHostResult { host: h.value, err: go_errors_nil() };
+}
+
+fn __go_net_url_authority_host(scheme: Vec<u8>, authority: Vec<u8>, at: i64) -> GosNetUrlHostResult {
+    if at < 0 {
+        return __go_net_url_parse_host(scheme, authority);
+    };
+    return __go_net_url_parse_host(scheme, __go_net_url_slice(authority, at + 1, len(authority)));
+}
+
+
+fn __go_net_url_parse_authority(scheme: Vec<u8>, authority: Vec<u8>) -> GosNetUrlAuthorityResult {
+    let i = __go_net_url_last_index_byte(authority, 64u8);
+    let host_res = __go_net_url_authority_host(scheme, authority, i);
+    if host_res.err != go_errors_nil() {
+        return GosNetUrlAuthorityResult { username: Vec::new(), password: Vec::new(), password_set: false, user_set: false, host: Vec::new(), err: host_res.err };
+    };
+    if i < 0 {
+        return GosNetUrlAuthorityResult { username: Vec::new(), password: Vec::new(), password_set: false, user_set: false, host: host_res.host, err: go_errors_nil() };
+    };
+    let userinfo = __go_net_url_slice(authority, 0, i);
+    if !__go_net_url_valid_userinfo(userinfo) {
+        return GosNetUrlAuthorityResult { username: Vec::new(), password: Vec::new(), password_set: false, user_set: false, host: Vec::new(), err: go_errors_new_with_id(__go_net_url_lit_err_userinfo(), GO_NET_URL_ERR_INVALID_USERINFO) };
+    };
+    if go_strings_index_byte(userinfo, 58u8) < 0 {
+        let name = __go_net_url_unescape(userinfo, 16u8);
+        if name.err != go_errors_nil() {
+            return GosNetUrlAuthorityResult { username: Vec::new(), password: Vec::new(), password_set: false, user_set: false, host: Vec::new(), err: name.err };
+        };
+        return GosNetUrlAuthorityResult { username: name.value, password: Vec::new(), password_set: false, user_set: true, host: host_res.host, err: go_errors_nil() };
+    } else {
+        let cr = __go_net_url_cut_byte(userinfo, 58u8);
+        let un = __go_net_url_unescape(cr.before, 16u8);
+        if un.err != go_errors_nil() {
+            return GosNetUrlAuthorityResult { username: Vec::new(), password: Vec::new(), password_set: false, user_set: false, host: Vec::new(), err: un.err };
+        };
+        let pw = __go_net_url_unescape(cr.after, 16u8);
+        if pw.err != go_errors_nil() {
+            return GosNetUrlAuthorityResult { username: Vec::new(), password: Vec::new(), password_set: false, user_set: false, host: Vec::new(), err: pw.err };
+        };
+        return GosNetUrlAuthorityResult { username: un.value, password: pw.value, password_set: true, user_set: true, host: host_res.host, err: go_errors_nil() };
+    };
+}
+
+fn __go_net_url_set_path(u: GosNetUrl, p: Vec<u8>) -> GosNetUrlParseResult {
+    let r = __go_net_url_unescape(p, 1u8);
+    if r.err != go_errors_nil() {
+        return GosNetUrlParseResult { url: u, err: r.err };
+    };
+    let escp = __go_net_url_escape(r.value, 1u8);
+    let url = u;
+    url.path = r.value;
+    if go_bytes_equal(escp, p) {
+        url.raw_path = Vec::new();
+    } else {
+        url.raw_path = p;
+    };
+    return GosNetUrlParseResult { url: url, err: go_errors_nil() };
+}
+
+fn __go_net_url_set_fragment(u: GosNetUrl, f: Vec<u8>) -> GosNetUrlParseResult {
+    let r = __go_net_url_unescape(f, 64u8);
+    if r.err != go_errors_nil() {
+        return GosNetUrlParseResult { url: u, err: r.err };
+    };
+    let escf = __go_net_url_escape(r.value, 64u8);
+    let url = u;
+    url.fragment = r.value;
+    if go_bytes_equal(escf, f) {
+        url.raw_fragment = Vec::new();
+    } else {
+        url.raw_fragment = f;
+    };
+    return GosNetUrlParseResult { url: url, err: go_errors_nil() };
+}
+
+fn __go_net_url_maybe_omit_host(u: GosNetUrl, rest: Vec<u8>) -> GosNetUrl {
+    let url = u;
+    if len(url.scheme) > 0 {
+        if __go_net_url_starts_with(rest, 47u8) { url.omit_host = true; };
+    };
+    return url;
+}
+
+fn __go_net_url_rest_is_bare_qmark(rest: Vec<u8>) -> bool {
+    if len(rest) == 0 { return false; };
+    if rest[len(rest) - 1] != 63u8 { return false; };
+    if go_strings_count(rest, __go_net_url_lit_qmark()) != 1 { return false; };
+    return true;
+}
+
+fn __go_net_url_parse(raw: Vec<u8>, via_request: bool) -> GosNetUrlParseResult {
+    if __go_net_url_string_contains_ctl_byte(raw) {
+        return GosNetUrlParseResult { url: __go_net_url_empty(), err: go_errors_new_with_id(__go_net_url_lit_err_ctl(), GO_NET_URL_ERR_INVALID_CTL) };
+    };
+    if len(raw) == 0 {
+        if via_request {
+            return GosNetUrlParseResult { url: __go_net_url_empty(), err: go_errors_new_with_id(__go_net_url_lit_err_empty(), GO_NET_URL_ERR_EMPTY_URL) };
+        };
+    };
+    let url = __go_net_url_empty();
+    if go_bytes_equal(raw, __go_net_url_lit_star()) {
+        url.path = __go_net_url_lit_star();
+        return GosNetUrlParseResult { url: url, err: go_errors_nil() };
+    };
+    let gs = __go_net_url_get_scheme(raw);
+    if gs.err != go_errors_nil() {
+        return GosNetUrlParseResult { url: __go_net_url_empty(), err: gs.err };
+    };
+    url.scheme = go_strings_to_lower(gs.scheme);
+    let rest = gs.rest;
+    if __go_net_url_rest_is_bare_qmark(rest) {
+        url.force_query = true;
+        rest = __go_net_url_slice(rest, 0, len(rest) - 1);
+    } else {
+        let cr = __go_net_url_cut_byte(rest, 63u8);
+        rest = cr.before;
+        url.raw_query = cr.after;
+    };
+    if !__go_net_url_starts_with(rest, 47u8) {
+        if len(url.scheme) > 0 {
+            url.opaque = rest;
+            return GosNetUrlParseResult { url: url, err: go_errors_nil() };
+        };
+        if via_request {
+            return GosNetUrlParseResult { url: __go_net_url_empty(), err: go_errors_new_with_id(__go_net_url_lit_err_requri(), GO_NET_URL_ERR_INVALID_URI_FOR_REQUEST) };
+        };
+        let cr = __go_net_url_cut_byte(rest, 47u8);
+        if go_strings_index_byte(cr.before, 58u8) >= 0 {
+            return GosNetUrlParseResult { url: __go_net_url_empty(), err: go_errors_new_with_id(__go_net_url_lit_err_colon(), GO_NET_URL_ERR_FIRST_SEGMENT_COLON) };
+        };
+    };
+    let cond_a = false;
+    if len(url.scheme) > 0 {
+        cond_a = true;
+    } else {
+        if !via_request {
+            if !__go_net_url_starts_with_3slash(rest) { cond_a = true; };
+        };
+    };
+    if cond_a {
+        if __go_net_url_starts_with_2slash(rest) {
+            let authority = __go_net_url_slice(rest, 2, len(rest));
+            let rest2: Vec<u8> = Vec::new();
+            let sl = go_strings_index_byte(authority, 47u8);
+            if sl >= 0 {
+                rest2 = __go_net_url_slice(authority, sl, len(authority));
+                authority = __go_net_url_slice(authority, 0, sl);
+            };
+            let ar = __go_net_url_parse_authority(url.scheme, authority);
+            if ar.err != go_errors_nil() {
+                return GosNetUrlParseResult { url: __go_net_url_empty(), err: ar.err };
+            };
+            url.username = ar.username;
+            url.password = ar.password;
+            url.password_set = ar.password_set;
+            url.user_set = ar.user_set;
+            url.host = ar.host;
+            rest = rest2;
+        } else {
+            url = __go_net_url_maybe_omit_host(url, rest);
+        };
+    } else {
+        url = __go_net_url_maybe_omit_host(url, rest);
+    };
+    return __go_net_url_set_path(url, rest);
+}
+
+fn go_net_url_parse(raw: Vec<u8>) -> GosNetUrlParseResult {
+    let cr = __go_net_url_cut_byte(raw, 35u8);
+    let pr = __go_net_url_parse(cr.before, false);
+    if pr.err != go_errors_nil() { return pr; };
+    if len(cr.after) == 0 { return pr; };
+    return __go_net_url_set_fragment(pr.url, cr.after);
+}
+
+fn go_net_url_parse_request_uri(raw: Vec<u8>) -> GosNetUrlParseResult {
+    return __go_net_url_parse(raw, true);
+}
+
+
+
+fn __go_net_url_valid_encoded(s: Vec<u8>, mode: u8) -> bool {
+    let i = 0i64;
+    while i < len(s) {
+        let c = s[i];
+        let ok = false;
+        if c == 33u8 { ok = true; };
+        if c == 36u8 { ok = true; };
+        if c == 38u8 { ok = true; };
+        if c == 39u8 { ok = true; };
+        if c == 40u8 { ok = true; };
+        if c == 41u8 { ok = true; };
+        if c == 42u8 { ok = true; };
+        if c == 43u8 { ok = true; };
+        if c == 44u8 { ok = true; };
+        if c == 59u8 { ok = true; };
+        if c == 61u8 { ok = true; };
+        if c == 58u8 { ok = true; };
+        if c == 64u8 { ok = true; };
+        if c == 91u8 { ok = true; };
+        if c == 93u8 { ok = true; };
+        if c == 37u8 { ok = true; };
+        if !ok {
+            if __go_net_url_should_escape(c, mode) { return false; };
+        };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn __go_net_url_escaped_path(u: &GosNetUrl) -> Vec<u8> {
+    if len(u.raw_path) > 0 {
+        if __go_net_url_valid_encoded(u.raw_path, 1u8) {
+            let p = __go_net_url_unescape(u.raw_path, 1u8);
+            if p.err == go_errors_nil() {
+                if go_bytes_equal(p.value, u.path) { return go_bytes_clone(u.raw_path); };
+            };
+        };
+    };
+    if go_bytes_equal(u.path, __go_net_url_lit_star()) { return __go_net_url_lit_star(); };
+    return __go_net_url_escape(u.path, 1u8);
+}
+
+fn __go_net_url_escaped_fragment(u: &GosNetUrl) -> Vec<u8> {
+    if len(u.raw_fragment) > 0 {
+        if __go_net_url_valid_encoded(u.raw_fragment, 64u8) {
+            let f = __go_net_url_unescape(u.raw_fragment, 64u8);
+            if f.err == go_errors_nil() {
+                if go_bytes_equal(f.value, u.fragment) { return go_bytes_clone(u.raw_fragment); };
+            };
+        };
+    };
+    return __go_net_url_escape(u.fragment, 64u8);
+}
+
+fn __go_net_url_userinfo_string(u: &GosNetUrl) -> Vec<u8> {
+    if !u.user_set { return Vec::new(); };
+    let s = __go_net_url_escape(u.username, 16u8);
+    if u.password_set {
+        let pw = __go_net_url_escape(u.password, 16u8);
+        let out = __go_net_url_concat_byte(s, 58u8);
+        return __go_net_url_concat(out, pw);
+    };
+    return s;
+}
+
+fn __go_net_url_string(u: &GosNetUrl) -> Vec<u8> {
+    let out: Vec<u8> = Vec::new();
+    if len(u.scheme) > 0 {
+        out = __go_net_url_concat(out, u.scheme);
+        out.push(58u8);
+    };
+    if len(u.opaque) > 0 {
+        out = __go_net_url_concat(out, u.opaque);
+    } else {
+        let show_auth = false;
+        if len(u.scheme) > 0 {
+            show_auth = true;
+        } else {
+            if len(u.host) > 0 {
+                show_auth = true;
+            } else {
+                if u.user_set { show_auth = true; };
+            };
+        };
+        if show_auth {
+            let omit_empty = false;
+            if u.omit_host {
+                if len(u.host) == 0 {
+                    if !u.user_set { omit_empty = true; };
+                };
+            };
+            if !omit_empty {
+                let need_slashes = false;
+                if len(u.host) > 0 {
+                    need_slashes = true;
+                } else {
+                    if len(u.path) > 0 {
+                        need_slashes = true;
+                    } else {
+                        if u.user_set { need_slashes = true; };
+                    };
+                };
+                if need_slashes { out.push(47u8); out.push(47u8); };
+                if u.user_set {
+                    out = __go_net_url_concat(out, __go_net_url_userinfo_string(u));
+                    out.push(64u8);
+                };
+                if len(u.host) > 0 {
+                    out = __go_net_url_concat(out, __go_net_url_escape(u.host, 4u8));
+                };
+            };
+        };
+        let path = __go_net_url_escaped_path(u);
+        if u.omit_host {
+            if len(u.host) == 0 {
+                if !u.user_set {
+                    if __go_net_url_starts_with_2slash(path) {
+                        out.push(37u8);
+                        out.push(50u8);
+                        out.push(70u8);
+                        path = __go_net_url_slice(path, 1, len(path));
+                    };
+                };
+            };
+        };
+        if len(path) > 0 {
+            if path[0] != 47u8 {
+                if len(u.host) > 0 { out.push(47u8); };
+            };
+        };
+        if len(out) == 0 {
+            let cr = __go_net_url_cut_byte(path, 47u8);
+            if go_strings_index_byte(cr.before, 58u8) >= 0 {
+                out.push(46u8);
+                out.push(47u8);
+            };
+        };
+        out = __go_net_url_concat(out, path);
+    };
+    if u.force_query {
+        out.push(63u8);
+        out = __go_net_url_concat(out, u.raw_query);
+    } else {
+        if len(u.raw_query) > 0 {
+            out.push(63u8);
+            out = __go_net_url_concat(out, u.raw_query);
+        };
+    };
+    if len(u.fragment) > 0 {
+        out.push(35u8);
+        out = __go_net_url_concat(out, __go_net_url_escaped_fragment(u));
+    };
+    return out;
+}
+
+fn __go_net_url_redacted(u: &GosNetUrl) -> Vec<u8> {
+    let ru = __go_net_url_clone(u);
+    if ru.user_set {
+        if ru.password_set {
+            ru.password = __go_net_url_lit_xxxxx();
+        };
+    };
+    return __go_net_url_string(&ru);
+}
+
+fn __go_net_url_request_uri(u: &GosNetUrl) -> Vec<u8> {
+    let result = go_bytes_clone(u.opaque);
+    if len(result) == 0 {
+        result = __go_net_url_escaped_path(u);
+        if len(result) == 0 {
+            result = __go_net_url_lit_slash();
+        };
+    } else {
+        if __go_net_url_starts_with_2slash(result) {
+            let tmp = __go_net_url_concat_byte(u.scheme, 58u8);
+            result = __go_net_url_concat(tmp, result);
+        };
+    };
+    if u.force_query {
+        result.push(63u8);
+        result = __go_net_url_concat(result, u.raw_query);
+    } else {
+        if len(u.raw_query) > 0 {
+            result.push(63u8);
+            result = __go_net_url_concat(result, u.raw_query);
+        };
+    };
+    return result;
+}
+
+fn __go_net_url_split_host_port(hostport: Vec<u8>) -> GosNetUrlHostPortResult {
+    let host = hostport;
+    let port: Vec<u8> = Vec::new();
+    let colon = __go_net_url_last_index_byte(host, 58u8);
+    if colon >= 0 {
+        if __go_net_url_valid_optional_port(__go_net_url_slice(host, colon, len(host))) {
+            port = __go_net_url_slice(host, colon + 1, len(host));
+            host = __go_net_url_slice(host, 0, colon);
+        };
+    };
+    if __go_net_url_starts_with(host, 91u8) {
+        if len(host) > 0 {
+            if host[len(host) - 1] == 93u8 {
+                host = __go_net_url_slice(host, 1, len(host) - 1);
+            };
+        };
+    };
+    return GosNetUrlHostPortResult { host: host, port: port };
+}
+
+fn go_net_url_hostname(u: &GosNetUrl) -> Vec<u8> {
+    let r = __go_net_url_split_host_port(u.host);
+    return r.host;
+}
+
+fn go_net_url_port(u: &GosNetUrl) -> Vec<u8> {
+    let r = __go_net_url_split_host_port(u.host);
+    return r.port;
+}
+
+fn go_net_url_is_abs(u: &GosNetUrl) -> bool {
+    return len(u.scheme) > 0;
+}
+
+fn go_net_url_url_string(u: &GosNetUrl) -> Vec<u8> {
+    return __go_net_url_string(u);
+}
+
+fn go_net_url_escaped_path(u: &GosNetUrl) -> Vec<u8> {
+    return __go_net_url_escaped_path(u);
+}
+
+fn go_net_url_escaped_fragment(u: &GosNetUrl) -> Vec<u8> {
+    return __go_net_url_escaped_fragment(u);
+}
+
+fn go_net_url_request_uri(u: &GosNetUrl) -> Vec<u8> {
+    return __go_net_url_request_uri(u);
+}
+
+fn go_net_url_redacted(u: &GosNetUrl) -> Vec<u8> {
+    return __go_net_url_redacted(u);
+}
+
+
+
+fn __go_net_url_values_find(m: &GosNetUrlValues, k: Vec<u8>) -> i64 {
+    let i = 0i64;
+    while i < len(m.entries) {
+        if go_bytes_equal(m.entries[i].key, k) { return i; };
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn __go_net_url_values_append(m: &GosNetUrlValues, key: Vec<u8>, value: Vec<u8>) -> void {
+    let idx = __go_net_url_values_find(m, key);
+    if idx < 0 {
+        let vals: Vec<Vec<u8>> = Vec::new();
+        vals.push(value);
+        m.entries.push(GosNetUrlValuePair { key: key, values: vals });
+    } else {
+        m.entries[idx].values.push(value);
+    };
+    return;
+}
+
+fn __go_net_url_values_remove_at(m: &GosNetUrlValues, idx: i64) -> void {
+    let kept: Vec<GosNetUrlValuePair> = Vec::new();
+    let i = 0i64;
+    while i < len(m.entries) {
+        if i != idx {
+            kept.push(GosNetUrlValuePair { key: go_bytes_clone(m.entries[i].key), values: __go_net_url_clone_vec_vec(m.entries[i].values) });
+        };
+        i = i + 1;
+    }
+    m.entries = kept;
+    return;
+}
+
+fn __go_net_url_parse_query_values(query: Vec<u8>) -> GosNetUrlQueryResult {
+    let vals = __go_net_url_new_values();
+    if go_strings_count(query, __go_net_url_lit_amp()) + 1 > 10000 {
+        return GosNetUrlQueryResult { values: vals, err: go_errors_new_with_id(__go_net_url_lit_err_limit(), GO_NET_URL_ERR_QUERY_PARAM_LIMIT) };
+    };
+    let err: *GosError = go_errors_nil();
+    let rest = query;
+    while len(rest) > 0 {
+        let cr = __go_net_url_cut_byte(rest, 38u8);
+        let key = cr.before;
+        rest = cr.after;
+        if go_strings_index_byte(key, 59u8) >= 0 {
+            err = go_errors_new_with_id(__go_net_url_lit_err_semi(), GO_NET_URL_ERR_INVALID_SEMICOLON);
+        } else {
+            if len(key) > 0 {
+                let kv = __go_net_url_cut_byte(key, 61u8);
+                let k2 = __go_net_url_unescape(kv.before, 32u8);
+                if k2.err != go_errors_nil() {
+                    if err == go_errors_nil() { err = k2.err; };
+                } else {
+                    let v2 = __go_net_url_unescape(kv.after, 32u8);
+                    if v2.err != go_errors_nil() {
+                        if err == go_errors_nil() { err = v2.err; };
+                    } else {
+                        __go_net_url_values_append(&vals, k2.value, v2.value);
+                    };
+                };
+            };
+        };
+    }
+    return GosNetUrlQueryResult { values: vals, err: err };
+}
+
+fn go_net_url_parse_query(query: Vec<u8>) -> GosNetUrlQueryResult {
+    return __go_net_url_parse_query_values(query);
+}
+
+fn go_net_url_query(u: &GosNetUrl) -> GosNetUrlValues {
+    let r = __go_net_url_parse_query_values(u.raw_query);
+    return r.values;
+}
+
+fn go_net_url_values_new() -> GosNetUrlValues {
+    return __go_net_url_new_values();
+}
+
+fn go_net_url_values_get(v: &GosNetUrlValues, key: Vec<u8>) -> Vec<u8> {
+    let idx = __go_net_url_values_find(v, key);
+    if idx < 0 { return Vec::new(); };
+    let vals = __go_net_url_clone_vec_vec(v.entries[idx].values);
+    if len(vals) == 0 { return Vec::new(); };
+    return vals[0];
+}
+
+fn go_net_url_values_has(v: &GosNetUrlValues, key: Vec<u8>) -> bool {
+    return __go_net_url_values_find(v, key) >= 0;
+}
+
+fn go_net_url_values_set(v: &GosNetUrlValues, key: Vec<u8>, value: Vec<u8>) -> void {
+    let idx = __go_net_url_values_find(v, key);
+    if idx < 0 {
+        let vals: Vec<Vec<u8>> = Vec::new();
+        vals.push(value);
+        v.entries.push(GosNetUrlValuePair { key: key, values: vals });
+    } else {
+        let vals: Vec<Vec<u8>> = Vec::new();
+        vals.push(value);
+        v.entries[idx].values = vals;
+    };
+    return;
+}
+
+fn go_net_url_values_add(v: &GosNetUrlValues, key: Vec<u8>, value: Vec<u8>) -> void {
+    __go_net_url_values_append(v, key, value);
+    return;
+}
+
+fn go_net_url_values_del(v: &GosNetUrlValues, key: Vec<u8>) -> void {
+    let idx = __go_net_url_values_find(v, key);
+    if idx < 0 { return; };
+    __go_net_url_values_remove_at(v, idx);
+    return;
+}
+
+fn go_net_url_values_encode(v: &GosNetUrlValues) -> Vec<u8> {
+    if len(v.entries) == 0 { return Vec::new(); };
+    let keys: Vec<Vec<u8>> = Vec::new();
+    let i = 0i64;
+    while i < len(v.entries) {
+        keys.push(go_bytes_clone(v.entries[i].key));
+        i = i + 1;
+    }
+    go_slices_sort_str(&keys);
+    let out: Vec<u8> = Vec::new();
+    let j = 0i64;
+    while j < len(keys) {
+        let idx = __go_net_url_values_find(v, keys[j]);
+        let vals = __go_net_url_clone_vec_vec(v.entries[idx].values);
+        let ke = __go_net_url_escape(keys[j], 32u8);
+        let k = 0i64;
+        while k < len(vals) {
+            if len(out) > 0 { out.push(38u8); };
+            out = __go_net_url_concat(out, ke);
+            out.push(61u8);
+            out = __go_net_url_concat(out, __go_net_url_escape(vals[k], 32u8));
+            k = k + 1;
+        }
+        j = j + 1;
+    }
+    return out;
+}
+
+fn go_net_url_values_clone(v: &GosNetUrlValues) -> GosNetUrlValues {
+    let out: Vec<GosNetUrlValuePair> = Vec::new();
+    let i = 0i64;
+    while i < len(v.entries) {
+        out.push(GosNetUrlValuePair { key: go_bytes_clone(v.entries[i].key), values: __go_net_url_clone_vec_vec(v.entries[i].values) });
+        i = i + 1;
+    }
+    return GosNetUrlValues { entries: out };
+}
+
+
+
+fn __go_net_url_resolve_path(base: Vec<u8>, ref: Vec<u8>) -> Vec<u8> {
+    let full = go_bytes_clone(base);
+    if len(ref) > 0 {
+        if ref[0] != 47u8 {
+            let i = __go_net_url_last_index_byte(base, 47u8);
+            full = __go_net_url_concat(__go_net_url_slice(base, 0, i + 1), ref);
+        } else {
+            full = go_bytes_clone(ref);
+        };
+    };
+    if len(full) == 0 { return Vec::new(); };
+    let dst: Vec<u8> = Vec::new();
+    dst.push(47u8);
+    let elem: Vec<u8> = Vec::new();
+    let remaining = full;
+    let found = true;
+    let first = true;
+    while found {
+        let cr = __go_net_url_cut_byte(remaining, 47u8);
+        elem = cr.before;
+        remaining = cr.after;
+        found = cr.found;
+        if go_bytes_equal(elem, __go_net_url_lit_dot()) {
+            first = false;
+        } else {
+            if go_bytes_equal(elem, __go_net_url_lit_dotdot()) {
+                let idx = __go_net_url_last_index_byte(__go_net_url_slice(dst, 1, len(dst)), 47u8);
+                if idx >= 0 {
+                    dst = __go_net_url_slice(dst, 0, idx + 1);
+                } else {
+                    dst = __go_net_url_slice(dst, 0, 1);
+                };
+                if len(dst) == 1 { first = true; } else { first = false; };
+            } else {
+                if !first { dst.push(47u8); };
+                dst = __go_net_url_concat(dst, elem);
+                first = false;
+            };
+        };
+    }
+    if go_bytes_equal(elem, __go_net_url_lit_dot()) {
+        dst.push(47u8);
+    } else {
+        if go_bytes_equal(elem, __go_net_url_lit_dotdot()) { dst.push(47u8); };
+    };
+    if len(dst) > 1 {
+        if dst[1] == 47u8 { return __go_net_url_slice(dst, 1, len(dst)); };
+    };
+    return dst;
+}
+
+fn __go_net_url_resolve_abs(url: GosNetUrl, ref: &GosNetUrl) -> GosNetUrl {
+    let sp = __go_net_url_set_path(url, __go_net_url_resolve_path(__go_net_url_escaped_path(ref), Vec::new()));
+    return sp.url;
+}
+
+fn go_net_url_resolve_reference(base: &GosNetUrl, ref: &GosNetUrl) -> GosNetUrl {
+    let url = __go_net_url_clone(ref);
+    if len(ref.scheme) == 0 {
+        url.scheme = go_bytes_clone(base.scheme);
+    };
+    let is_abs = false;
+    if len(ref.scheme) > 0 {
+        is_abs = true;
+    } else {
+        if len(ref.host) > 0 {
+            is_abs = true;
+        } else {
+            if ref.user_set { is_abs = true; };
+        };
+    };
+    if is_abs {
+        return __go_net_url_resolve_abs(url, ref);
+    };
+    if len(ref.opaque) > 0 {
+        url.user_set = false;
+        url.username = Vec::new();
+        url.password = Vec::new();
+        url.password_set = false;
+        url.host = Vec::new();
+        url.path = Vec::new();
+        return url;
+    };
+    if len(ref.path) == 0 {
+        if !ref.force_query {
+            if len(ref.raw_query) == 0 {
+                url.raw_query = go_bytes_clone(base.raw_query);
+                if len(ref.fragment) == 0 {
+                    url.fragment = go_bytes_clone(base.fragment);
+                    url.raw_fragment = go_bytes_clone(base.raw_fragment);
+                };
+            };
+        };
+    };
+    if len(ref.path) == 0 {
+        if len(base.opaque) > 0 {
+            url.opaque = go_bytes_clone(base.opaque);
+            url.user_set = false;
+            url.username = Vec::new();
+            url.password = Vec::new();
+            url.password_set = false;
+            url.host = Vec::new();
+            url.path = Vec::new();
+            return url;
+        };
+    };
+    url.host = go_bytes_clone(base.host);
+    if base.user_set {
+        url.user_set = true;
+        url.username = go_bytes_clone(base.username);
+        url.password = go_bytes_clone(base.password);
+        url.password_set = base.password_set;
+    } else {
+        url.user_set = false;
+        url.username = Vec::new();
+        url.password = Vec::new();
+        url.password_set = false;
+    };
+    let sp = __go_net_url_set_path(url, __go_net_url_resolve_path(__go_net_url_escaped_path(base), __go_net_url_escaped_path(ref)));
+    return sp.url;
+}
+
+fn __go_net_url_join_path_url(u: GosNetUrl, elems: Vec<Vec<u8>>) -> GosNetUrlParseResult {
+    let parts: Vec<Vec<u8>> = Vec::new();
+    parts.push(__go_net_url_escaped_path(&u));
+    let i = 0i64;
+    while i < len(elems) {
+        parts.push(go_bytes_clone(elems[i]));
+        i = i + 1;
+    }
+    let rooted = __go_net_url_starts_with(parts[0], 47u8);
+    if !rooted {
+        let prefixed: Vec<u8> = Vec::new();
+        prefixed.push(47u8);
+        prefixed = __go_net_url_concat(prefixed, parts[0]);
+        parts[0] = prefixed;
+    };
+    let last_elem = go_bytes_clone(parts[len(parts) - 1]);
+    let joined = go_path_join(parts);
+    let p = go_bytes_clone(joined);
+    if !rooted {
+        p = __go_net_url_slice(joined, 1, len(joined));
+    };
+    if __go_net_url_ends_with(last_elem, 47u8) {
+        if !__go_net_url_ends_with(p, 47u8) {
+            p.push(47u8);
+        };
+    };
+    return __go_net_url_set_path(u, p);
+}
+
+fn go_net_url_join_path(base: Vec<u8>, elems: Vec<Vec<u8>>) -> GosNetUrlJoinPathResult {
+    let pr = go_net_url_parse(base);
+    if pr.err != go_errors_nil() {
+        return GosNetUrlJoinPathResult { value: Vec::new(), err: pr.err };
+    };
+    let jr = __go_net_url_join_path_url(pr.url, elems);
+    if jr.err != go_errors_nil() {
+        return GosNetUrlJoinPathResult { value: Vec::new(), err: jr.err };
+    };
+    return GosNetUrlJoinPathResult { value: __go_net_url_string(&jr.url), err: go_errors_nil() };
+}
+
+fn go_net_url_url_join_path(u: GosNetUrl, elems: Vec<Vec<u8>>) -> GosNetUrl {
+    let jr = __go_net_url_join_path_url(u, elems);
+    return jr.url;
+}
+
+
+
+fn go_net_url_user(username: Vec<u8>) -> GosNetUrlUserinfo {
+    return GosNetUrlUserinfo { username: username, password: Vec::new(), password_set: false };
+}
+
+fn go_net_url_user_password(username: Vec<u8>, password: Vec<u8>) -> GosNetUrlUserinfo {
+    return GosNetUrlUserinfo { username: username, password: password, password_set: true };
+}
+
+fn go_net_url_userinfo_username(u: &GosNetUrlUserinfo) -> Vec<u8> {
+    return go_bytes_clone(u.username);
+}
+
+fn go_net_url_userinfo_password(u: &GosNetUrlUserinfo) -> GosNetUrlPasswordResult {
+    return GosNetUrlPasswordResult { value: go_bytes_clone(u.password), set: u.password_set };
+}
+
+fn go_net_url_userinfo_string(u: &GosNetUrlUserinfo) -> Vec<u8> {
+    let s = __go_net_url_escape(u.username, 16u8);
+    if u.password_set {
+        let pw = __go_net_url_escape(u.password, 16u8);
+        let out = __go_net_url_concat_byte(s, 58u8);
+        return __go_net_url_concat(out, pw);
+    };
+    return s;
+}
+
+fn go_net_url_marshal_binary(u: &GosNetUrl) -> GosNetUrlBytesResult {
+    return GosNetUrlBytesResult { value: __go_net_url_string(u), err: go_errors_nil() };
+}
+
+fn go_net_url_unmarshal_binary(text: Vec<u8>) -> GosNetUrlParseResult {
+    return go_net_url_parse(text);
+}
+
+fn go_net_url_clone(u: &GosNetUrl) -> GosNetUrl {
+    return __go_net_url_clone(u);
+}
+
+fn go_net_url_query_escape(s: Vec<u8>) -> Vec<u8> {
+    return __go_net_url_escape(s, 32u8);
+}
+
+fn go_net_url_path_escape(s: Vec<u8>) -> Vec<u8> {
+    return __go_net_url_escape(s, 2u8);
+}
+
+fn go_net_url_query_unescape(s: Vec<u8>) -> GosNetUrlUnescapeResult {
+    return __go_net_url_unescape(s, 32u8);
+}
+
+fn go_net_url_path_unescape(s: Vec<u8>) -> GosNetUrlUnescapeResult {
+    return __go_net_url_unescape(s, 2u8);
+}
+
+// net/url demos (package 76). Expected values are the mimic
+// outputs (real Go 1.27.2, XCHECK 0 mismatches); each demo counts
+// its checks and reports the count in its DemoResult n.
+
+fn __go_net_url_demo_fail() -> GosNetUrlDemoResult {
+    return GosNetUrlDemoResult { n: -1, s: Vec::new(), err: go_errors_nil() };
+}
+
+
+fn __go_net_url_demo_lit_0() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(104u8); v.push(116u8); v.push(116u8); v.push(112u8); v.push(58u8); v.push(47u8); v.push(47u8); v.push(119u8);
+    v.push(119u8); v.push(119u8); v.push(46u8); v.push(103u8); v.push(111u8); v.push(111u8); v.push(103u8); v.push(108u8);
+    v.push(101u8); v.push(46u8); v.push(99u8); v.push(111u8); v.push(109u8);
+    return v;
+}
+fn __go_net_url_demo_lit_1() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(104u8); v.push(116u8); v.push(116u8); v.push(112u8);
+    return v;
+}
+fn __go_net_url_demo_lit_2() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    return v;
+}
+fn __go_net_url_demo_lit_3() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(104u8); v.push(116u8); v.push(116u8); v.push(112u8); v.push(58u8); v.push(37u8); v.push(50u8); v.push(102u8);
+    v.push(37u8); v.push(50u8); v.push(102u8); v.push(119u8); v.push(119u8); v.push(119u8); v.push(46u8); v.push(103u8);
+    v.push(111u8); v.push(111u8); v.push(103u8); v.push(108u8); v.push(101u8); v.push(46u8); v.push(99u8); v.push(111u8);
+    v.push(109u8); v.push(47u8); v.push(63u8); v.push(113u8); v.push(61u8); v.push(103u8); v.push(111u8); v.push(43u8);
+    v.push(108u8); v.push(97u8); v.push(110u8); v.push(103u8); v.push(117u8); v.push(97u8); v.push(103u8); v.push(101u8);
+    return v;
+}
+fn __go_net_url_demo_lit_4() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(104u8); v.push(116u8); v.push(116u8); v.push(112u8); v.push(58u8); v.push(47u8); v.push(47u8); v.push(119u8);
+    v.push(119u8); v.push(119u8); v.push(46u8); v.push(103u8); v.push(111u8); v.push(111u8); v.push(103u8); v.push(108u8);
+    v.push(101u8); v.push(46u8); v.push(99u8); v.push(111u8); v.push(109u8); v.push(47u8); v.push(63u8); v.push(113u8);
+    v.push(61u8); v.push(103u8); v.push(111u8); v.push(43u8); v.push(108u8); v.push(97u8); v.push(110u8); v.push(103u8);
+    v.push(117u8); v.push(97u8); v.push(103u8); v.push(101u8); v.push(35u8); v.push(102u8); v.push(111u8); v.push(111u8);
+    v.push(38u8); v.push(98u8); v.push(97u8); v.push(114u8);
+    return v;
+}
+fn __go_net_url_demo_lit_5() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(47u8);
+    return v;
+}
+fn __go_net_url_demo_lit_6() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(104u8); v.push(116u8); v.push(116u8); v.push(112u8); v.push(58u8); v.push(47u8); v.push(47u8); v.push(91u8);
+    v.push(102u8); v.push(101u8); v.push(56u8); v.push(48u8); v.push(58u8); v.push(58u8); v.push(49u8); v.push(37u8);
+    v.push(50u8); v.push(53u8); v.push(101u8); v.push(110u8); v.push(48u8); v.push(93u8); v.push(47u8);
+    return v;
+}
+fn __go_net_url_demo_lit_7() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(104u8); v.push(116u8); v.push(116u8); v.push(112u8); v.push(58u8); v.push(47u8); v.push(47u8); v.push(91u8);
+    v.push(50u8); v.push(98u8); v.push(48u8); v.push(49u8); v.push(58u8); v.push(101u8); v.push(51u8); v.push(52u8);
+    v.push(58u8); v.push(101u8); v.push(102u8); v.push(52u8); v.push(48u8); v.push(58u8); v.push(55u8); v.push(55u8);
+    v.push(51u8); v.push(48u8); v.push(58u8); v.push(56u8); v.push(101u8); v.push(55u8); v.push(48u8); v.push(58u8);
+    v.push(53u8); v.push(97u8); v.push(102u8); v.push(102u8); v.push(58u8); v.push(102u8); v.push(101u8); v.push(102u8);
+    v.push(101u8); v.push(58u8); v.push(101u8); v.push(100u8); v.push(97u8); v.push(99u8); v.push(93u8); v.push(58u8);
+    v.push(47u8); v.push(102u8); v.push(111u8); v.push(111u8);
+    return v;
+}
+fn __go_net_url_demo_lit_8() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(47u8); v.push(102u8); v.push(111u8); v.push(111u8);
+    return v;
+}
+fn __go_net_url_demo_lit_9() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(109u8); v.push(111u8); v.push(110u8); v.push(103u8); v.push(111u8); v.push(100u8); v.push(98u8); v.push(43u8);
+    v.push(115u8); v.push(114u8); v.push(118u8); v.push(58u8); v.push(47u8); v.push(47u8); v.push(117u8); v.push(115u8);
+    v.push(101u8); v.push(114u8); v.push(58u8); v.push(112u8); v.push(97u8); v.push(115u8); v.push(115u8); v.push(119u8);
+    v.push(111u8); v.push(114u8); v.push(100u8); v.push(64u8); v.push(104u8); v.push(111u8); v.push(115u8); v.push(116u8);
+    v.push(49u8); v.push(58u8); v.push(49u8); v.push(44u8); v.push(104u8); v.push(111u8); v.push(115u8); v.push(116u8);
+    v.push(50u8); v.push(58u8); v.push(50u8); v.push(44u8); v.push(104u8); v.push(111u8); v.push(115u8); v.push(116u8);
+    v.push(51u8); v.push(58u8); v.push(51u8);
+    return v;
+}
+fn __go_net_url_demo_lit_10() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(109u8); v.push(111u8); v.push(110u8); v.push(103u8); v.push(111u8); v.push(100u8); v.push(98u8); v.push(43u8);
+    v.push(115u8); v.push(114u8); v.push(118u8);
+    return v;
+}
+fn __go_net_url_demo_lit_11() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(104u8); v.push(116u8); v.push(116u8); v.push(112u8); v.push(58u8); v.push(47u8); v.push(47u8); v.push(91u8);
+    v.push(58u8); v.push(58u8); v.push(102u8); v.push(102u8); v.push(102u8); v.push(102u8); v.push(58u8); v.push(49u8);
+    v.push(57u8); v.push(50u8); v.push(46u8); v.push(49u8); v.push(54u8); v.push(56u8); v.push(46u8); v.push(48u8);
+    v.push(46u8); v.push(49u8); v.push(93u8); v.push(58u8); v.push(56u8); v.push(48u8); v.push(56u8); v.push(48u8);
+    v.push(47u8);
+    return v;
+}
+fn __go_net_url_demo_lit_12() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(47u8); v.push(47u8);
+    return v;
+}
+fn __go_net_url_demo_lit_13() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(97u8); v.push(58u8); v.push(47u8);
+    return v;
+}
+fn __go_net_url_demo_lit_14() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(97u8);
+    return v;
+}
+fn __go_net_url_demo_lit_15() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(104u8); v.push(116u8); v.push(116u8); v.push(112u8); v.push(58u8); v.push(47u8); v.push(47u8); v.push(104u8);
+    v.push(111u8); v.push(115u8); v.push(116u8); v.push(58u8); v.push(54u8); v.push(53u8); v.push(53u8); v.push(51u8);
+    v.push(53u8); v.push(47u8);
+    return v;
+}
+fn __go_net_url_demo_lit_16() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(104u8); v.push(116u8); v.push(116u8); v.push(112u8); v.push(58u8); v.push(47u8); v.push(47u8); v.push(104u8);
+    v.push(111u8); v.push(115u8); v.push(116u8); v.push(47u8); v.push(46u8); v.push(46u8); v.push(47u8);
+    return v;
+}
+fn __go_net_url_demo_lit_17() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(47u8); v.push(46u8); v.push(46u8); v.push(47u8);
+    return v;
+}
+fn __go_net_url_demo_lit_18() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(112u8); v.push(58u8); v.push(113u8);
+    return v;
+}
+fn __go_net_url_demo_lit_19() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(112u8);
+    return v;
+}
+fn __go_net_url_demo_lit_20() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(104u8); v.push(116u8); v.push(116u8); v.push(112u8); v.push(58u8); v.push(47u8); v.push(47u8); v.push(91u8);
+    v.push(58u8); v.push(58u8); v.push(49u8); v.push(93u8); v.push(58u8); v.push(110u8); v.push(97u8); v.push(109u8);
+    v.push(101u8); v.push(100u8); v.push(112u8); v.push(111u8); v.push(114u8); v.push(116u8);
+    return v;
+}
+fn __go_net_url_demo_lit_21() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(104u8); v.push(116u8); v.push(116u8); v.push(112u8); v.push(58u8); v.push(47u8); v.push(47u8); v.push(120u8);
+    v.push(58u8); v.push(110u8); v.push(97u8); v.push(109u8); v.push(101u8); v.push(100u8); v.push(112u8); v.push(111u8);
+    v.push(114u8); v.push(116u8);
+    return v;
+}
+fn __go_net_url_demo_lit_22() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(104u8); v.push(116u8); v.push(116u8); v.push(112u8); v.push(58u8); v.push(47u8); v.push(47u8); v.push(91u8);
+    v.push(58u8); v.push(58u8); v.push(49u8); v.push(93u8); v.push(97u8);
+    return v;
+}
+fn __go_net_url_demo_lit_23() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(104u8); v.push(116u8); v.push(116u8); v.push(112u8); v.push(58u8); v.push(47u8); v.push(47u8); v.push(91u8);
+    v.push(58u8); v.push(58u8); v.push(49u8); v.push(93u8); v.push(37u8); v.push(50u8); v.push(51u8);
+    return v;
+}
+fn __go_net_url_demo_lit_24() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(104u8); v.push(116u8); v.push(116u8); v.push(112u8); v.push(58u8); v.push(47u8); v.push(47u8); v.push(91u8);
+    v.push(58u8); v.push(58u8); v.push(49u8); v.push(93u8); v.push(58u8); v.push(37u8); v.push(51u8); v.push(56u8);
+    v.push(37u8); v.push(51u8); v.push(48u8);
+    return v;
+}
+fn __go_net_url_demo_lit_25() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(104u8); v.push(116u8); v.push(116u8); v.push(112u8); v.push(58u8); v.push(47u8); v.push(47u8); v.push(91u8);
+    v.push(37u8); v.push(49u8); v.push(48u8); v.push(58u8); v.push(58u8); v.push(49u8); v.push(93u8);
+    return v;
+}
+fn __go_net_url_demo_lit_26() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(104u8); v.push(116u8); v.push(116u8); v.push(112u8); v.push(58u8); v.push(47u8); v.push(47u8); v.push(37u8);
+    v.push(52u8); v.push(49u8); v.push(58u8); v.push(56u8); v.push(48u8); v.push(56u8); v.push(48u8); v.push(47u8);
+    return v;
+}
+fn __go_net_url_demo_lit_27() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(109u8); v.push(121u8); v.push(115u8); v.push(113u8); v.push(108u8); v.push(58u8); v.push(47u8); v.push(47u8);
+    v.push(120u8); v.push(64u8); v.push(121u8); v.push(40u8); v.push(122u8); v.push(58u8); v.push(49u8); v.push(50u8);
+    v.push(51u8); v.push(41u8); v.push(47u8); v.push(102u8); v.push(111u8); v.push(111u8);
+    return v;
+}
+fn __go_net_url_demo_lit_28() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(109u8); v.push(121u8); v.push(115u8); v.push(113u8); v.push(108u8); v.push(58u8); v.push(47u8); v.push(47u8);
+    v.push(120u8); v.push(64u8); v.push(121u8); v.push(40u8); v.push(49u8); v.push(46u8); v.push(50u8); v.push(46u8);
+    v.push(51u8); v.push(46u8); v.push(52u8); v.push(58u8); v.push(49u8); v.push(50u8); v.push(51u8); v.push(41u8);
+    v.push(47u8); v.push(102u8); v.push(111u8); v.push(111u8);
+    return v;
+}
+fn __go_net_url_demo_lit_29() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(32u8); v.push(104u8); v.push(116u8); v.push(116u8); v.push(112u8); v.push(58u8); v.push(47u8); v.push(47u8);
+    v.push(102u8); v.push(111u8); v.push(111u8); v.push(46u8); v.push(99u8); v.push(111u8); v.push(109u8);
+    return v;
+}
+fn __go_net_url_demo_lit_30() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(104u8); v.push(116u8); v.push(32u8); v.push(116u8); v.push(112u8); v.push(58u8); v.push(47u8); v.push(47u8);
+    v.push(102u8); v.push(111u8); v.push(111u8); v.push(46u8); v.push(99u8); v.push(111u8); v.push(109u8);
+    return v;
+}
+fn __go_net_url_demo_lit_31() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(49u8); v.push(104u8); v.push(116u8); v.push(116u8); v.push(112u8); v.push(58u8); v.push(47u8); v.push(47u8);
+    v.push(102u8); v.push(111u8); v.push(111u8); v.push(46u8); v.push(99u8); v.push(111u8); v.push(109u8);
+    return v;
+}
+fn __go_net_url_demo_lit_32() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(104u8); v.push(116u8); v.push(116u8); v.push(112u8); v.push(58u8); v.push(47u8); v.push(47u8); v.push(91u8);
+    v.push(93u8); v.push(37u8); v.push(50u8); v.push(48u8); v.push(37u8); v.push(52u8); v.push(56u8); v.push(37u8);
+    v.push(53u8); v.push(52u8); v.push(37u8); v.push(53u8); v.push(52u8); v.push(37u8); v.push(53u8); v.push(48u8);
+    v.push(37u8); v.push(50u8); v.push(102u8); v.push(37u8); v.push(51u8); v.push(49u8); v.push(37u8); v.push(50u8);
+    v.push(101u8); v.push(37u8); v.push(51u8); v.push(49u8); v.push(37u8); v.push(48u8); v.push(97u8); v.push(37u8);
+    v.push(52u8); v.push(100u8); v.push(37u8); v.push(55u8); v.push(57u8); v.push(37u8); v.push(52u8); v.push(56u8);
+    v.push(37u8); v.push(54u8); v.push(53u8); v.push(37u8); v.push(54u8); v.push(49u8); v.push(37u8); v.push(54u8);
+    v.push(52u8); v.push(37u8); v.push(54u8); v.push(53u8); v.push(37u8); v.push(55u8); v.push(50u8); v.push(37u8);
+    v.push(51u8); v.push(97u8); v.push(37u8); v.push(50u8); v.push(48u8); v.push(37u8); v.push(51u8); v.push(49u8);
+    v.push(37u8); v.push(51u8); v.push(50u8); v.push(37u8); v.push(51u8); v.push(51u8); v.push(37u8); v.push(48u8);
+    v.push(97u8); v.push(37u8); v.push(48u8); v.push(97u8); v.push(47u8);
+    return v;
+}
+fn __go_net_url_demo_lit_33() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(104u8); v.push(116u8); v.push(116u8); v.push(112u8); v.push(58u8); v.push(47u8); v.push(47u8); v.push(97u8);
+    v.push(32u8); v.push(98u8); v.push(46u8); v.push(99u8); v.push(111u8); v.push(109u8); v.push(47u8);
+    return v;
+}
+fn __go_net_url_demo_lit_34() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(99u8); v.push(97u8); v.push(99u8); v.push(104u8); v.push(101u8); v.push(95u8); v.push(111u8); v.push(98u8);
+    v.push(106u8); v.push(101u8); v.push(99u8); v.push(116u8); v.push(58u8); v.push(47u8); v.push(47u8); v.push(102u8);
+    v.push(111u8); v.push(111u8);
+    return v;
+}
+fn __go_net_url_demo_lit_35() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(99u8); v.push(97u8); v.push(99u8); v.push(104u8); v.push(101u8); v.push(95u8); v.push(111u8); v.push(98u8);
+    v.push(106u8); v.push(101u8); v.push(99u8); v.push(116u8); v.push(58u8); v.push(102u8); v.push(111u8); v.push(111u8);
+    return v;
+}
+fn __go_net_url_demo_lit_36() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(102u8); v.push(111u8); v.push(111u8); v.push(46u8); v.push(104u8); v.push(116u8); v.push(109u8); v.push(108u8);
+    return v;
+}
+fn __go_net_url_demo_lit_37() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(46u8); v.push(46u8); v.push(47u8); v.push(100u8); v.push(105u8); v.push(114u8); v.push(47u8);
+    return v;
+}
+fn __go_net_url_demo_lit_38() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(104u8); v.push(116u8); v.push(116u8); v.push(112u8); v.push(58u8); v.push(47u8); v.push(47u8); v.push(49u8);
+    v.push(57u8); v.push(50u8); v.push(46u8); v.push(49u8); v.push(54u8); v.push(56u8); v.push(46u8); v.push(48u8);
+    v.push(46u8); v.push(37u8); v.push(51u8); v.push(49u8); v.push(47u8);
+    return v;
+}
+fn __go_net_url_demo_lit_39() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(97u8); v.push(98u8); v.push(99u8);
+    return v;
+}
+fn __go_net_url_demo_lit_40() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(111u8); v.push(110u8); v.push(101u8); v.push(32u8); v.push(116u8); v.push(119u8); v.push(111u8);
+    return v;
+}
+fn __go_net_url_demo_lit_41() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(111u8); v.push(110u8); v.push(101u8); v.push(43u8); v.push(116u8); v.push(119u8); v.push(111u8);
+    return v;
+}
+fn __go_net_url_demo_lit_42() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(49u8); v.push(48u8); v.push(37u8);
+    return v;
+}
+fn __go_net_url_demo_lit_43() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(49u8); v.push(48u8); v.push(37u8); v.push(50u8); v.push(53u8);
+    return v;
+}
+fn __go_net_url_demo_lit_44() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(32u8); v.push(63u8); v.push(38u8); v.push(61u8); v.push(35u8); v.push(43u8); v.push(37u8); v.push(33u8);
+    v.push(60u8); v.push(62u8); v.push(35u8); v.push(34u8); v.push(123u8); v.push(125u8); v.push(124u8); v.push(92u8);
+    v.push(94u8); v.push(91u8); v.push(93u8); v.push(96u8); v.push(226u8); v.push(152u8); v.push(186u8); v.push(9u8);
+    v.push(58u8); v.push(47u8); v.push(64u8); v.push(36u8); v.push(39u8); v.push(40u8); v.push(41u8); v.push(42u8);
+    v.push(44u8); v.push(59u8);
+    return v;
+}
+fn __go_net_url_demo_lit_45() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(43u8); v.push(37u8); v.push(51u8); v.push(70u8); v.push(37u8); v.push(50u8); v.push(54u8); v.push(37u8);
+    v.push(51u8); v.push(68u8); v.push(37u8); v.push(50u8); v.push(51u8); v.push(37u8); v.push(50u8); v.push(66u8);
+    v.push(37u8); v.push(50u8); v.push(53u8); v.push(37u8); v.push(50u8); v.push(49u8); v.push(37u8); v.push(51u8);
+    v.push(67u8); v.push(37u8); v.push(51u8); v.push(69u8); v.push(37u8); v.push(50u8); v.push(51u8); v.push(37u8);
+    v.push(50u8); v.push(50u8); v.push(37u8); v.push(55u8); v.push(66u8); v.push(37u8); v.push(55u8); v.push(68u8);
+    v.push(37u8); v.push(55u8); v.push(67u8); v.push(37u8); v.push(53u8); v.push(67u8); v.push(37u8); v.push(53u8);
+    v.push(69u8); v.push(37u8); v.push(53u8); v.push(66u8); v.push(37u8); v.push(53u8); v.push(68u8); v.push(37u8);
+    v.push(54u8); v.push(48u8); v.push(37u8); v.push(69u8); v.push(50u8); v.push(37u8); v.push(57u8); v.push(56u8);
+    v.push(37u8); v.push(66u8); v.push(65u8); v.push(37u8); v.push(48u8); v.push(57u8); v.push(37u8); v.push(51u8);
+    v.push(65u8); v.push(37u8); v.push(50u8); v.push(70u8); v.push(37u8); v.push(52u8); v.push(48u8); v.push(37u8);
+    v.push(50u8); v.push(52u8); v.push(37u8); v.push(50u8); v.push(55u8); v.push(37u8); v.push(50u8); v.push(56u8);
+    v.push(37u8); v.push(50u8); v.push(57u8); v.push(37u8); v.push(50u8); v.push(65u8); v.push(37u8); v.push(50u8);
+    v.push(67u8); v.push(37u8); v.push(51u8); v.push(66u8);
+    return v;
+}
+fn __go_net_url_demo_lit_46() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(208u8); v.push(164u8); v.push(208u8); v.push(190u8); v.push(209u8); v.push(130u8); v.push(208u8); v.push(186u8);
+    v.push(208u8); v.push(184u8); v.push(32u8); v.push(209u8); v.push(129u8); v.push(208u8); v.push(190u8); v.push(208u8);
+    v.push(177u8); v.push(208u8); v.push(176u8); v.push(208u8); v.push(186u8);
+    return v;
+}
+fn __go_net_url_demo_lit_47() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(37u8); v.push(68u8); v.push(48u8); v.push(37u8); v.push(65u8); v.push(52u8); v.push(37u8); v.push(68u8);
+    v.push(48u8); v.push(37u8); v.push(66u8); v.push(69u8); v.push(37u8); v.push(68u8); v.push(49u8); v.push(37u8);
+    v.push(56u8); v.push(50u8); v.push(37u8); v.push(68u8); v.push(48u8); v.push(37u8); v.push(66u8); v.push(65u8);
+    v.push(37u8); v.push(68u8); v.push(48u8); v.push(37u8); v.push(66u8); v.push(56u8); v.push(43u8); v.push(37u8);
+    v.push(68u8); v.push(49u8); v.push(37u8); v.push(56u8); v.push(49u8); v.push(37u8); v.push(68u8); v.push(48u8);
+    v.push(37u8); v.push(66u8); v.push(69u8); v.push(37u8); v.push(68u8); v.push(48u8); v.push(37u8); v.push(66u8);
+    v.push(49u8); v.push(37u8); v.push(68u8); v.push(48u8); v.push(37u8); v.push(66u8); v.push(48u8); v.push(37u8);
+    v.push(68u8); v.push(48u8); v.push(37u8); v.push(66u8); v.push(65u8);
+    return v;
+}
+fn __go_net_url_demo_lit_48() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(115u8); v.push(104u8); v.push(111u8); v.push(114u8); v.push(116u8); v.push(114u8); v.push(117u8); v.push(110u8);
+    v.push(40u8); v.push(98u8); v.push(114u8); v.push(101u8); v.push(97u8); v.push(107u8); v.push(41u8); v.push(115u8);
+    v.push(104u8); v.push(111u8); v.push(114u8); v.push(116u8); v.push(114u8); v.push(117u8); v.push(110u8);
+    return v;
+}
+fn __go_net_url_demo_lit_49() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(115u8); v.push(104u8); v.push(111u8); v.push(114u8); v.push(116u8); v.push(114u8); v.push(117u8); v.push(110u8);
+    v.push(37u8); v.push(50u8); v.push(56u8); v.push(98u8); v.push(114u8); v.push(101u8); v.push(97u8); v.push(107u8);
+    v.push(37u8); v.push(50u8); v.push(57u8); v.push(115u8); v.push(104u8); v.push(111u8); v.push(114u8); v.push(116u8);
+    v.push(114u8); v.push(117u8); v.push(110u8);
+    return v;
+}
+fn __go_net_url_demo_lit_50() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(97u8); v.push(98u8); v.push(99u8); v.push(43u8); v.push(100u8); v.push(101u8); v.push(102u8);
+    return v;
+}
+fn __go_net_url_demo_lit_51() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(97u8); v.push(47u8); v.push(98u8);
+    return v;
+}
+fn __go_net_url_demo_lit_52() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(97u8); v.push(37u8); v.push(50u8); v.push(70u8); v.push(98u8);
+    return v;
+}
+fn __go_net_url_demo_lit_53() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(111u8); v.push(110u8); v.push(101u8); v.push(37u8); v.push(50u8); v.push(48u8); v.push(116u8); v.push(119u8);
+    v.push(111u8);
+    return v;
+}
+fn __go_net_url_demo_lit_54() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(37u8); v.push(50u8); v.push(48u8); v.push(37u8); v.push(51u8); v.push(70u8); v.push(38u8); v.push(61u8);
+    v.push(37u8); v.push(50u8); v.push(51u8); v.push(43u8); v.push(37u8); v.push(50u8); v.push(53u8); v.push(37u8);
+    v.push(50u8); v.push(49u8); v.push(37u8); v.push(51u8); v.push(67u8); v.push(37u8); v.push(51u8); v.push(69u8);
+    v.push(37u8); v.push(50u8); v.push(51u8); v.push(37u8); v.push(50u8); v.push(50u8); v.push(37u8); v.push(55u8);
+    v.push(66u8); v.push(37u8); v.push(55u8); v.push(68u8); v.push(37u8); v.push(55u8); v.push(67u8); v.push(37u8);
+    v.push(53u8); v.push(67u8); v.push(37u8); v.push(53u8); v.push(69u8); v.push(37u8); v.push(53u8); v.push(66u8);
+    v.push(37u8); v.push(53u8); v.push(68u8); v.push(37u8); v.push(54u8); v.push(48u8); v.push(37u8); v.push(69u8);
+    v.push(50u8); v.push(37u8); v.push(57u8); v.push(56u8); v.push(37u8); v.push(66u8); v.push(65u8); v.push(37u8);
+    v.push(48u8); v.push(57u8); v.push(58u8); v.push(37u8); v.push(50u8); v.push(70u8); v.push(64u8); v.push(36u8);
+    v.push(37u8); v.push(50u8); v.push(55u8); v.push(37u8); v.push(50u8); v.push(56u8); v.push(37u8); v.push(50u8);
+    v.push(57u8); v.push(37u8); v.push(50u8); v.push(65u8); v.push(37u8); v.push(50u8); v.push(67u8); v.push(37u8);
+    v.push(51u8); v.push(66u8);
+    return v;
+}
+fn __go_net_url_demo_lit_55() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(49u8); v.push(37u8); v.push(52u8); v.push(49u8);
+    return v;
+}
+fn __go_net_url_demo_lit_56() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(49u8); v.push(65u8);
+    return v;
+}
+fn __go_net_url_demo_lit_57() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(49u8); v.push(37u8); v.push(52u8); v.push(49u8); v.push(37u8); v.push(52u8); v.push(50u8); v.push(37u8);
+    v.push(52u8); v.push(51u8);
+    return v;
+}
+fn __go_net_url_demo_lit_58() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(49u8); v.push(65u8); v.push(66u8); v.push(67u8);
+    return v;
+}
+fn __go_net_url_demo_lit_59() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(37u8); v.push(52u8); v.push(97u8);
+    return v;
+}
+fn __go_net_url_demo_lit_60() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(74u8);
+    return v;
+}
+fn __go_net_url_demo_lit_61() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(37u8); v.push(54u8); v.push(70u8);
+    return v;
+}
+fn __go_net_url_demo_lit_62() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(111u8);
+    return v;
+}
+fn __go_net_url_demo_lit_63() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(98u8); v.push(61u8); v.push(50u8); v.push(38u8); v.push(97u8); v.push(61u8); v.push(49u8); v.push(38u8);
+    v.push(97u8); v.push(61u8); v.push(51u8);
+    return v;
+}
+fn __go_net_url_demo_lit_64() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(49u8);
+    return v;
+}
+fn __go_net_url_demo_lit_65() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(98u8); v.push(61u8); v.push(50u8); v.push(38u8); v.push(97u8); v.push(61u8); v.push(49u8);
+    return v;
+}
+fn __go_net_url_demo_lit_66() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(122u8);
+    return v;
+}
+fn __go_net_url_demo_lit_67() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(97u8); v.push(61u8);
+    return v;
+}
+fn __go_net_url_demo_lit_68() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(97u8); v.push(61u8); v.push(49u8); v.push(38u8); v.push(97u8); v.push(61u8); v.push(50u8);
+    return v;
+}
+fn __go_net_url_demo_lit_69() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(78u8); v.push(69u8); v.push(87u8);
+    return v;
+}
+fn __go_net_url_demo_lit_70() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(97u8); v.push(61u8); v.push(78u8); v.push(69u8); v.push(87u8); v.push(38u8); v.push(98u8); v.push(61u8);
+    v.push(50u8);
+    return v;
+}
+fn __go_net_url_demo_lit_71() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(97u8); v.push(61u8); v.push(49u8); v.push(38u8); v.push(98u8); v.push(61u8); v.push(50u8); v.push(38u8);
+    v.push(122u8); v.push(61u8); v.push(78u8); v.push(69u8); v.push(87u8);
+    return v;
+}
+fn __go_net_url_demo_lit_72() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(97u8); v.push(61u8); v.push(78u8); v.push(69u8); v.push(87u8);
+    return v;
+}
+fn __go_net_url_demo_lit_73() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(97u8); v.push(61u8); v.push(49u8); v.push(38u8); v.push(97u8); v.push(61u8); v.push(51u8); v.push(38u8);
+    v.push(97u8); v.push(61u8); v.push(78u8); v.push(69u8); v.push(87u8); v.push(38u8); v.push(98u8); v.push(61u8);
+    v.push(50u8);
+    return v;
+}
+fn __go_net_url_demo_lit_74() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(97u8); v.push(61u8); v.push(38u8); v.push(97u8); v.push(61u8); v.push(78u8); v.push(69u8); v.push(87u8);
+    return v;
+}
+fn __go_net_url_demo_lit_75() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(97u8); v.push(61u8); v.push(49u8); v.push(38u8); v.push(97u8); v.push(61u8); v.push(50u8); v.push(38u8);
+    v.push(97u8); v.push(61u8); v.push(78u8); v.push(69u8); v.push(87u8);
+    return v;
+}
+fn __go_net_url_demo_lit_76() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(98u8); v.push(61u8); v.push(50u8);
+    return v;
+}
+fn __go_net_url_demo_lit_77() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(97u8); v.push(61u8); v.push(49u8); v.push(38u8); v.push(98u8); v.push(61u8); v.push(50u8);
+    return v;
+}
+fn __go_net_url_demo_lit_78() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(90u8); v.push(90u8); v.push(90u8);
+    return v;
+}
+fn __go_net_url_demo_lit_79() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(97u8); v.push(61u8); v.push(49u8); v.push(38u8); v.push(97u8); v.push(61u8); v.push(51u8); v.push(38u8);
+    v.push(98u8); v.push(61u8); v.push(50u8);
+    return v;
+}
+fn __go_net_url_demo_lit_80() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(90u8); v.push(90u8); v.push(90u8); v.push(61u8); v.push(49u8); v.push(38u8); v.push(97u8); v.push(61u8);
+    v.push(49u8); v.push(38u8); v.push(97u8); v.push(61u8); v.push(51u8); v.push(38u8); v.push(98u8); v.push(61u8);
+    v.push(50u8);
+    return v;
+}
+fn __go_net_url_demo_lit_81() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(90u8); v.push(90u8); v.push(90u8); v.push(61u8); v.push(49u8); v.push(38u8); v.push(97u8); v.push(61u8);
+    v.push(49u8); v.push(38u8); v.push(98u8); v.push(61u8); v.push(50u8);
+    return v;
+}
+fn __go_net_url_demo_lit_82() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(90u8); v.push(90u8); v.push(90u8); v.push(61u8); v.push(49u8);
+    return v;
+}
+fn __go_net_url_demo_lit_83() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(90u8); v.push(90u8); v.push(90u8); v.push(61u8); v.push(49u8); v.push(38u8); v.push(97u8); v.push(61u8);
+    return v;
+}
+fn __go_net_url_demo_lit_84() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(90u8); v.push(90u8); v.push(90u8); v.push(61u8); v.push(49u8); v.push(38u8); v.push(97u8); v.push(61u8);
+    v.push(49u8); v.push(38u8); v.push(97u8); v.push(61u8); v.push(50u8);
+    return v;
+}
+fn __go_net_url_demo_lit_85() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(104u8); v.push(116u8); v.push(116u8); v.push(112u8); v.push(58u8); v.push(47u8); v.push(47u8); v.push(102u8);
+    v.push(111u8); v.push(111u8); v.push(46u8); v.push(99u8); v.push(111u8); v.push(109u8); v.push(63u8); v.push(97u8);
+    v.push(61u8); v.push(98u8);
+    return v;
+}
+fn __go_net_url_demo_lit_86() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(104u8); v.push(116u8); v.push(116u8); v.push(112u8); v.push(115u8); v.push(58u8); v.push(47u8); v.push(47u8);
+    v.push(98u8); v.push(97u8); v.push(114u8); v.push(46u8); v.push(99u8); v.push(111u8); v.push(109u8); v.push(47u8);
+    return v;
+}
+fn __go_net_url_demo_lit_87() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(104u8); v.push(116u8); v.push(116u8); v.push(112u8); v.push(58u8); v.push(47u8); v.push(47u8); v.push(102u8);
+    v.push(111u8); v.push(111u8); v.push(46u8); v.push(99u8); v.push(111u8); v.push(109u8); v.push(47u8);
+    return v;
+}
+fn __go_net_url_demo_lit_88() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(104u8); v.push(116u8); v.push(116u8); v.push(112u8); v.push(115u8); v.push(58u8); v.push(47u8); v.push(47u8);
+    v.push(98u8); v.push(97u8); v.push(114u8); v.push(46u8); v.push(99u8); v.push(111u8); v.push(109u8); v.push(47u8);
+    v.push(63u8); v.push(97u8); v.push(61u8); v.push(98u8);
+    return v;
+}
+fn __go_net_url_demo_lit_89() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(104u8); v.push(116u8); v.push(116u8); v.push(112u8); v.push(115u8); v.push(58u8); v.push(47u8); v.push(47u8);
+    v.push(98u8); v.push(97u8); v.push(114u8); v.push(46u8); v.push(99u8); v.push(111u8); v.push(109u8); v.push(47u8);
+    v.push(63u8);
+    return v;
+}
+fn __go_net_url_demo_lit_90() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(104u8); v.push(116u8); v.push(116u8); v.push(112u8); v.push(58u8); v.push(47u8); v.push(47u8); v.push(102u8);
+    v.push(111u8); v.push(111u8); v.push(46u8); v.push(99u8); v.push(111u8); v.push(109u8); v.push(47u8); v.push(98u8);
+    v.push(97u8); v.push(114u8);
+    return v;
+}
+fn __go_net_url_demo_lit_91() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(109u8); v.push(97u8); v.push(105u8); v.push(108u8); v.push(116u8); v.push(111u8); v.push(58u8); v.push(102u8);
+    v.push(111u8); v.push(111u8); v.push(64u8); v.push(101u8); v.push(120u8); v.push(97u8); v.push(109u8); v.push(112u8);
+    v.push(108u8); v.push(101u8); v.push(46u8); v.push(99u8); v.push(111u8); v.push(109u8);
+    return v;
+}
+fn __go_net_url_demo_lit_92() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(47u8); v.push(98u8); v.push(97u8); v.push(122u8);
+    return v;
+}
+fn __go_net_url_demo_lit_93() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(104u8); v.push(116u8); v.push(116u8); v.push(112u8); v.push(58u8); v.push(47u8); v.push(47u8); v.push(102u8);
+    v.push(111u8); v.push(111u8); v.push(46u8); v.push(99u8); v.push(111u8); v.push(109u8); v.push(47u8); v.push(98u8);
+    v.push(97u8); v.push(122u8);
+    return v;
+}
+fn __go_net_url_demo_lit_94() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(104u8); v.push(116u8); v.push(116u8); v.push(112u8); v.push(58u8); v.push(47u8); v.push(47u8); v.push(102u8);
+    v.push(111u8); v.push(111u8); v.push(46u8); v.push(99u8); v.push(111u8); v.push(109u8); v.push(47u8); v.push(98u8);
+    v.push(97u8); v.push(114u8); v.push(63u8); v.push(97u8); v.push(61u8); v.push(98u8); v.push(35u8); v.push(102u8);
+    return v;
+}
+fn __go_net_url_demo_lit_95() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(104u8); v.push(116u8); v.push(116u8); v.push(112u8); v.push(58u8); v.push(47u8); v.push(47u8); v.push(102u8);
+    v.push(111u8); v.push(111u8); v.push(46u8); v.push(99u8); v.push(111u8); v.push(109u8); v.push(47u8); v.push(98u8);
+    v.push(97u8); v.push(114u8); v.push(63u8); v.push(97u8); v.push(61u8); v.push(98u8);
+    return v;
+}
+fn __go_net_url_demo_lit_96() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(47u8); v.push(98u8); v.push(97u8); v.push(122u8); v.push(63u8);
+    return v;
+}
+fn __go_net_url_demo_lit_97() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(104u8); v.push(116u8); v.push(116u8); v.push(112u8); v.push(58u8); v.push(47u8); v.push(47u8); v.push(102u8);
+    v.push(111u8); v.push(111u8); v.push(46u8); v.push(99u8); v.push(111u8); v.push(109u8); v.push(47u8); v.push(98u8);
+    v.push(97u8); v.push(122u8); v.push(63u8);
+    return v;
+}
+fn __go_net_url_demo_lit_98() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(47u8); v.push(98u8); v.push(97u8); v.push(122u8); v.push(63u8); v.push(99u8); v.push(61u8); v.push(100u8);
+    return v;
+}
+fn __go_net_url_demo_lit_99() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(104u8); v.push(116u8); v.push(116u8); v.push(112u8); v.push(58u8); v.push(47u8); v.push(47u8); v.push(102u8);
+    v.push(111u8); v.push(111u8); v.push(46u8); v.push(99u8); v.push(111u8); v.push(109u8); v.push(47u8); v.push(98u8);
+    v.push(97u8); v.push(122u8); v.push(63u8); v.push(99u8); v.push(61u8); v.push(100u8);
+    return v;
+}
+fn __go_net_url_demo_lit_100() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(103u8); v.push(111u8);
+    return v;
+}
+fn __go_net_url_demo_lit_101() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(104u8); v.push(116u8); v.push(116u8); v.push(112u8); v.push(115u8); v.push(58u8); v.push(47u8); v.push(47u8);
+    v.push(103u8); v.push(111u8); v.push(46u8); v.push(103u8); v.push(111u8); v.push(111u8); v.push(103u8); v.push(108u8);
+    v.push(101u8); v.push(115u8); v.push(111u8); v.push(117u8); v.push(114u8); v.push(99u8); v.push(101u8); v.push(46u8);
+    v.push(99u8); v.push(111u8); v.push(109u8);
+    return v;
+}
+fn __go_net_url_demo_lit_102() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(104u8); v.push(116u8); v.push(116u8); v.push(112u8); v.push(115u8); v.push(58u8); v.push(47u8); v.push(47u8);
+    v.push(103u8); v.push(111u8); v.push(46u8); v.push(103u8); v.push(111u8); v.push(111u8); v.push(103u8); v.push(108u8);
+    v.push(101u8); v.push(115u8); v.push(111u8); v.push(117u8); v.push(114u8); v.push(99u8); v.push(101u8); v.push(46u8);
+    v.push(99u8); v.push(111u8); v.push(109u8); v.push(47u8); v.push(103u8); v.push(111u8);
+    return v;
+}
+fn __go_net_url_demo_lit_103() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(46u8); v.push(46u8); v.push(47u8); v.push(46u8); v.push(46u8); v.push(47u8); v.push(46u8); v.push(46u8);
+    v.push(47u8); v.push(103u8); v.push(111u8);
+    return v;
+}
+fn __go_net_url_demo_lit_104() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(104u8); v.push(116u8); v.push(116u8); v.push(112u8); v.push(115u8); v.push(58u8); v.push(47u8); v.push(47u8);
+    v.push(103u8); v.push(111u8); v.push(46u8); v.push(103u8); v.push(111u8); v.push(111u8); v.push(103u8); v.push(108u8);
+    v.push(101u8); v.push(115u8); v.push(111u8); v.push(117u8); v.push(114u8); v.push(99u8); v.push(101u8); v.push(46u8);
+    v.push(99u8); v.push(111u8); v.push(109u8); v.push(47u8); v.push(97u8); v.push(47u8); v.push(98u8); v.push(47u8);
+    v.push(99u8);
+    return v;
+}
+fn __go_net_url_demo_lit_105() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(46u8); v.push(46u8); v.push(47u8); v.push(103u8); v.push(111u8);
+    return v;
+}
+fn __go_net_url_demo_lit_106() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(104u8); v.push(116u8); v.push(116u8); v.push(112u8); v.push(115u8); v.push(58u8); v.push(47u8); v.push(47u8);
+    v.push(103u8); v.push(111u8); v.push(46u8); v.push(103u8); v.push(111u8); v.push(111u8); v.push(103u8); v.push(108u8);
+    v.push(101u8); v.push(115u8); v.push(111u8); v.push(117u8); v.push(114u8); v.push(99u8); v.push(101u8); v.push(46u8);
+    v.push(99u8); v.push(111u8); v.push(109u8); v.push(47u8);
+    return v;
+}
+fn __go_net_url_demo_lit_107() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(46u8); v.push(46u8); v.push(47u8); v.push(46u8); v.push(46u8); v.push(47u8); v.push(103u8); v.push(111u8);
+    return v;
+}
+fn __go_net_url_demo_lit_108() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(46u8); v.push(47u8); v.push(103u8); v.push(111u8);
+    return v;
+}
+fn __go_net_url_demo_lit_109() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(104u8); v.push(116u8); v.push(116u8); v.push(112u8); v.push(115u8); v.push(58u8); v.push(47u8); v.push(47u8);
+    v.push(103u8); v.push(111u8); v.push(46u8); v.push(103u8); v.push(111u8); v.push(111u8); v.push(103u8); v.push(108u8);
+    v.push(101u8); v.push(115u8); v.push(111u8); v.push(117u8); v.push(114u8); v.push(99u8); v.push(101u8); v.push(46u8);
+    v.push(99u8); v.push(111u8); v.push(109u8); v.push(47u8); v.push(46u8); v.push(46u8); v.push(47u8); v.push(103u8);
+    v.push(111u8);
+    return v;
+}
+fn __go_net_url_demo_lit_110() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(104u8); v.push(116u8); v.push(116u8); v.push(112u8); v.push(115u8); v.push(58u8); v.push(47u8); v.push(47u8);
+    v.push(103u8); v.push(111u8); v.push(46u8); v.push(103u8); v.push(111u8); v.push(111u8); v.push(103u8); v.push(108u8);
+    v.push(101u8); v.push(115u8); v.push(111u8); v.push(117u8); v.push(114u8); v.push(99u8); v.push(101u8); v.push(46u8);
+    v.push(99u8); v.push(111u8); v.push(109u8); v.push(47u8); v.push(103u8); v.push(111u8); v.push(47u8); v.push(103u8);
+    v.push(111u8);
+    return v;
+}
+fn __go_net_url_demo_lit_111() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(102u8); v.push(111u8); v.push(111u8); v.push(46u8); v.push(99u8); v.push(111u8); v.push(109u8); v.push(58u8);
+    v.push(56u8); v.push(48u8);
+    return v;
+}
+fn __go_net_url_demo_lit_112() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(102u8); v.push(111u8); v.push(111u8); v.push(46u8); v.push(99u8); v.push(111u8); v.push(109u8);
+    return v;
+}
+fn __go_net_url_demo_lit_113() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(56u8); v.push(48u8);
+    return v;
+}
+fn __go_net_url_demo_lit_114() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(102u8); v.push(111u8); v.push(111u8); v.push(46u8); v.push(99u8); v.push(111u8); v.push(109u8); v.push(58u8);
+    return v;
+}
+fn __go_net_url_demo_lit_115() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(70u8); v.push(79u8); v.push(79u8); v.push(46u8); v.push(67u8); v.push(79u8); v.push(77u8);
+    return v;
+}
+fn __go_net_url_demo_lit_116() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(49u8); v.push(46u8); v.push(50u8); v.push(46u8); v.push(51u8); v.push(46u8); v.push(52u8);
+    return v;
+}
+fn __go_net_url_demo_lit_117() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(104u8); v.push(116u8); v.push(116u8); v.push(112u8); v.push(58u8); v.push(47u8); v.push(47u8); v.push(119u8);
+    v.push(119u8); v.push(119u8); v.push(46u8); v.push(103u8); v.push(111u8); v.push(111u8); v.push(103u8); v.push(108u8);
+    v.push(101u8); v.push(46u8); v.push(99u8); v.push(111u8); v.push(109u8); v.push(47u8);
+    return v;
+}
+fn __go_net_url_demo_lit_118() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(104u8); v.push(116u8); v.push(116u8); v.push(112u8); v.push(58u8); v.push(47u8); v.push(47u8); v.push(119u8);
+    v.push(119u8); v.push(119u8); v.push(46u8); v.push(103u8); v.push(111u8); v.push(111u8); v.push(103u8); v.push(108u8);
+    v.push(101u8); v.push(46u8); v.push(99u8); v.push(111u8); v.push(109u8); v.push(47u8); v.push(102u8); v.push(105u8);
+    v.push(108u8); v.push(101u8); v.push(37u8); v.push(50u8); v.push(48u8); v.push(111u8); v.push(110u8); v.push(101u8);
+    v.push(37u8); v.push(50u8); v.push(54u8); v.push(116u8); v.push(119u8); v.push(111u8);
+    return v;
+}
+fn __go_net_url_demo_lit_119() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(47u8); v.push(102u8); v.push(105u8); v.push(108u8); v.push(101u8); v.push(37u8); v.push(50u8); v.push(48u8);
+    v.push(111u8); v.push(110u8); v.push(101u8); v.push(37u8); v.push(50u8); v.push(54u8); v.push(116u8); v.push(119u8);
+    v.push(111u8);
+    return v;
+}
+fn __go_net_url_demo_lit_120() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(101u8); v.push(120u8); v.push(97u8); v.push(109u8); v.push(112u8); v.push(108u8); v.push(101u8); v.push(46u8);
+    v.push(99u8); v.push(111u8); v.push(109u8);
+    return v;
+}
+fn __go_net_url_demo_lit_121() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(115u8); v.push(101u8); v.push(97u8); v.push(114u8); v.push(99u8); v.push(104u8);
+    return v;
+}
+fn __go_net_url_demo_lit_122() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(104u8); v.push(116u8); v.push(116u8); v.push(112u8); v.push(58u8); v.push(47u8); v.push(47u8); v.push(101u8);
+    v.push(120u8); v.push(97u8); v.push(109u8); v.push(112u8); v.push(108u8); v.push(101u8); v.push(46u8); v.push(99u8);
+    v.push(111u8); v.push(109u8); v.push(47u8); v.push(115u8); v.push(101u8); v.push(97u8); v.push(114u8); v.push(99u8);
+    v.push(104u8);
+    return v;
+}
+fn __go_net_url_demo_lit_123() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(116u8); v.push(104u8); v.push(105u8); v.push(115u8); v.push(58u8); v.push(116u8); v.push(104u8); v.push(97u8);
+    v.push(116u8);
+    return v;
+}
+fn __go_net_url_demo_lit_124() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(46u8); v.push(47u8); v.push(116u8); v.push(104u8); v.push(105u8); v.push(115u8); v.push(58u8); v.push(116u8);
+    v.push(104u8); v.push(97u8); v.push(116u8);
+    return v;
+}
+fn __go_net_url_demo_lit_125() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(104u8); v.push(101u8); v.push(114u8); v.push(101u8); v.push(47u8); v.push(116u8); v.push(104u8); v.push(105u8);
+    v.push(115u8); v.push(58u8); v.push(116u8); v.push(104u8); v.push(97u8); v.push(116u8);
+    return v;
+}
+fn __go_net_url_demo_lit_126() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(104u8); v.push(116u8); v.push(116u8); v.push(112u8); v.push(58u8); v.push(47u8); v.push(47u8); v.push(101u8);
+    v.push(120u8); v.push(97u8); v.push(109u8); v.push(112u8); v.push(108u8); v.push(101u8); v.push(46u8); v.push(99u8);
+    v.push(111u8); v.push(109u8); v.push(47u8); v.push(116u8); v.push(104u8); v.push(105u8); v.push(115u8); v.push(58u8);
+    v.push(116u8); v.push(104u8); v.push(97u8); v.push(116u8);
+    return v;
+}
+fn __go_net_url_demo_lit_127() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(117u8); v.push(115u8); v.push(101u8); v.push(114u8);
+    return v;
+}
+fn __go_net_url_demo_lit_128() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(112u8); v.push(97u8); v.push(115u8); v.push(115u8); v.push(119u8); v.push(111u8); v.push(114u8); v.push(100u8);
+    return v;
+}
+fn __go_net_url_demo_lit_129() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(104u8); v.push(111u8); v.push(115u8); v.push(116u8); v.push(46u8); v.push(116u8); v.push(108u8); v.push(100u8);
+    return v;
+}
+fn __go_net_url_demo_lit_130() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(104u8); v.push(116u8); v.push(116u8); v.push(112u8); v.push(58u8); v.push(47u8); v.push(47u8); v.push(117u8);
+    v.push(115u8); v.push(101u8); v.push(114u8); v.push(58u8); v.push(112u8); v.push(97u8); v.push(115u8); v.push(115u8);
+    v.push(119u8); v.push(111u8); v.push(114u8); v.push(100u8); v.push(64u8); v.push(104u8); v.push(111u8); v.push(115u8);
+    v.push(116u8); v.push(46u8); v.push(116u8); v.push(108u8); v.push(100u8); v.push(47u8); v.push(116u8); v.push(104u8);
+    v.push(105u8); v.push(115u8); v.push(58u8); v.push(116u8); v.push(104u8); v.push(97u8); v.push(116u8);
+    return v;
+}
+fn __go_net_url_demo_lit_131() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(104u8); v.push(116u8); v.push(116u8); v.push(112u8); v.push(58u8); v.push(47u8); v.push(47u8); v.push(117u8);
+    v.push(115u8); v.push(101u8); v.push(114u8); v.push(58u8); v.push(120u8); v.push(120u8); v.push(120u8); v.push(120u8);
+    v.push(120u8); v.push(64u8); v.push(104u8); v.push(111u8); v.push(115u8); v.push(116u8); v.push(46u8); v.push(116u8);
+    v.push(108u8); v.push(100u8); v.push(47u8); v.push(116u8); v.push(104u8); v.push(105u8); v.push(115u8); v.push(58u8);
+    v.push(116u8); v.push(104u8); v.push(97u8); v.push(116u8);
+    return v;
+}
+fn __go_net_url_demo_lit_132() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(104u8); v.push(116u8); v.push(116u8); v.push(112u8); v.push(58u8); v.push(47u8); v.push(47u8); v.push(117u8);
+    v.push(115u8); v.push(101u8); v.push(114u8); v.push(64u8); v.push(104u8); v.push(111u8); v.push(115u8); v.push(116u8);
+    v.push(46u8); v.push(116u8); v.push(108u8); v.push(100u8); v.push(47u8); v.push(116u8); v.push(104u8); v.push(105u8);
+    v.push(115u8); v.push(58u8); v.push(116u8); v.push(104u8); v.push(97u8); v.push(116u8);
+    return v;
+}
+fn __go_net_url_demo_lit_133() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(104u8); v.push(116u8); v.push(116u8); v.push(112u8); v.push(115u8); v.push(58u8); v.push(47u8); v.push(47u8);
+    v.push(117u8); v.push(115u8); v.push(101u8); v.push(114u8); v.push(58u8); v.push(112u8); v.push(97u8); v.push(115u8);
+    v.push(115u8); v.push(64u8); v.push(101u8); v.push(120u8); v.push(97u8); v.push(109u8); v.push(112u8); v.push(108u8);
+    v.push(101u8); v.push(46u8); v.push(99u8); v.push(111u8); v.push(109u8); v.push(58u8); v.push(56u8); v.push(48u8);
+    v.push(56u8); v.push(48u8); v.push(47u8); v.push(112u8); v.push(47u8); v.push(97u8); v.push(37u8); v.push(50u8);
+    v.push(102u8); v.push(98u8); v.push(63u8); v.push(113u8); v.push(61u8); v.push(49u8); v.push(38u8); v.push(114u8);
+    v.push(61u8); v.push(50u8); v.push(35u8); v.push(102u8); v.push(114u8); v.push(97u8); v.push(103u8);
+    return v;
+}
+fn __go_net_url_demo_lit_134() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(109u8); v.push(97u8); v.push(105u8); v.push(108u8); v.push(116u8); v.push(111u8); v.push(58u8); v.push(117u8);
+    v.push(115u8); v.push(101u8); v.push(114u8); v.push(64u8); v.push(101u8); v.push(120u8); v.push(97u8); v.push(109u8);
+    v.push(112u8); v.push(108u8); v.push(101u8); v.push(46u8); v.push(99u8); v.push(111u8); v.push(109u8);
+    return v;
+}
+fn __go_net_url_demo_lit_135() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(104u8); v.push(116u8); v.push(116u8); v.push(112u8); v.push(58u8); v.push(47u8); v.push(47u8); v.push(91u8);
+    v.push(58u8); v.push(58u8); v.push(49u8); v.push(93u8); v.push(58u8); v.push(56u8); v.push(48u8); v.push(47u8);
+    v.push(120u8);
+    return v;
+}
+fn __go_net_url_demo_lit_136() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(47u8); v.push(114u8); v.push(101u8); v.push(108u8); v.push(47u8); v.push(112u8); v.push(97u8); v.push(116u8);
+    v.push(104u8); v.push(63u8); v.push(120u8); v.push(61u8); v.push(49u8);
+    return v;
+}
+fn __go_net_url_demo_lit_137() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(104u8); v.push(116u8); v.push(116u8); v.push(112u8); v.push(58u8); v.push(47u8); v.push(47u8); v.push(101u8);
+    v.push(120u8); v.push(97u8); v.push(109u8); v.push(112u8); v.push(108u8); v.push(101u8); v.push(46u8); v.push(99u8);
+    v.push(111u8); v.push(109u8); v.push(47u8);
+    return v;
+}
+
+fn go_net_url_demo_parse_valid() -> GosNetUrlDemoResult {
+    let x1 = go_net_url_parse(__go_net_url_demo_lit_0());
+    if x1.err != go_errors_nil() {
+        return __go_net_url_demo_fail();
+    };
+    let x2 = x1.url;
+    if !go_bytes_equal(go_net_url_url_string(&x2), __go_net_url_demo_lit_0()) {
+        return __go_net_url_demo_fail();
+    };
+    if !go_bytes_equal(x2.scheme, __go_net_url_demo_lit_1()) {
+        return __go_net_url_demo_fail();
+    };
+    if !go_bytes_equal(x2.path, __go_net_url_demo_lit_2()) {
+        return __go_net_url_demo_fail();
+    };
+    let x3 = go_net_url_parse(__go_net_url_demo_lit_3());
+    if x3.err != go_errors_nil() {
+        return __go_net_url_demo_fail();
+    };
+    let x4 = x3.url;
+    if !go_bytes_equal(go_net_url_url_string(&x4), __go_net_url_demo_lit_3()) {
+        return __go_net_url_demo_fail();
+    };
+    if !go_bytes_equal(x4.scheme, __go_net_url_demo_lit_1()) {
+        return __go_net_url_demo_fail();
+    };
+    if !go_bytes_equal(x4.path, __go_net_url_demo_lit_2()) {
+        return __go_net_url_demo_fail();
+    };
+    let x5 = go_net_url_parse(__go_net_url_demo_lit_4());
+    if x5.err != go_errors_nil() {
+        return __go_net_url_demo_fail();
+    };
+    let x6 = x5.url;
+    if !go_bytes_equal(go_net_url_url_string(&x6), __go_net_url_demo_lit_4()) {
+        return __go_net_url_demo_fail();
+    };
+    if !go_bytes_equal(x6.scheme, __go_net_url_demo_lit_1()) {
+        return __go_net_url_demo_fail();
+    };
+    if !go_bytes_equal(x6.path, __go_net_url_demo_lit_5()) {
+        return __go_net_url_demo_fail();
+    };
+    let x7 = go_net_url_parse(__go_net_url_demo_lit_6());
+    if x7.err != go_errors_nil() {
+        return __go_net_url_demo_fail();
+    };
+    let x8 = x7.url;
+    if !go_bytes_equal(go_net_url_url_string(&x8), __go_net_url_demo_lit_6()) {
+        return __go_net_url_demo_fail();
+    };
+    if !go_bytes_equal(x8.scheme, __go_net_url_demo_lit_1()) {
+        return __go_net_url_demo_fail();
+    };
+    if !go_bytes_equal(x8.path, __go_net_url_demo_lit_5()) {
+        return __go_net_url_demo_fail();
+    };
+    let x9 = go_net_url_parse(__go_net_url_demo_lit_7());
+    if x9.err != go_errors_nil() {
+        return __go_net_url_demo_fail();
+    };
+    let x10 = x9.url;
+    if !go_bytes_equal(go_net_url_url_string(&x10), __go_net_url_demo_lit_7()) {
+        return __go_net_url_demo_fail();
+    };
+    if !go_bytes_equal(x10.scheme, __go_net_url_demo_lit_1()) {
+        return __go_net_url_demo_fail();
+    };
+    if !go_bytes_equal(x10.path, __go_net_url_demo_lit_8()) {
+        return __go_net_url_demo_fail();
+    };
+    let x11 = go_net_url_parse(__go_net_url_demo_lit_9());
+    if x11.err != go_errors_nil() {
+        return __go_net_url_demo_fail();
+    };
+    let x12 = x11.url;
+    if !go_bytes_equal(go_net_url_url_string(&x12), __go_net_url_demo_lit_9()) {
+        return __go_net_url_demo_fail();
+    };
+    if !go_bytes_equal(x12.scheme, __go_net_url_demo_lit_10()) {
+        return __go_net_url_demo_fail();
+    };
+    if !go_bytes_equal(x12.path, __go_net_url_demo_lit_2()) {
+        return __go_net_url_demo_fail();
+    };
+    let x13 = go_net_url_parse(__go_net_url_demo_lit_11());
+    if x13.err != go_errors_nil() {
+        return __go_net_url_demo_fail();
+    };
+    let x14 = x13.url;
+    if !go_bytes_equal(go_net_url_url_string(&x14), __go_net_url_demo_lit_11()) {
+        return __go_net_url_demo_fail();
+    };
+    if !go_bytes_equal(x14.scheme, __go_net_url_demo_lit_1()) {
+        return __go_net_url_demo_fail();
+    };
+    if !go_bytes_equal(x14.path, __go_net_url_demo_lit_5()) {
+        return __go_net_url_demo_fail();
+    };
+    let x15 = go_net_url_parse(__go_net_url_demo_lit_12());
+    if x15.err != go_errors_nil() {
+        return __go_net_url_demo_fail();
+    };
+    let x16 = x15.url;
+    if !go_bytes_equal(go_net_url_url_string(&x16), __go_net_url_demo_lit_2()) {
+        return __go_net_url_demo_fail();
+    };
+    if !go_bytes_equal(x16.scheme, __go_net_url_demo_lit_2()) {
+        return __go_net_url_demo_fail();
+    };
+    if !go_bytes_equal(x16.path, __go_net_url_demo_lit_2()) {
+        return __go_net_url_demo_fail();
+    };
+    let x17 = go_net_url_parse(__go_net_url_demo_lit_13());
+    if x17.err != go_errors_nil() {
+        return __go_net_url_demo_fail();
+    };
+    let x18 = x17.url;
+    if !go_bytes_equal(go_net_url_url_string(&x18), __go_net_url_demo_lit_13()) {
+        return __go_net_url_demo_fail();
+    };
+    if !go_bytes_equal(x18.scheme, __go_net_url_demo_lit_14()) {
+        return __go_net_url_demo_fail();
+    };
+    if !go_bytes_equal(x18.path, __go_net_url_demo_lit_5()) {
+        return __go_net_url_demo_fail();
+    };
+    let x19 = go_net_url_parse(__go_net_url_demo_lit_15());
+    if x19.err != go_errors_nil() {
+        return __go_net_url_demo_fail();
+    };
+    let x20 = x19.url;
+    if !go_bytes_equal(go_net_url_url_string(&x20), __go_net_url_demo_lit_15()) {
+        return __go_net_url_demo_fail();
+    };
+    if !go_bytes_equal(x20.scheme, __go_net_url_demo_lit_1()) {
+        return __go_net_url_demo_fail();
+    };
+    if !go_bytes_equal(x20.path, __go_net_url_demo_lit_5()) {
+        return __go_net_url_demo_fail();
+    };
+    let x21 = go_net_url_parse(__go_net_url_demo_lit_16());
+    if x21.err != go_errors_nil() {
+        return __go_net_url_demo_fail();
+    };
+    let x22 = x21.url;
+    if !go_bytes_equal(go_net_url_url_string(&x22), __go_net_url_demo_lit_16()) {
+        return __go_net_url_demo_fail();
+    };
+    if !go_bytes_equal(x22.scheme, __go_net_url_demo_lit_1()) {
+        return __go_net_url_demo_fail();
+    };
+    if !go_bytes_equal(x22.path, __go_net_url_demo_lit_17()) {
+        return __go_net_url_demo_fail();
+    };
+    let x23 = go_net_url_parse(__go_net_url_demo_lit_18());
+    if x23.err != go_errors_nil() {
+        return __go_net_url_demo_fail();
+    };
+    let x24 = x23.url;
+    if !go_bytes_equal(go_net_url_url_string(&x24), __go_net_url_demo_lit_18()) {
+        return __go_net_url_demo_fail();
+    };
+    if !go_bytes_equal(x24.scheme, __go_net_url_demo_lit_19()) {
+        return __go_net_url_demo_fail();
+    };
+    if !go_bytes_equal(x24.path, __go_net_url_demo_lit_2()) {
+        return __go_net_url_demo_fail();
+    };
+    return GosNetUrlDemoResult { n: 48, s: Vec::new(), err: go_errors_nil() };
+}
+
+fn go_net_url_demo_parse_errors() -> GosNetUrlDemoResult {
+    let x1 = go_net_url_parse(__go_net_url_demo_lit_20());
+    if go_errors_target_id(x1.err) != 900442 {
+        return __go_net_url_demo_fail();
+    };
+    let x2 = go_net_url_parse(__go_net_url_demo_lit_21());
+    if go_errors_target_id(x2.err) != 900442 {
+        return __go_net_url_demo_fail();
+    };
+    let x3 = go_net_url_parse(__go_net_url_demo_lit_22());
+    if go_errors_target_id(x3.err) != 900442 {
+        return __go_net_url_demo_fail();
+    };
+    let x4 = go_net_url_parse(__go_net_url_demo_lit_23());
+    if go_errors_target_id(x4.err) != 900442 {
+        return __go_net_url_demo_fail();
+    };
+    let x5 = go_net_url_parse(__go_net_url_demo_lit_24());
+    if go_errors_target_id(x5.err) != 900442 {
+        return __go_net_url_demo_fail();
+    };
+    let x6 = go_net_url_parse(__go_net_url_demo_lit_25());
+    if go_errors_target_id(x6.err) != 900441 {
+        return __go_net_url_demo_fail();
+    };
+    let x7 = go_net_url_parse(__go_net_url_demo_lit_26());
+    if go_errors_target_id(x7.err) != 900441 {
+        return __go_net_url_demo_fail();
+    };
+    let x8 = go_net_url_parse(__go_net_url_demo_lit_27());
+    if go_errors_target_id(x8.err) != 900442 {
+        return __go_net_url_demo_fail();
+    };
+    let x9 = go_net_url_parse(__go_net_url_demo_lit_28());
+    if go_errors_target_id(x9.err) != 900442 {
+        return __go_net_url_demo_fail();
+    };
+    let x10 = go_net_url_parse(__go_net_url_demo_lit_29());
+    if go_errors_target_id(x10.err) != 900446 {
+        return __go_net_url_demo_fail();
+    };
+    let x11 = go_net_url_parse(__go_net_url_demo_lit_30());
+    if go_errors_target_id(x11.err) != 900446 {
+        return __go_net_url_demo_fail();
+    };
+    let x12 = go_net_url_parse(__go_net_url_demo_lit_31());
+    if go_errors_target_id(x12.err) != 900446 {
+        return __go_net_url_demo_fail();
+    };
+    let x13 = go_net_url_parse(__go_net_url_demo_lit_32());
+    if go_errors_target_id(x13.err) != 900442 {
+        return __go_net_url_demo_fail();
+    };
+    let x14 = go_net_url_parse(__go_net_url_demo_lit_33());
+    if go_errors_target_id(x14.err) != 900442 {
+        return __go_net_url_demo_fail();
+    };
+    let x15 = go_net_url_parse(__go_net_url_demo_lit_34());
+    if go_errors_target_id(x15.err) != 900446 {
+        return __go_net_url_demo_fail();
+    };
+    let x16 = go_net_url_parse(__go_net_url_demo_lit_35());
+    if go_errors_target_id(x16.err) != 900446 {
+        return __go_net_url_demo_fail();
+    };
+    let x17 = go_net_url_parse_request_uri(__go_net_url_demo_lit_36());
+    if go_errors_target_id(x17.err) != 900447 {
+        return __go_net_url_demo_fail();
+    };
+    let x18 = go_net_url_parse_request_uri(__go_net_url_demo_lit_37());
+    if go_errors_target_id(x18.err) != 900447 {
+        return __go_net_url_demo_fail();
+    };
+    let x19 = go_net_url_parse_request_uri(__go_net_url_demo_lit_29());
+    if go_errors_target_id(x19.err) != 900447 {
+        return __go_net_url_demo_fail();
+    };
+    let x20 = go_net_url_parse_request_uri(__go_net_url_demo_lit_38());
+    if go_errors_target_id(x20.err) != 900441 {
+        return __go_net_url_demo_fail();
+    };
+    return GosNetUrlDemoResult { n: 20, s: Vec::new(), err: go_errors_nil() };
+}
+
+fn go_net_url_demo_escape() -> GosNetUrlDemoResult {
+    if !go_bytes_equal(go_net_url_query_escape(__go_net_url_demo_lit_2()), __go_net_url_demo_lit_2()) {
+        return __go_net_url_demo_fail();
+    };
+    if !go_bytes_equal(go_net_url_query_escape(__go_net_url_demo_lit_39()), __go_net_url_demo_lit_39()) {
+        return __go_net_url_demo_fail();
+    };
+    if !go_bytes_equal(go_net_url_query_escape(__go_net_url_demo_lit_40()), __go_net_url_demo_lit_41()) {
+        return __go_net_url_demo_fail();
+    };
+    if !go_bytes_equal(go_net_url_query_escape(__go_net_url_demo_lit_42()), __go_net_url_demo_lit_43()) {
+        return __go_net_url_demo_fail();
+    };
+    if !go_bytes_equal(go_net_url_query_escape(__go_net_url_demo_lit_44()), __go_net_url_demo_lit_45()) {
+        return __go_net_url_demo_fail();
+    };
+    if !go_bytes_equal(go_net_url_query_escape(__go_net_url_demo_lit_40()), __go_net_url_demo_lit_41()) {
+        return __go_net_url_demo_fail();
+    };
+    if !go_bytes_equal(go_net_url_query_escape(__go_net_url_demo_lit_46()), __go_net_url_demo_lit_47()) {
+        return __go_net_url_demo_fail();
+    };
+    if !go_bytes_equal(go_net_url_query_escape(__go_net_url_demo_lit_48()), __go_net_url_demo_lit_49()) {
+        return __go_net_url_demo_fail();
+    };
+    if !go_bytes_equal(go_net_url_path_escape(__go_net_url_demo_lit_2()), __go_net_url_demo_lit_2()) {
+        return __go_net_url_demo_fail();
+    };
+    if !go_bytes_equal(go_net_url_path_escape(__go_net_url_demo_lit_39()), __go_net_url_demo_lit_39()) {
+        return __go_net_url_demo_fail();
+    };
+    if !go_bytes_equal(go_net_url_path_escape(__go_net_url_demo_lit_50()), __go_net_url_demo_lit_50()) {
+        return __go_net_url_demo_fail();
+    };
+    if !go_bytes_equal(go_net_url_path_escape(__go_net_url_demo_lit_51()), __go_net_url_demo_lit_52()) {
+        return __go_net_url_demo_fail();
+    };
+    if !go_bytes_equal(go_net_url_path_escape(__go_net_url_demo_lit_40()), __go_net_url_demo_lit_53()) {
+        return __go_net_url_demo_fail();
+    };
+    if !go_bytes_equal(go_net_url_path_escape(__go_net_url_demo_lit_42()), __go_net_url_demo_lit_43()) {
+        return __go_net_url_demo_fail();
+    };
+    if !go_bytes_equal(go_net_url_path_escape(__go_net_url_demo_lit_44()), __go_net_url_demo_lit_54()) {
+        return __go_net_url_demo_fail();
+    };
+    if !go_bytes_equal(go_net_url_path_escape(__go_net_url_demo_lit_40()), __go_net_url_demo_lit_53()) {
+        return __go_net_url_demo_fail();
+    };
+    let x1 = go_net_url_query_unescape(__go_net_url_demo_lit_2());
+    if x1.err != go_errors_nil() {
+        return __go_net_url_demo_fail();
+    };
+    if !go_bytes_equal(x1.value, __go_net_url_demo_lit_2()) {
+        return __go_net_url_demo_fail();
+    };
+    let x2 = go_net_url_query_unescape(__go_net_url_demo_lit_39());
+    if x2.err != go_errors_nil() {
+        return __go_net_url_demo_fail();
+    };
+    if !go_bytes_equal(x2.value, __go_net_url_demo_lit_39()) {
+        return __go_net_url_demo_fail();
+    };
+    let x3 = go_net_url_query_unescape(__go_net_url_demo_lit_55());
+    if x3.err != go_errors_nil() {
+        return __go_net_url_demo_fail();
+    };
+    if !go_bytes_equal(x3.value, __go_net_url_demo_lit_56()) {
+        return __go_net_url_demo_fail();
+    };
+    let x4 = go_net_url_query_unescape(__go_net_url_demo_lit_57());
+    if x4.err != go_errors_nil() {
+        return __go_net_url_demo_fail();
+    };
+    if !go_bytes_equal(x4.value, __go_net_url_demo_lit_58()) {
+        return __go_net_url_demo_fail();
+    };
+    let x5 = go_net_url_query_unescape(__go_net_url_demo_lit_59());
+    if x5.err != go_errors_nil() {
+        return __go_net_url_demo_fail();
+    };
+    if !go_bytes_equal(x5.value, __go_net_url_demo_lit_60()) {
+        return __go_net_url_demo_fail();
+    };
+    let x6 = go_net_url_query_unescape(__go_net_url_demo_lit_61());
+    if x6.err != go_errors_nil() {
+        return __go_net_url_demo_fail();
+    };
+    if !go_bytes_equal(x6.value, __go_net_url_demo_lit_62()) {
+        return __go_net_url_demo_fail();
+    };
+    let x7 = go_net_url_path_unescape(__go_net_url_demo_lit_2());
+    if x7.err != go_errors_nil() {
+        return __go_net_url_demo_fail();
+    };
+    if !go_bytes_equal(x7.value, __go_net_url_demo_lit_2()) {
+        return __go_net_url_demo_fail();
+    };
+    let x8 = go_net_url_path_unescape(__go_net_url_demo_lit_39());
+    if x8.err != go_errors_nil() {
+        return __go_net_url_demo_fail();
+    };
+    if !go_bytes_equal(x8.value, __go_net_url_demo_lit_39()) {
+        return __go_net_url_demo_fail();
+    };
+    let x9 = go_net_url_path_unescape(__go_net_url_demo_lit_55());
+    if x9.err != go_errors_nil() {
+        return __go_net_url_demo_fail();
+    };
+    if !go_bytes_equal(x9.value, __go_net_url_demo_lit_56()) {
+        return __go_net_url_demo_fail();
+    };
+    let x10 = go_net_url_path_unescape(__go_net_url_demo_lit_57());
+    if x10.err != go_errors_nil() {
+        return __go_net_url_demo_fail();
+    };
+    if !go_bytes_equal(x10.value, __go_net_url_demo_lit_58()) {
+        return __go_net_url_demo_fail();
+    };
+    let x11 = go_net_url_path_unescape(__go_net_url_demo_lit_59());
+    if x11.err != go_errors_nil() {
+        return __go_net_url_demo_fail();
+    };
+    if !go_bytes_equal(x11.value, __go_net_url_demo_lit_60()) {
+        return __go_net_url_demo_fail();
+    };
+    let x12 = go_net_url_path_unescape(__go_net_url_demo_lit_61());
+    if x12.err != go_errors_nil() {
+        return __go_net_url_demo_fail();
+    };
+    if !go_bytes_equal(x12.value, __go_net_url_demo_lit_62()) {
+        return __go_net_url_demo_fail();
+    };
+    return GosNetUrlDemoResult { n: 40, s: Vec::new(), err: go_errors_nil() };
+}
+
+fn go_net_url_demo_query_values() -> GosNetUrlDemoResult {
+    let x1 = go_net_url_parse_query(__go_net_url_demo_lit_63());
+    let x2 = x1.values;
+    if !go_bytes_equal(go_net_url_values_get(&x2, __go_net_url_demo_lit_14()), __go_net_url_demo_lit_64()) {
+        return __go_net_url_demo_fail();
+    };
+    let x3 = go_net_url_parse_query(__go_net_url_demo_lit_65());
+    let x4 = x3.values;
+    if !go_bytes_equal(go_net_url_values_get(&x4, __go_net_url_demo_lit_66()), __go_net_url_demo_lit_2()) {
+        return __go_net_url_demo_fail();
+    };
+    let x5 = go_net_url_parse_query(__go_net_url_demo_lit_2());
+    let x6 = x5.values;
+    if !go_bytes_equal(go_net_url_values_get(&x6, __go_net_url_demo_lit_14()), __go_net_url_demo_lit_2()) {
+        return __go_net_url_demo_fail();
+    };
+    let x7 = go_net_url_parse_query(__go_net_url_demo_lit_67());
+    let x8 = x7.values;
+    if !go_bytes_equal(go_net_url_values_get(&x8, __go_net_url_demo_lit_14()), __go_net_url_demo_lit_2()) {
+        return __go_net_url_demo_fail();
+    };
+    let x9 = go_net_url_parse_query(__go_net_url_demo_lit_68());
+    let x10 = x9.values;
+    if !go_bytes_equal(go_net_url_values_get(&x10, __go_net_url_demo_lit_14()), __go_net_url_demo_lit_64()) {
+        return __go_net_url_demo_fail();
+    };
+    let x11 = go_net_url_parse_query(__go_net_url_demo_lit_63());
+    let x12 = x11.values;
+    if !go_net_url_values_has(&x12, __go_net_url_demo_lit_14()) {
+        return __go_net_url_demo_fail();
+    };
+    let x13 = go_net_url_parse_query(__go_net_url_demo_lit_65());
+    let x14 = x13.values;
+    if go_net_url_values_has(&x14, __go_net_url_demo_lit_66()) {
+        return __go_net_url_demo_fail();
+    };
+    let x15 = go_net_url_parse_query(__go_net_url_demo_lit_2());
+    let x16 = x15.values;
+    if go_net_url_values_has(&x16, __go_net_url_demo_lit_14()) {
+        return __go_net_url_demo_fail();
+    };
+    let x17 = go_net_url_parse_query(__go_net_url_demo_lit_67());
+    let x18 = x17.values;
+    if !go_net_url_values_has(&x18, __go_net_url_demo_lit_14()) {
+        return __go_net_url_demo_fail();
+    };
+    let x19 = go_net_url_parse_query(__go_net_url_demo_lit_68());
+    let x20 = x19.values;
+    if !go_net_url_values_has(&x20, __go_net_url_demo_lit_14()) {
+        return __go_net_url_demo_fail();
+    };
+    let x21 = go_net_url_parse_query(__go_net_url_demo_lit_63());
+    let x22 = x21.values;
+    go_net_url_values_set(&x22, __go_net_url_demo_lit_14(), __go_net_url_demo_lit_69());
+    if !go_bytes_equal(go_net_url_values_encode(&x22), __go_net_url_demo_lit_70()) {
+        return __go_net_url_demo_fail();
+    };
+    let x23 = go_net_url_parse_query(__go_net_url_demo_lit_65());
+    let x24 = x23.values;
+    go_net_url_values_set(&x24, __go_net_url_demo_lit_66(), __go_net_url_demo_lit_69());
+    if !go_bytes_equal(go_net_url_values_encode(&x24), __go_net_url_demo_lit_71()) {
+        return __go_net_url_demo_fail();
+    };
+    let x25 = go_net_url_parse_query(__go_net_url_demo_lit_2());
+    let x26 = x25.values;
+    go_net_url_values_set(&x26, __go_net_url_demo_lit_14(), __go_net_url_demo_lit_69());
+    if !go_bytes_equal(go_net_url_values_encode(&x26), __go_net_url_demo_lit_72()) {
+        return __go_net_url_demo_fail();
+    };
+    let x27 = go_net_url_parse_query(__go_net_url_demo_lit_67());
+    let x28 = x27.values;
+    go_net_url_values_set(&x28, __go_net_url_demo_lit_14(), __go_net_url_demo_lit_69());
+    if !go_bytes_equal(go_net_url_values_encode(&x28), __go_net_url_demo_lit_72()) {
+        return __go_net_url_demo_fail();
+    };
+    let x29 = go_net_url_parse_query(__go_net_url_demo_lit_68());
+    let x30 = x29.values;
+    go_net_url_values_set(&x30, __go_net_url_demo_lit_14(), __go_net_url_demo_lit_69());
+    if !go_bytes_equal(go_net_url_values_encode(&x30), __go_net_url_demo_lit_72()) {
+        return __go_net_url_demo_fail();
+    };
+    let x31 = go_net_url_parse_query(__go_net_url_demo_lit_63());
+    let x32 = x31.values;
+    go_net_url_values_add(&x32, __go_net_url_demo_lit_14(), __go_net_url_demo_lit_69());
+    if !go_bytes_equal(go_net_url_values_encode(&x32), __go_net_url_demo_lit_73()) {
+        return __go_net_url_demo_fail();
+    };
+    let x33 = go_net_url_parse_query(__go_net_url_demo_lit_65());
+    let x34 = x33.values;
+    go_net_url_values_add(&x34, __go_net_url_demo_lit_66(), __go_net_url_demo_lit_69());
+    if !go_bytes_equal(go_net_url_values_encode(&x34), __go_net_url_demo_lit_71()) {
+        return __go_net_url_demo_fail();
+    };
+    let x35 = go_net_url_parse_query(__go_net_url_demo_lit_2());
+    let x36 = x35.values;
+    go_net_url_values_add(&x36, __go_net_url_demo_lit_14(), __go_net_url_demo_lit_69());
+    if !go_bytes_equal(go_net_url_values_encode(&x36), __go_net_url_demo_lit_72()) {
+        return __go_net_url_demo_fail();
+    };
+    let x37 = go_net_url_parse_query(__go_net_url_demo_lit_67());
+    let x38 = x37.values;
+    go_net_url_values_add(&x38, __go_net_url_demo_lit_14(), __go_net_url_demo_lit_69());
+    if !go_bytes_equal(go_net_url_values_encode(&x38), __go_net_url_demo_lit_74()) {
+        return __go_net_url_demo_fail();
+    };
+    let x39 = go_net_url_parse_query(__go_net_url_demo_lit_68());
+    let x40 = x39.values;
+    go_net_url_values_add(&x40, __go_net_url_demo_lit_14(), __go_net_url_demo_lit_69());
+    if !go_bytes_equal(go_net_url_values_encode(&x40), __go_net_url_demo_lit_75()) {
+        return __go_net_url_demo_fail();
+    };
+    let x41 = go_net_url_parse_query(__go_net_url_demo_lit_63());
+    let x42 = x41.values;
+    go_net_url_values_del(&x42, __go_net_url_demo_lit_14());
+    if !go_bytes_equal(go_net_url_values_encode(&x42), __go_net_url_demo_lit_76()) {
+        return __go_net_url_demo_fail();
+    };
+    let x43 = go_net_url_parse_query(__go_net_url_demo_lit_65());
+    let x44 = x43.values;
+    go_net_url_values_del(&x44, __go_net_url_demo_lit_66());
+    if !go_bytes_equal(go_net_url_values_encode(&x44), __go_net_url_demo_lit_77()) {
+        return __go_net_url_demo_fail();
+    };
+    let x45 = go_net_url_parse_query(__go_net_url_demo_lit_2());
+    let x46 = x45.values;
+    go_net_url_values_del(&x46, __go_net_url_demo_lit_14());
+    if !go_bytes_equal(go_net_url_values_encode(&x46), __go_net_url_demo_lit_2()) {
+        return __go_net_url_demo_fail();
+    };
+    let x47 = go_net_url_parse_query(__go_net_url_demo_lit_67());
+    let x48 = x47.values;
+    go_net_url_values_del(&x48, __go_net_url_demo_lit_14());
+    if !go_bytes_equal(go_net_url_values_encode(&x48), __go_net_url_demo_lit_2()) {
+        return __go_net_url_demo_fail();
+    };
+    let x49 = go_net_url_parse_query(__go_net_url_demo_lit_68());
+    let x50 = x49.values;
+    go_net_url_values_del(&x50, __go_net_url_demo_lit_14());
+    if !go_bytes_equal(go_net_url_values_encode(&x50), __go_net_url_demo_lit_2()) {
+        return __go_net_url_demo_fail();
+    };
+    let x51 = go_net_url_parse_query(__go_net_url_demo_lit_63());
+    let x52 = x51.values;
+    let x53 = go_net_url_values_clone(&x52);
+    go_net_url_values_add(&x53, __go_net_url_demo_lit_78(), __go_net_url_demo_lit_64());
+    if !go_bytes_equal(go_net_url_values_encode(&x52), __go_net_url_demo_lit_79()) {
+        return __go_net_url_demo_fail();
+    };
+    if !go_bytes_equal(go_net_url_values_encode(&x53), __go_net_url_demo_lit_80()) {
+        return __go_net_url_demo_fail();
+    };
+    let x54 = go_net_url_parse_query(__go_net_url_demo_lit_65());
+    let x55 = x54.values;
+    let x56 = go_net_url_values_clone(&x55);
+    go_net_url_values_add(&x56, __go_net_url_demo_lit_78(), __go_net_url_demo_lit_64());
+    if !go_bytes_equal(go_net_url_values_encode(&x55), __go_net_url_demo_lit_77()) {
+        return __go_net_url_demo_fail();
+    };
+    if !go_bytes_equal(go_net_url_values_encode(&x56), __go_net_url_demo_lit_81()) {
+        return __go_net_url_demo_fail();
+    };
+    let x57 = go_net_url_parse_query(__go_net_url_demo_lit_2());
+    let x58 = x57.values;
+    let x59 = go_net_url_values_clone(&x58);
+    go_net_url_values_add(&x59, __go_net_url_demo_lit_78(), __go_net_url_demo_lit_64());
+    if !go_bytes_equal(go_net_url_values_encode(&x58), __go_net_url_demo_lit_2()) {
+        return __go_net_url_demo_fail();
+    };
+    if !go_bytes_equal(go_net_url_values_encode(&x59), __go_net_url_demo_lit_82()) {
+        return __go_net_url_demo_fail();
+    };
+    let x60 = go_net_url_parse_query(__go_net_url_demo_lit_67());
+    let x61 = x60.values;
+    let x62 = go_net_url_values_clone(&x61);
+    go_net_url_values_add(&x62, __go_net_url_demo_lit_78(), __go_net_url_demo_lit_64());
+    if !go_bytes_equal(go_net_url_values_encode(&x61), __go_net_url_demo_lit_67()) {
+        return __go_net_url_demo_fail();
+    };
+    if !go_bytes_equal(go_net_url_values_encode(&x62), __go_net_url_demo_lit_83()) {
+        return __go_net_url_demo_fail();
+    };
+    let x63 = go_net_url_parse_query(__go_net_url_demo_lit_68());
+    let x64 = x63.values;
+    let x65 = go_net_url_values_clone(&x64);
+    go_net_url_values_add(&x65, __go_net_url_demo_lit_78(), __go_net_url_demo_lit_64());
+    if !go_bytes_equal(go_net_url_values_encode(&x64), __go_net_url_demo_lit_68()) {
+        return __go_net_url_demo_fail();
+    };
+    if !go_bytes_equal(go_net_url_values_encode(&x65), __go_net_url_demo_lit_84()) {
+        return __go_net_url_demo_fail();
+    };
+    return GosNetUrlDemoResult { n: 35, s: Vec::new(), err: go_errors_nil() };
+}
+
+fn go_net_url_demo_resolve_join() -> GosNetUrlDemoResult {
+    let x1 = go_net_url_parse(__go_net_url_demo_lit_85());
+    if x1.err != go_errors_nil() {
+        return __go_net_url_demo_fail();
+    };
+    let x3 = x1.url;
+    let x2 = go_net_url_parse(__go_net_url_demo_lit_86());
+    if x2.err != go_errors_nil() {
+        return __go_net_url_demo_fail();
+    };
+    let x4 = x2.url;
+    let x5 = go_net_url_resolve_reference(&x3, &x4);
+    if !go_bytes_equal(go_net_url_url_string(&x5), __go_net_url_demo_lit_86()) {
+        return __go_net_url_demo_fail();
+    };
+    let x6 = go_net_url_parse(__go_net_url_demo_lit_87());
+    if x6.err != go_errors_nil() {
+        return __go_net_url_demo_fail();
+    };
+    let x8 = x6.url;
+    let x7 = go_net_url_parse(__go_net_url_demo_lit_88());
+    if x7.err != go_errors_nil() {
+        return __go_net_url_demo_fail();
+    };
+    let x9 = x7.url;
+    let x10 = go_net_url_resolve_reference(&x8, &x9);
+    if !go_bytes_equal(go_net_url_url_string(&x10), __go_net_url_demo_lit_88()) {
+        return __go_net_url_demo_fail();
+    };
+    let x11 = go_net_url_parse(__go_net_url_demo_lit_87());
+    if x11.err != go_errors_nil() {
+        return __go_net_url_demo_fail();
+    };
+    let x13 = x11.url;
+    let x12 = go_net_url_parse(__go_net_url_demo_lit_89());
+    if x12.err != go_errors_nil() {
+        return __go_net_url_demo_fail();
+    };
+    let x14 = x12.url;
+    let x15 = go_net_url_resolve_reference(&x13, &x14);
+    if !go_bytes_equal(go_net_url_url_string(&x15), __go_net_url_demo_lit_89()) {
+        return __go_net_url_demo_fail();
+    };
+    let x16 = go_net_url_parse(__go_net_url_demo_lit_90());
+    if x16.err != go_errors_nil() {
+        return __go_net_url_demo_fail();
+    };
+    let x18 = x16.url;
+    let x17 = go_net_url_parse(__go_net_url_demo_lit_91());
+    if x17.err != go_errors_nil() {
+        return __go_net_url_demo_fail();
+    };
+    let x19 = x17.url;
+    let x20 = go_net_url_resolve_reference(&x18, &x19);
+    if !go_bytes_equal(go_net_url_url_string(&x20), __go_net_url_demo_lit_91()) {
+        return __go_net_url_demo_fail();
+    };
+    let x21 = go_net_url_parse(__go_net_url_demo_lit_90());
+    if x21.err != go_errors_nil() {
+        return __go_net_url_demo_fail();
+    };
+    let x23 = x21.url;
+    let x22 = go_net_url_parse(__go_net_url_demo_lit_92());
+    if x22.err != go_errors_nil() {
+        return __go_net_url_demo_fail();
+    };
+    let x24 = x22.url;
+    let x25 = go_net_url_resolve_reference(&x23, &x24);
+    if !go_bytes_equal(go_net_url_url_string(&x25), __go_net_url_demo_lit_93()) {
+        return __go_net_url_demo_fail();
+    };
+    let x26 = go_net_url_parse(__go_net_url_demo_lit_94());
+    if x26.err != go_errors_nil() {
+        return __go_net_url_demo_fail();
+    };
+    let x28 = x26.url;
+    let x27 = go_net_url_parse(__go_net_url_demo_lit_92());
+    if x27.err != go_errors_nil() {
+        return __go_net_url_demo_fail();
+    };
+    let x29 = x27.url;
+    let x30 = go_net_url_resolve_reference(&x28, &x29);
+    if !go_bytes_equal(go_net_url_url_string(&x30), __go_net_url_demo_lit_93()) {
+        return __go_net_url_demo_fail();
+    };
+    let x31 = go_net_url_parse(__go_net_url_demo_lit_95());
+    if x31.err != go_errors_nil() {
+        return __go_net_url_demo_fail();
+    };
+    let x33 = x31.url;
+    let x32 = go_net_url_parse(__go_net_url_demo_lit_96());
+    if x32.err != go_errors_nil() {
+        return __go_net_url_demo_fail();
+    };
+    let x34 = x32.url;
+    let x35 = go_net_url_resolve_reference(&x33, &x34);
+    if !go_bytes_equal(go_net_url_url_string(&x35), __go_net_url_demo_lit_97()) {
+        return __go_net_url_demo_fail();
+    };
+    let x36 = go_net_url_parse(__go_net_url_demo_lit_95());
+    if x36.err != go_errors_nil() {
+        return __go_net_url_demo_fail();
+    };
+    let x38 = x36.url;
+    let x37 = go_net_url_parse(__go_net_url_demo_lit_98());
+    if x37.err != go_errors_nil() {
+        return __go_net_url_demo_fail();
+    };
+    let x39 = x37.url;
+    let x40 = go_net_url_resolve_reference(&x38, &x39);
+    if !go_bytes_equal(go_net_url_url_string(&x40), __go_net_url_demo_lit_99()) {
+        return __go_net_url_demo_fail();
+    };
+    let x41_elems: Vec<Vec<u8>> = Vec::new();
+    x41_elems.push(__go_net_url_demo_lit_100());
+    let x41 = go_net_url_join_path(__go_net_url_demo_lit_101(), x41_elems);
+    if x41.err != go_errors_nil() {
+        return __go_net_url_demo_fail();
+    };
+    if !go_bytes_equal(x41.value, __go_net_url_demo_lit_102()) {
+        return __go_net_url_demo_fail();
+    };
+    let x42_elems: Vec<Vec<u8>> = Vec::new();
+    x42_elems.push(__go_net_url_demo_lit_103());
+    let x42 = go_net_url_join_path(__go_net_url_demo_lit_104(), x42_elems);
+    if x42.err != go_errors_nil() {
+        return __go_net_url_demo_fail();
+    };
+    if !go_bytes_equal(x42.value, __go_net_url_demo_lit_102()) {
+        return __go_net_url_demo_fail();
+    };
+    let x43_elems: Vec<Vec<u8>> = Vec::new();
+    x43_elems.push(__go_net_url_demo_lit_105());
+    let x43 = go_net_url_join_path(__go_net_url_demo_lit_106(), x43_elems);
+    if x43.err != go_errors_nil() {
+        return __go_net_url_demo_fail();
+    };
+    if !go_bytes_equal(x43.value, __go_net_url_demo_lit_102()) {
+        return __go_net_url_demo_fail();
+    };
+    let x44_elems: Vec<Vec<u8>> = Vec::new();
+    x44_elems.push(__go_net_url_demo_lit_105());
+    x44_elems.push(__go_net_url_demo_lit_107());
+    x44_elems.push(__go_net_url_demo_lit_103());
+    let x44 = go_net_url_join_path(__go_net_url_demo_lit_101(), x44_elems);
+    if x44.err != go_errors_nil() {
+        return __go_net_url_demo_fail();
+    };
+    if !go_bytes_equal(x44.value, __go_net_url_demo_lit_102()) {
+        return __go_net_url_demo_fail();
+    };
+    let x45_elems: Vec<Vec<u8>> = Vec::new();
+    x45_elems.push(__go_net_url_demo_lit_108());
+    let x45 = go_net_url_join_path(__go_net_url_demo_lit_109(), x45_elems);
+    if x45.err != go_errors_nil() {
+        return __go_net_url_demo_fail();
+    };
+    if !go_bytes_equal(x45.value, __go_net_url_demo_lit_110()) {
+        return __go_net_url_demo_fail();
+    };
+    let x46 = go_net_url_parse(__go_net_url_demo_lit_101());
+    if x46.err != go_errors_nil() {
+        return __go_net_url_demo_fail();
+    };
+    let x47 = x46.url;
+    let x46_elems: Vec<Vec<u8>> = Vec::new();
+    x46_elems.push(__go_net_url_demo_lit_100());
+    let x46_res = go_net_url_url_join_path(x47, x46_elems);
+    if !go_bytes_equal(go_net_url_url_string(&x46_res), __go_net_url_demo_lit_102()) {
+        return __go_net_url_demo_fail();
+    };
+    let x48 = go_net_url_parse(__go_net_url_demo_lit_104());
+    if x48.err != go_errors_nil() {
+        return __go_net_url_demo_fail();
+    };
+    let x49 = x48.url;
+    let x48_elems: Vec<Vec<u8>> = Vec::new();
+    x48_elems.push(__go_net_url_demo_lit_103());
+    let x48_res = go_net_url_url_join_path(x49, x48_elems);
+    if !go_bytes_equal(go_net_url_url_string(&x48_res), __go_net_url_demo_lit_102()) {
+        return __go_net_url_demo_fail();
+    };
+    let x50 = go_net_url_parse(__go_net_url_demo_lit_106());
+    if x50.err != go_errors_nil() {
+        return __go_net_url_demo_fail();
+    };
+    let x51 = x50.url;
+    let x50_elems: Vec<Vec<u8>> = Vec::new();
+    x50_elems.push(__go_net_url_demo_lit_105());
+    let x50_res = go_net_url_url_join_path(x51, x50_elems);
+    if !go_bytes_equal(go_net_url_url_string(&x50_res), __go_net_url_demo_lit_102()) {
+        return __go_net_url_demo_fail();
+    };
+    let x52 = GosNetUrl { scheme: Vec::new(), opaque: Vec::new(), username: Vec::new(), password: Vec::new(), password_set: false, user_set: false, host: __go_net_url_demo_lit_111(), path: Vec::new(), raw_path: Vec::new(), raw_query: Vec::new(), fragment: Vec::new(), raw_fragment: Vec::new(), force_query: false, omit_host: false };
+    if !go_bytes_equal(go_net_url_hostname(&x52), __go_net_url_demo_lit_112()) {
+        return __go_net_url_demo_fail();
+    };
+    if !go_bytes_equal(go_net_url_port(&x52), __go_net_url_demo_lit_113()) {
+        return __go_net_url_demo_fail();
+    };
+    let x53 = GosNetUrl { scheme: Vec::new(), opaque: Vec::new(), username: Vec::new(), password: Vec::new(), password_set: false, user_set: false, host: __go_net_url_demo_lit_112(), path: Vec::new(), raw_path: Vec::new(), raw_query: Vec::new(), fragment: Vec::new(), raw_fragment: Vec::new(), force_query: false, omit_host: false };
+    if !go_bytes_equal(go_net_url_hostname(&x53), __go_net_url_demo_lit_112()) {
+        return __go_net_url_demo_fail();
+    };
+    if !go_bytes_equal(go_net_url_port(&x53), __go_net_url_demo_lit_2()) {
+        return __go_net_url_demo_fail();
+    };
+    let x54 = GosNetUrl { scheme: Vec::new(), opaque: Vec::new(), username: Vec::new(), password: Vec::new(), password_set: false, user_set: false, host: __go_net_url_demo_lit_114(), path: Vec::new(), raw_path: Vec::new(), raw_query: Vec::new(), fragment: Vec::new(), raw_fragment: Vec::new(), force_query: false, omit_host: false };
+    if !go_bytes_equal(go_net_url_hostname(&x54), __go_net_url_demo_lit_112()) {
+        return __go_net_url_demo_fail();
+    };
+    if !go_bytes_equal(go_net_url_port(&x54), __go_net_url_demo_lit_2()) {
+        return __go_net_url_demo_fail();
+    };
+    let x55 = GosNetUrl { scheme: Vec::new(), opaque: Vec::new(), username: Vec::new(), password: Vec::new(), password_set: false, user_set: false, host: __go_net_url_demo_lit_115(), path: Vec::new(), raw_path: Vec::new(), raw_query: Vec::new(), fragment: Vec::new(), raw_fragment: Vec::new(), force_query: false, omit_host: false };
+    if !go_bytes_equal(go_net_url_hostname(&x55), __go_net_url_demo_lit_115()) {
+        return __go_net_url_demo_fail();
+    };
+    if !go_bytes_equal(go_net_url_port(&x55), __go_net_url_demo_lit_2()) {
+        return __go_net_url_demo_fail();
+    };
+    let x56 = GosNetUrl { scheme: Vec::new(), opaque: Vec::new(), username: Vec::new(), password: Vec::new(), password_set: false, user_set: false, host: __go_net_url_demo_lit_116(), path: Vec::new(), raw_path: Vec::new(), raw_query: Vec::new(), fragment: Vec::new(), raw_fragment: Vec::new(), force_query: false, omit_host: false };
+    if !go_bytes_equal(go_net_url_hostname(&x56), __go_net_url_demo_lit_116()) {
+        return __go_net_url_demo_fail();
+    };
+    if !go_bytes_equal(go_net_url_port(&x56), __go_net_url_demo_lit_2()) {
+        return __go_net_url_demo_fail();
+    };
+    let x57 = go_net_url_parse(__go_net_url_demo_lit_0());
+    if x57.err != go_errors_nil() {
+        return __go_net_url_demo_fail();
+    };
+    let x58 = x57.url;
+    if !go_bytes_equal(go_net_url_request_uri(&x58), __go_net_url_demo_lit_5()) {
+        return __go_net_url_demo_fail();
+    };
+    if !go_net_url_is_abs(&x58) {
+        return __go_net_url_demo_fail();
+    };
+    let x59 = go_net_url_parse(__go_net_url_demo_lit_117());
+    if x59.err != go_errors_nil() {
+        return __go_net_url_demo_fail();
+    };
+    let x60 = x59.url;
+    if !go_bytes_equal(go_net_url_request_uri(&x60), __go_net_url_demo_lit_5()) {
+        return __go_net_url_demo_fail();
+    };
+    if !go_net_url_is_abs(&x60) {
+        return __go_net_url_demo_fail();
+    };
+    let x61 = go_net_url_parse(__go_net_url_demo_lit_118());
+    if x61.err != go_errors_nil() {
+        return __go_net_url_demo_fail();
+    };
+    let x62 = x61.url;
+    if !go_bytes_equal(go_net_url_request_uri(&x62), __go_net_url_demo_lit_119()) {
+        return __go_net_url_demo_fail();
+    };
+    if !go_net_url_is_abs(&x62) {
+        return __go_net_url_demo_fail();
+    };
+    return GosNetUrlDemoResult { n: 59, s: Vec::new(), err: go_errors_nil() };
+}
+
+fn go_net_url_demo_string_marshal() -> GosNetUrlDemoResult {
+    let x1 = GosNetUrl { scheme: __go_net_url_demo_lit_1(), opaque: __go_net_url_demo_lit_2(), username: __go_net_url_demo_lit_2(), password: __go_net_url_demo_lit_2(), password_set: false, user_set: false, host: __go_net_url_demo_lit_120(), path: __go_net_url_demo_lit_121(), raw_path: __go_net_url_demo_lit_2(), raw_query: __go_net_url_demo_lit_2(), fragment: __go_net_url_demo_lit_2(), raw_fragment: __go_net_url_demo_lit_2(), force_query: false, omit_host: false };
+    if !go_bytes_equal(go_net_url_url_string(&x1), __go_net_url_demo_lit_122()) {
+        return __go_net_url_demo_fail();
+    };
+    let x2 = GosNetUrl { scheme: __go_net_url_demo_lit_2(), opaque: __go_net_url_demo_lit_2(), username: __go_net_url_demo_lit_2(), password: __go_net_url_demo_lit_2(), password_set: false, user_set: false, host: __go_net_url_demo_lit_2(), path: __go_net_url_demo_lit_123(), raw_path: __go_net_url_demo_lit_2(), raw_query: __go_net_url_demo_lit_2(), fragment: __go_net_url_demo_lit_2(), raw_fragment: __go_net_url_demo_lit_2(), force_query: false, omit_host: false };
+    if !go_bytes_equal(go_net_url_url_string(&x2), __go_net_url_demo_lit_124()) {
+        return __go_net_url_demo_fail();
+    };
+    let x3 = GosNetUrl { scheme: __go_net_url_demo_lit_2(), opaque: __go_net_url_demo_lit_2(), username: __go_net_url_demo_lit_2(), password: __go_net_url_demo_lit_2(), password_set: false, user_set: false, host: __go_net_url_demo_lit_2(), path: __go_net_url_demo_lit_125(), raw_path: __go_net_url_demo_lit_2(), raw_query: __go_net_url_demo_lit_2(), fragment: __go_net_url_demo_lit_2(), raw_fragment: __go_net_url_demo_lit_2(), force_query: false, omit_host: false };
+    if !go_bytes_equal(go_net_url_url_string(&x3), __go_net_url_demo_lit_125()) {
+        return __go_net_url_demo_fail();
+    };
+    let x4 = GosNetUrl { scheme: __go_net_url_demo_lit_1(), opaque: __go_net_url_demo_lit_2(), username: __go_net_url_demo_lit_2(), password: __go_net_url_demo_lit_2(), password_set: false, user_set: false, host: __go_net_url_demo_lit_120(), path: __go_net_url_demo_lit_123(), raw_path: __go_net_url_demo_lit_2(), raw_query: __go_net_url_demo_lit_2(), fragment: __go_net_url_demo_lit_2(), raw_fragment: __go_net_url_demo_lit_2(), force_query: false, omit_host: false };
+    if !go_bytes_equal(go_net_url_url_string(&x4), __go_net_url_demo_lit_126()) {
+        return __go_net_url_demo_fail();
+    };
+    let x5 = GosNetUrl { scheme: __go_net_url_demo_lit_1(), opaque: __go_net_url_demo_lit_2(), username: __go_net_url_demo_lit_127(), password: __go_net_url_demo_lit_128(), password_set: true, user_set: true, host: __go_net_url_demo_lit_129(), path: __go_net_url_demo_lit_123(), raw_path: __go_net_url_demo_lit_2(), raw_query: __go_net_url_demo_lit_2(), fragment: __go_net_url_demo_lit_2(), raw_fragment: __go_net_url_demo_lit_2(), force_query: false, omit_host: false };
+    if !go_bytes_equal(go_net_url_url_string(&x5), __go_net_url_demo_lit_130()) {
+        return __go_net_url_demo_fail();
+    };
+    let x6 = GosNetUrl { scheme: __go_net_url_demo_lit_1(), opaque: __go_net_url_demo_lit_2(), username: __go_net_url_demo_lit_2(), password: __go_net_url_demo_lit_2(), password_set: false, user_set: false, host: __go_net_url_demo_lit_120(), path: __go_net_url_demo_lit_121(), raw_path: __go_net_url_demo_lit_2(), raw_query: __go_net_url_demo_lit_2(), fragment: __go_net_url_demo_lit_2(), raw_fragment: __go_net_url_demo_lit_2(), force_query: false, omit_host: false };
+    if !go_bytes_equal(go_net_url_redacted(&x6), __go_net_url_demo_lit_122()) {
+        return __go_net_url_demo_fail();
+    };
+    let x7 = GosNetUrl { scheme: __go_net_url_demo_lit_2(), opaque: __go_net_url_demo_lit_2(), username: __go_net_url_demo_lit_2(), password: __go_net_url_demo_lit_2(), password_set: false, user_set: false, host: __go_net_url_demo_lit_2(), path: __go_net_url_demo_lit_123(), raw_path: __go_net_url_demo_lit_2(), raw_query: __go_net_url_demo_lit_2(), fragment: __go_net_url_demo_lit_2(), raw_fragment: __go_net_url_demo_lit_2(), force_query: false, omit_host: false };
+    if !go_bytes_equal(go_net_url_redacted(&x7), __go_net_url_demo_lit_124()) {
+        return __go_net_url_demo_fail();
+    };
+    let x8 = GosNetUrl { scheme: __go_net_url_demo_lit_2(), opaque: __go_net_url_demo_lit_2(), username: __go_net_url_demo_lit_2(), password: __go_net_url_demo_lit_2(), password_set: false, user_set: false, host: __go_net_url_demo_lit_2(), path: __go_net_url_demo_lit_125(), raw_path: __go_net_url_demo_lit_2(), raw_query: __go_net_url_demo_lit_2(), fragment: __go_net_url_demo_lit_2(), raw_fragment: __go_net_url_demo_lit_2(), force_query: false, omit_host: false };
+    if !go_bytes_equal(go_net_url_redacted(&x8), __go_net_url_demo_lit_125()) {
+        return __go_net_url_demo_fail();
+    };
+    let x9 = GosNetUrl { scheme: __go_net_url_demo_lit_1(), opaque: __go_net_url_demo_lit_2(), username: __go_net_url_demo_lit_2(), password: __go_net_url_demo_lit_2(), password_set: false, user_set: false, host: __go_net_url_demo_lit_120(), path: __go_net_url_demo_lit_123(), raw_path: __go_net_url_demo_lit_2(), raw_query: __go_net_url_demo_lit_2(), fragment: __go_net_url_demo_lit_2(), raw_fragment: __go_net_url_demo_lit_2(), force_query: false, omit_host: false };
+    if !go_bytes_equal(go_net_url_redacted(&x9), __go_net_url_demo_lit_126()) {
+        return __go_net_url_demo_fail();
+    };
+    let x10 = GosNetUrl { scheme: __go_net_url_demo_lit_1(), opaque: __go_net_url_demo_lit_2(), username: __go_net_url_demo_lit_127(), password: __go_net_url_demo_lit_128(), password_set: true, user_set: true, host: __go_net_url_demo_lit_129(), path: __go_net_url_demo_lit_123(), raw_path: __go_net_url_demo_lit_2(), raw_query: __go_net_url_demo_lit_2(), fragment: __go_net_url_demo_lit_2(), raw_fragment: __go_net_url_demo_lit_2(), force_query: false, omit_host: false };
+    if !go_bytes_equal(go_net_url_redacted(&x10), __go_net_url_demo_lit_131()) {
+        return __go_net_url_demo_fail();
+    };
+    let x11 = GosNetUrl { scheme: __go_net_url_demo_lit_1(), opaque: __go_net_url_demo_lit_2(), username: __go_net_url_demo_lit_127(), password: __go_net_url_demo_lit_2(), password_set: false, user_set: true, host: __go_net_url_demo_lit_129(), path: __go_net_url_demo_lit_123(), raw_path: __go_net_url_demo_lit_2(), raw_query: __go_net_url_demo_lit_2(), fragment: __go_net_url_demo_lit_2(), raw_fragment: __go_net_url_demo_lit_2(), force_query: false, omit_host: false };
+    if !go_bytes_equal(go_net_url_redacted(&x11), __go_net_url_demo_lit_132()) {
+        return __go_net_url_demo_fail();
+    };
+    let x12 = go_net_url_parse(__go_net_url_demo_lit_133());
+    if x12.err != go_errors_nil() {
+        return __go_net_url_demo_fail();
+    };
+    let x13 = x12.url;
+    let x14 = go_net_url_marshal_binary(&x13);
+    if x14.err != go_errors_nil() {
+        return __go_net_url_demo_fail();
+    };
+    if !go_bytes_equal(x14.value, __go_net_url_demo_lit_133()) {
+        return __go_net_url_demo_fail();
+    };
+    let x16 = go_net_url_unmarshal_binary(x14.value);
+    if x16.err != go_errors_nil() {
+        return __go_net_url_demo_fail();
+    };
+    let x15 = x16.url;
+    if !go_bytes_equal(go_net_url_url_string(&x15), __go_net_url_demo_lit_133()) {
+        return __go_net_url_demo_fail();
+    };
+    let x17 = go_net_url_parse(__go_net_url_demo_lit_134());
+    if x17.err != go_errors_nil() {
+        return __go_net_url_demo_fail();
+    };
+    let x18 = x17.url;
+    let x19 = go_net_url_marshal_binary(&x18);
+    if x19.err != go_errors_nil() {
+        return __go_net_url_demo_fail();
+    };
+    if !go_bytes_equal(x19.value, __go_net_url_demo_lit_134()) {
+        return __go_net_url_demo_fail();
+    };
+    let x21 = go_net_url_unmarshal_binary(x19.value);
+    if x21.err != go_errors_nil() {
+        return __go_net_url_demo_fail();
+    };
+    let x20 = x21.url;
+    if !go_bytes_equal(go_net_url_url_string(&x20), __go_net_url_demo_lit_134()) {
+        return __go_net_url_demo_fail();
+    };
+    let x22 = go_net_url_parse(__go_net_url_demo_lit_135());
+    if x22.err != go_errors_nil() {
+        return __go_net_url_demo_fail();
+    };
+    let x23 = x22.url;
+    let x24 = go_net_url_marshal_binary(&x23);
+    if x24.err != go_errors_nil() {
+        return __go_net_url_demo_fail();
+    };
+    if !go_bytes_equal(x24.value, __go_net_url_demo_lit_135()) {
+        return __go_net_url_demo_fail();
+    };
+    let x26 = go_net_url_unmarshal_binary(x24.value);
+    if x26.err != go_errors_nil() {
+        return __go_net_url_demo_fail();
+    };
+    let x25 = x26.url;
+    if !go_bytes_equal(go_net_url_url_string(&x25), __go_net_url_demo_lit_135()) {
+        return __go_net_url_demo_fail();
+    };
+    let x27 = go_net_url_parse(__go_net_url_demo_lit_136());
+    if x27.err != go_errors_nil() {
+        return __go_net_url_demo_fail();
+    };
+    let x28 = x27.url;
+    let x29 = go_net_url_marshal_binary(&x28);
+    if x29.err != go_errors_nil() {
+        return __go_net_url_demo_fail();
+    };
+    if !go_bytes_equal(x29.value, __go_net_url_demo_lit_136()) {
+        return __go_net_url_demo_fail();
+    };
+    let x31 = go_net_url_unmarshal_binary(x29.value);
+    if x31.err != go_errors_nil() {
+        return __go_net_url_demo_fail();
+    };
+    let x30 = x31.url;
+    if !go_bytes_equal(go_net_url_url_string(&x30), __go_net_url_demo_lit_136()) {
+        return __go_net_url_demo_fail();
+    };
+    let x32 = go_net_url_parse(__go_net_url_demo_lit_137());
+    if x32.err != go_errors_nil() {
+        return __go_net_url_demo_fail();
+    };
+    let x33 = x32.url;
+    let x34 = go_net_url_marshal_binary(&x33);
+    if x34.err != go_errors_nil() {
+        return __go_net_url_demo_fail();
+    };
+    if !go_bytes_equal(x34.value, __go_net_url_demo_lit_137()) {
+        return __go_net_url_demo_fail();
+    };
+    let x36 = go_net_url_unmarshal_binary(x34.value);
+    if x36.err != go_errors_nil() {
+        return __go_net_url_demo_fail();
+    };
+    let x35 = x36.url;
+    if !go_bytes_equal(go_net_url_url_string(&x35), __go_net_url_demo_lit_137()) {
+        return __go_net_url_demo_fail();
+    };
+    let x37 = go_net_url_parse(__go_net_url_demo_lit_2());
+    if x37.err != go_errors_nil() {
+        return __go_net_url_demo_fail();
+    };
+    let x38 = x37.url;
+    let x39 = go_net_url_marshal_binary(&x38);
+    if x39.err != go_errors_nil() {
+        return __go_net_url_demo_fail();
+    };
+    if !go_bytes_equal(x39.value, __go_net_url_demo_lit_2()) {
+        return __go_net_url_demo_fail();
+    };
+    let x41 = go_net_url_unmarshal_binary(x39.value);
+    if x41.err != go_errors_nil() {
+        return __go_net_url_demo_fail();
+    };
+    let x40 = x41.url;
+    if !go_bytes_equal(go_net_url_url_string(&x40), __go_net_url_demo_lit_2()) {
+        return __go_net_url_demo_fail();
+    };
+    let x42 = go_net_url_parse(__go_net_url_demo_lit_133());
+    if x42.err != go_errors_nil() {
+        return __go_net_url_demo_fail();
+    };
+    let x43 = x42.url;
+    let x44 = go_net_url_clone(&x43);
+    if !go_bytes_equal(go_net_url_url_string(&x44), __go_net_url_demo_lit_133()) {
+        return __go_net_url_demo_fail();
+    };
+    let x45 = go_net_url_parse(__go_net_url_demo_lit_134());
+    if x45.err != go_errors_nil() {
+        return __go_net_url_demo_fail();
+    };
+    let x46 = x45.url;
+    let x47 = go_net_url_clone(&x46);
+    if !go_bytes_equal(go_net_url_url_string(&x47), __go_net_url_demo_lit_134()) {
+        return __go_net_url_demo_fail();
+    };
+    let x48 = go_net_url_parse(__go_net_url_demo_lit_135());
+    if x48.err != go_errors_nil() {
+        return __go_net_url_demo_fail();
+    };
+    let x49 = x48.url;
+    let x50 = go_net_url_clone(&x49);
+    if !go_bytes_equal(go_net_url_url_string(&x50), __go_net_url_demo_lit_135()) {
+        return __go_net_url_demo_fail();
+    };
+    let x51 = go_net_url_parse(__go_net_url_demo_lit_136());
+    if x51.err != go_errors_nil() {
+        return __go_net_url_demo_fail();
+    };
+    let x52 = x51.url;
+    let x53 = go_net_url_clone(&x52);
+    if !go_bytes_equal(go_net_url_url_string(&x53), __go_net_url_demo_lit_136()) {
+        return __go_net_url_demo_fail();
+    };
+    let x54 = go_net_url_parse(__go_net_url_demo_lit_137());
+    if x54.err != go_errors_nil() {
+        return __go_net_url_demo_fail();
+    };
+    let x55 = x54.url;
+    let x56 = go_net_url_clone(&x55);
+    if !go_bytes_equal(go_net_url_url_string(&x56), __go_net_url_demo_lit_137()) {
+        return __go_net_url_demo_fail();
+    };
+    let x57 = go_net_url_parse(__go_net_url_demo_lit_2());
+    if x57.err != go_errors_nil() {
+        return __go_net_url_demo_fail();
+    };
+    let x58 = x57.url;
+    let x59 = go_net_url_clone(&x58);
+    if !go_bytes_equal(go_net_url_url_string(&x59), __go_net_url_demo_lit_2()) {
+        return __go_net_url_demo_fail();
+    };
+    return GosNetUrlDemoResult { n: 53, s: Vec::new(), err: go_errors_nil() };
+}

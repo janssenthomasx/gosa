@@ -109,6 +109,8 @@ f2660fd9537d9b6f769b3a1415bea1f02a5bd806a509e6e922e9aafa85728049  gostd/MANIFEST
 fb0949304f197f7d1c6bfbbad0cef5359901989c47e537b21cea542bc388bf87  gostd/MANIFEST-math_bits.md
 96b155f98f77c674292f685222263b375dd4ce09aa07e29d2976dd0ec23c89c4  gostd/math_rand_v2.gsa
 a08d7fc145f598a383ab5268543f326fc27cccbff57fa7867712312625715afe  gostd/MANIFEST-math_rand_v2.md
+5c62bd9ed566edfefae081113a9173e4b2a4ede75e4b82a0a49967b903adc121  gostd/net_url.gsa
+2c79cf53218ee73493d9df2e38e8159598396802c87c12d310bf327c235243bb  gostd/MANIFEST-net_url.md
 4616690ab58de4053dfc51b93265e31be7c1035ce845d5bca48289e916c72c8a  gostd/MANIFEST-crypto_md5.md
 258faeaed576543a3a611a28d20b316639e55071bb55711472c9b39209a02890  gostd/MANIFEST-crypto_hpke.md
 04fa46117546374f8d72d0775ed020980082873badc66a656f3b0c21a619c8a8  gostd/MANIFEST-crypto_hmac.md
@@ -208,3 +210,4 @@ Updated 2026-11-30 ~12:55 CST per Muse relay 23214 (unicode/utf16 batch, same te
 Updated 2026-11-30 ~15:4x CST per Muse relay 23214 (math/big batch, same terms as unicode/utf16; standing rule: push directly on completion, no release wait): added the 2 math/big files landing with this batch; the other 125 lines unchanged. Total 127 files. Pushed to gosa main in the same commit as the math/big files.
 Updated 2026-11-30 ~19:0x CST per Muse relay 23214 (math/bits batch, same terms as math/big; standing rule: push directly on completion, no release wait): added the 2 math/bits files landing with this batch; the other 127 lines unchanged. Total 129 files. Pushed to gosa main in the same commit as the math/bits files.
 Updated 2026-11-30 ~19:50 CST per Muse relay 23214 (math/rand/v2 batch, same terms as math/bits; standing rule: push directly on completion, no release wait): added the 2 math/rand/v2 files landing with this batch; the other 129 lines unchanged. Total 131 files. Pushed to gosa main in the same commit as the math/rand/v2 files.
+Updated 2026-11-30 ~21:00 CST per Muse relay 23214 (net/url batch, same terms as math/rand/v2; standing rule: push directly on completion, no release wait): added the 2 net/url files landing with this batch; the other 131 lines unchanged. Total 133 files. Pushed to gosa main in the same commit as the net/url files.
