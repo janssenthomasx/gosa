@@ -111,7 +111,7 @@ f0d516100ef81abfe43e39f1682f64fea1fef6e4d5be4a64ce86a1411f500f39  gostd/MANIFEST
 50fd76cfc65a6142c5c6559d5b0d2919e149c374e0e93ac483d9933d95355621  gostd/MANIFEST-crypto_aes.md
 724d0c7f30b4441c7631bc8563d834c0f43f637a5e3d9a8169e999b37f5995ed  gostd/MANIFEST-crypto.md
 a7081ecdfd684cb6798462ba35639cd2cd312a9468a909e5b92f6bb31d382937  gostd/encoding_json.sla
-c87396cfa65eb99756cc266645850274886841bb4353f0393745afac7fdaa56d  gostd/errors.sla
+fe0e8719ccd0940b9a2560e5d10ae84590c4dc88554ff1b4e10c238157a6ece3  gostd/errors.sla
 8949d15af6141f9fbee6c40b275f9e30bd46790554e1d5b98ee374aaf69aa8e0  gostd/flag.sla
 64637d9cb97538bf4c142fca4290a95d38f3d8c72178922a720147779b8aa356  gostd/fmt.sla
 cdf109ed54bf94971831cb7afd85e60244af3ba68121059c66b0046c298d479b  gostd/fnv.sla
@@ -188,3 +188,4 @@ Updated 2026-11-30 ~04:53 CST per Muse relay 23214 (debug/pe batch, same terms a
 Updated 2026-11-30 ~06:25 CST per Muse relay 23214 (debug/plan9obj batch, same terms as debug/pe; standing rule: push directly on completion, no release wait): added the 2 debug/plan9obj files landing with this batch; the other 113 lines unchanged. Total 115 files. Pushed to gosa main in the same commit as the debug/plan9obj files.
 Updated 2026-11-30 ~07:13 CST per Muse relay 23214 (encoding batch, same terms as debug/plan9obj; standing rule: push directly on completion, no release wait): added the 2 encoding files landing with this batch; the other 115 lines unchanged. Total 117 files. Pushed to gosa main in the same commit as the encoding files.
 Updated 2026-11-30 ~08:20 CST per Muse relay 23214 (path/filepath batch, same terms as encoding; standing rule: push directly on completion, no release wait): added the 2 path/filepath files landing with this batch; the other 117 lines unchanged. Total 119 files. Pushed to gosa main in the same commit as the path/filepath files.
+Updated 2026-11-30 per Muse relay 23678 + vote R1771 (errors.sla fix, return-form __go_err_append, exam2 byte-identical to go run): replaced the errors.sla entry line; the other 118 lines unchanged. Total 119 files. Pushed to gosa main in the same commit as the errors.sla fix.

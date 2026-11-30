@@ -171,28 +171,34 @@ fn go_errors_error_string(e: ptr) -> Vec<u8> {
     let out = Vec::new();
     if len((*__go_err_node(e)).kids) > 0 {
         if (*__go_err_node(e)).msg_wins {
-            __go_err_append(out, (*__go_err_node(e)).msg);
+            out = __go_err_append(out, (*__go_err_node(e)).msg);
             return out;
         };
         let i = 0;
         while i < len((*__go_err_node(e)).kids) {
             if i > 0 { out.push(10u8); };
-            __go_err_append(out, go_errors_error_string((*__go_err_node(e)).kids[i]));
+            out = __go_err_append(out, go_errors_error_string((*__go_err_node(e)).kids[i]));
             i = i + 1;
         }
         return out;
     };
-    __go_err_append(out, (*__go_err_node(e)).msg);
+    out = __go_err_append(out, (*__go_err_node(e)).msg);
     return out;
 }
 
-fn __go_err_append(dst: Vec<u8>, src: Vec<u8>) -> void {
+// Append src onto dst and RETURN the grown Vec. Return-form is
+// mandatory: a Vec passed by value is a (ptr, len, cap) triple, so
+// push inside the callee only grows the callee's copy -- the caller's
+// Vec head is unchanged. Callers must take the result back
+// (`out = __go_err_append(out, ...)`); the by-value form silently
+// dropped every append, so go_errors_error_string returned "".
+fn __go_err_append(dst: Vec<u8>, src: Vec<u8>) -> Vec<u8> {
     let i = 0;
     while i < len(src) {
         dst.push(src[i]);
         i = i + 1;
     }
-    return;
+    return dst;
 }
 
 // errors.Unwrap(err) error: the main-chain cause only.
