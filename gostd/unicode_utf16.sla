@@ -1,0 +1,1103 @@
+// gostd unicode/utf16: the SLA-side model of Go's unicode/utf16
+// package (Go 1.27.2), task 170 wave 2, splice 72, tsgo-closure queue 4
+// (after encoding/binary). The whole package: IsSurrogate, DecodeRune,
+// EncodeRune, RuneLen, Encode, AppendRune, Decode (+ the unexported
+// decode helper, exercised through Decode).
+//
+// SLA type mapping (SLA has no u16/u32 types - values ride as i64 with
+// masking, the encoding/binary precedent): Go rune -> i64, Go uint16 ->
+// i64 (values 0..0xFFFF, masked on construction), []rune / []uint16 ->
+// Vec<i64>. All arithmetic is on non-negative i64 values except the
+// RuneLen -1 sentinel and negative-rune inputs, so i64 >> stays
+// arithmetic-identical to Go's logical shifts here.
+//
+// Precedence findings (caught by the Python model before any .sla was
+// written; both are load-bearing in the corpus too):
+//   - Go's EncodeRune writes `surr1 + (r>>10)&0x3ff` where Go's & binds
+//     TIGHTER than +; the corpus writes 55296 + ((v >> 10) & 1023)
+//     with the inner parens explicit.
+//   - Go's DecodeRune writes `(r1-surr1)<<10 | (r2-surr2) + surrSelf`
+//     where Go's | and + share precedence and associate
+//     left-to-right, i.e. (((r1-surr1)<<10) | (r2-surr2)) + surrSelf;
+//     the corpus writes (((r1 - 55296) * 1024) | (r2 - 56320)) + 65536
+//     fully parenthesised (and * 1024 instead of << 10, identical for
+//     the non-negative (r1 - 55296) in 0..1023).
+//
+// The package is TOTAL: every input maps to a defined output (invalid
+// surrogates and out-of-range runes become U+FFFD); there is no error
+// surface, so no target ids are claimed live and no panic codes are
+// live. Allocations: panics none live, 77644-77647 reserved; target
+// ids none live, 900422+ reserved.
+//
+// The 23243 round-trip rule: Encode->Decode round-trips ARE the
+// executed test (model roundtrip.* keys + Go mimic + demo 6 in the
+// corpus, which asserts decode(encode(s)) == s for every encode case
+// and decode_rune(encode_rune(r)) for every encode_rune case).
+//
+// Append discipline (Muse 23678): Vec<i64> passed BY VALUE to a helper
+// that pushes into it does NOT propagate, so AppendRune takes the vec
+// by value and RETURNS it, and every call site takes it back.
+
+const GO_UNICODE_UTF16_SURR1: i64 = 55296;
+const GO_UNICODE_UTF16_SURR2: i64 = 56320;
+const GO_UNICODE_UTF16_SURR3: i64 = 57344;
+const GO_UNICODE_UTF16_SURR_SELF: i64 = 65536;
+const GO_UNICODE_UTF16_REPLACEMENT_CHAR: i64 = 65533;
+const GO_UNICODE_UTF16_MAX_RUNE: i64 = 1114111;
+
+struct GosUnicodeUtf16RunePair {
+    r1: i64,
+    r2: i64,
+}
+
+struct GosUnicodeUtf16DemoResult {
+    n: i64,
+    s: Vec<i64>,
+    err: *GosError,
+}
+
+// ---------- public API ----------
+
+fn go_unicode_utf16_is_surrogate(r: i64) -> bool {
+    return r >= GO_UNICODE_UTF16_SURR1 && r < GO_UNICODE_UTF16_SURR3;
+}
+
+fn go_unicode_utf16_decode_rune(r1: i64, r2: i64) -> i64 {
+    if r1 >= GO_UNICODE_UTF16_SURR1 {
+        if r1 < GO_UNICODE_UTF16_SURR2 {
+            if r2 >= GO_UNICODE_UTF16_SURR2 {
+                if r2 < GO_UNICODE_UTF16_SURR3 {
+                    return (((r1 - GO_UNICODE_UTF16_SURR1) * 1024) | (r2 - GO_UNICODE_UTF16_SURR2)) + GO_UNICODE_UTF16_SURR_SELF;
+                };
+            };
+        };
+    };
+    return GO_UNICODE_UTF16_REPLACEMENT_CHAR;
+}
+
+fn go_unicode_utf16_encode_rune(r: i64) -> GosUnicodeUtf16RunePair {
+    if r < GO_UNICODE_UTF16_SURR_SELF {
+        return GosUnicodeUtf16RunePair { r1: GO_UNICODE_UTF16_REPLACEMENT_CHAR, r2: GO_UNICODE_UTF16_REPLACEMENT_CHAR };
+    };
+    if r > GO_UNICODE_UTF16_MAX_RUNE {
+        return GosUnicodeUtf16RunePair { r1: GO_UNICODE_UTF16_REPLACEMENT_CHAR, r2: GO_UNICODE_UTF16_REPLACEMENT_CHAR };
+    };
+    let v = r - GO_UNICODE_UTF16_SURR_SELF;
+    return GosUnicodeUtf16RunePair { r1: GO_UNICODE_UTF16_SURR1 + ((v >> 10) & 1023), r2: GO_UNICODE_UTF16_SURR2 + (v & 1023) };
+}
+
+fn go_unicode_utf16_rune_len(r: i64) -> i64 {
+    if r >= 0 && r < GO_UNICODE_UTF16_SURR1 {
+        return 1;
+    };
+    if r >= GO_UNICODE_UTF16_SURR3 && r < GO_UNICODE_UTF16_SURR_SELF {
+        return 1;
+    };
+    if r >= GO_UNICODE_UTF16_SURR_SELF && r <= GO_UNICODE_UTF16_MAX_RUNE {
+        return 2;
+    };
+    return -1;
+}
+
+fn go_unicode_utf16_encode(s: &Vec<i64>) -> Vec<i64> {
+    let out: Vec<i64> = Vec::new();
+    let i = 0;
+    while i < len(s) {
+        let v = s[i];
+        let l = go_unicode_utf16_rune_len(v);
+        if l == 1 {
+            out.push(v);
+        };
+        if l == 2 {
+            let p = go_unicode_utf16_encode_rune(v);
+            out.push(p.r1);
+            out.push(p.r2);
+        };
+        if l == -1 {
+            out.push(GO_UNICODE_UTF16_REPLACEMENT_CHAR);
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn go_unicode_utf16_append_rune(a: Vec<i64>, r: i64) -> Vec<i64> {
+    let l = go_unicode_utf16_rune_len(r);
+    if l == 1 {
+        a.push(r);
+        return a;
+    };
+    if l == 2 {
+        let p = go_unicode_utf16_encode_rune(r);
+        a.push(p.r1);
+        a.push(p.r2);
+        return a;
+    };
+    a.push(GO_UNICODE_UTF16_REPLACEMENT_CHAR);
+    return a;
+}
+
+fn go_unicode_utf16_decode(s: &Vec<i64>) -> Vec<i64> {
+    let buf: Vec<i64> = Vec::new();
+    return __go_unicode_utf16_decode_into(s, buf);
+}
+
+// ---------- private helpers ----------
+
+fn __go_unicode_utf16_decode_into(s: &Vec<i64>, buf: Vec<i64>) -> Vec<i64> {
+    let i = 0;
+    while i < len(s) {
+        let r = s[i];
+        let ar = GO_UNICODE_UTF16_REPLACEMENT_CHAR;
+        if r < GO_UNICODE_UTF16_SURR1 {
+            ar = r;
+        };
+        if r >= GO_UNICODE_UTF16_SURR3 {
+            ar = r;
+        };
+        if r >= GO_UNICODE_UTF16_SURR1 {
+            if r < GO_UNICODE_UTF16_SURR2 {
+                if i + 1 < len(s) {
+                    if s[i + 1] >= GO_UNICODE_UTF16_SURR2 {
+                        if s[i + 1] < GO_UNICODE_UTF16_SURR3 {
+                            ar = go_unicode_utf16_decode_rune(r, s[i + 1]);
+                            i = i + 1;
+                        };
+                    };
+                };
+            };
+        };
+        buf.push(ar);
+        i = i + 1;
+    }
+    return buf;
+}
+
+fn __go_unicode_utf16_clone_i64(b: &Vec<i64>) -> Vec<i64> {
+    let out: Vec<i64> = Vec::new();
+    let i = 0;
+    while i < len(b) {
+        out.push(b[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn __go_unicode_utf16_vec_eq(a: Vec<i64>, b: Vec<i64>) -> bool {
+    if len(a) != len(b) { return false; };
+    let i = 0;
+    while i < len(a) {
+        if a[i] != b[i] { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn __go_unicode_utf16_demo_fail() -> GosUnicodeUtf16DemoResult {
+    return GosUnicodeUtf16DemoResult { n: -1, s: Vec::new(), err: go_errors_nil() };
+}
+fn go_unicode_utf16_demo_is_surrogate() -> GosUnicodeUtf16DemoResult {
+    if go_unicode_utf16_is_surrogate(122i64) != false {
+        return __go_unicode_utf16_demo_fail();
+    };
+    if go_unicode_utf16_is_surrogate(27700i64) != false {
+        return __go_unicode_utf16_demo_fail();
+    };
+    if go_unicode_utf16_is_surrogate(65279i64) != false {
+        return __go_unicode_utf16_demo_fail();
+    };
+    if go_unicode_utf16_is_surrogate(65536i64) != false {
+        return __go_unicode_utf16_demo_fail();
+    };
+    if go_unicode_utf16_is_surrogate(119070i64) != false {
+        return __go_unicode_utf16_demo_fail();
+    };
+    if go_unicode_utf16_is_surrogate(1114109i64) != false {
+        return __go_unicode_utf16_demo_fail();
+    };
+    if go_unicode_utf16_is_surrogate(55295i64) != false {
+        return __go_unicode_utf16_demo_fail();
+    };
+    if go_unicode_utf16_is_surrogate(55296i64) != true {
+        return __go_unicode_utf16_demo_fail();
+    };
+    if go_unicode_utf16_is_surrogate(56320i64) != true {
+        return __go_unicode_utf16_demo_fail();
+    };
+    if go_unicode_utf16_is_surrogate(57344i64) != false {
+        return __go_unicode_utf16_demo_fail();
+    };
+    if go_unicode_utf16_is_surrogate(57343i64) != true {
+        return __go_unicode_utf16_demo_fail();
+    };
+    if go_unicode_utf16_is_surrogate(0i64) != false {
+        return __go_unicode_utf16_demo_fail();
+    };
+    if go_unicode_utf16_is_surrogate(65535i64) != false {
+        return __go_unicode_utf16_demo_fail();
+    };
+    if go_unicode_utf16_is_surrogate(1114111i64) != false {
+        return __go_unicode_utf16_demo_fail();
+    };
+    if go_unicode_utf16_is_surrogate(-1i64) != false {
+        return __go_unicode_utf16_demo_fail();
+    };
+    if go_unicode_utf16_is_surrogate(1114112i64) != false {
+        return __go_unicode_utf16_demo_fail();
+    };
+    return GosUnicodeUtf16DemoResult { n: 16, s: Vec::new(), err: go_errors_nil() };
+}
+
+fn go_unicode_utf16_demo_decode_rune() -> GosUnicodeUtf16DemoResult {
+    if go_unicode_utf16_decode_rune(55296i64, 56320i64) != 65536i64 {
+        return __go_unicode_utf16_demo_fail();
+    };
+    if go_unicode_utf16_decode_rune(55296i64, 56321i64) != 65537i64 {
+        return __go_unicode_utf16_demo_fail();
+    };
+    if go_unicode_utf16_decode_rune(55304i64, 57157i64) != 74565i64 {
+        return __go_unicode_utf16_demo_fail();
+    };
+    if go_unicode_utf16_decode_rune(56319i64, 57343i64) != 1114111i64 {
+        return __go_unicode_utf16_demo_fail();
+    };
+    if go_unicode_utf16_decode_rune(55296i64, 97i64) != 65533i64 {
+        return __go_unicode_utf16_demo_fail();
+    };
+    if go_unicode_utf16_decode_rune(55296i64, 55296i64) != 65533i64 {
+        return __go_unicode_utf16_demo_fail();
+    };
+    if go_unicode_utf16_decode_rune(56320i64, 56320i64) != 65533i64 {
+        return __go_unicode_utf16_demo_fail();
+    };
+    if go_unicode_utf16_decode_rune(57343i64, 56320i64) != 65533i64 {
+        return __go_unicode_utf16_demo_fail();
+    };
+    if go_unicode_utf16_decode_rune(57344i64, 56320i64) != 65533i64 {
+        return __go_unicode_utf16_demo_fail();
+    };
+    if go_unicode_utf16_decode_rune(97i64, 98i64) != 65533i64 {
+        return __go_unicode_utf16_demo_fail();
+    };
+    if go_unicode_utf16_decode_rune(56319i64, 57343i64) != 1114111i64 {
+        return __go_unicode_utf16_demo_fail();
+    };
+    if go_unicode_utf16_decode_rune(55296i64, 57343i64) != 66559i64 {
+        return __go_unicode_utf16_demo_fail();
+    };
+    return GosUnicodeUtf16DemoResult { n: 12, s: Vec::new(), err: go_errors_nil() };
+}
+
+fn go_unicode_utf16_demo_encode_rune() -> GosUnicodeUtf16DemoResult {
+    let p0 = go_unicode_utf16_encode_rune(0i64);
+    if p0.r1 != 65533i64 {
+        return __go_unicode_utf16_demo_fail();
+    };
+    if p0.r2 != 65533i64 {
+        return __go_unicode_utf16_demo_fail();
+    };
+    if go_unicode_utf16_decode_rune(p0.r1, p0.r2) != 65533i64 {
+        return __go_unicode_utf16_demo_fail();
+    };
+    let p1 = go_unicode_utf16_encode_rune(122i64);
+    if p1.r1 != 65533i64 {
+        return __go_unicode_utf16_demo_fail();
+    };
+    if p1.r2 != 65533i64 {
+        return __go_unicode_utf16_demo_fail();
+    };
+    if go_unicode_utf16_decode_rune(p1.r1, p1.r2) != 65533i64 {
+        return __go_unicode_utf16_demo_fail();
+    };
+    let p2 = go_unicode_utf16_encode_rune(55295i64);
+    if p2.r1 != 65533i64 {
+        return __go_unicode_utf16_demo_fail();
+    };
+    if p2.r2 != 65533i64 {
+        return __go_unicode_utf16_demo_fail();
+    };
+    if go_unicode_utf16_decode_rune(p2.r1, p2.r2) != 65533i64 {
+        return __go_unicode_utf16_demo_fail();
+    };
+    let p3 = go_unicode_utf16_encode_rune(55296i64);
+    if p3.r1 != 65533i64 {
+        return __go_unicode_utf16_demo_fail();
+    };
+    if p3.r2 != 65533i64 {
+        return __go_unicode_utf16_demo_fail();
+    };
+    if go_unicode_utf16_decode_rune(p3.r1, p3.r2) != 65533i64 {
+        return __go_unicode_utf16_demo_fail();
+    };
+    let p4 = go_unicode_utf16_encode_rune(57343i64);
+    if p4.r1 != 65533i64 {
+        return __go_unicode_utf16_demo_fail();
+    };
+    if p4.r2 != 65533i64 {
+        return __go_unicode_utf16_demo_fail();
+    };
+    if go_unicode_utf16_decode_rune(p4.r1, p4.r2) != 65533i64 {
+        return __go_unicode_utf16_demo_fail();
+    };
+    let p5 = go_unicode_utf16_encode_rune(57344i64);
+    if p5.r1 != 65533i64 {
+        return __go_unicode_utf16_demo_fail();
+    };
+    if p5.r2 != 65533i64 {
+        return __go_unicode_utf16_demo_fail();
+    };
+    if go_unicode_utf16_decode_rune(p5.r1, p5.r2) != 65533i64 {
+        return __go_unicode_utf16_demo_fail();
+    };
+    let p6 = go_unicode_utf16_encode_rune(65535i64);
+    if p6.r1 != 65533i64 {
+        return __go_unicode_utf16_demo_fail();
+    };
+    if p6.r2 != 65533i64 {
+        return __go_unicode_utf16_demo_fail();
+    };
+    if go_unicode_utf16_decode_rune(p6.r1, p6.r2) != 65533i64 {
+        return __go_unicode_utf16_demo_fail();
+    };
+    let p7 = go_unicode_utf16_encode_rune(65536i64);
+    if p7.r1 != 55296i64 {
+        return __go_unicode_utf16_demo_fail();
+    };
+    if p7.r2 != 56320i64 {
+        return __go_unicode_utf16_demo_fail();
+    };
+    if go_unicode_utf16_decode_rune(p7.r1, p7.r2) != 65536i64 {
+        return __go_unicode_utf16_demo_fail();
+    };
+    let p8 = go_unicode_utf16_encode_rune(65537i64);
+    if p8.r1 != 55296i64 {
+        return __go_unicode_utf16_demo_fail();
+    };
+    if p8.r2 != 56321i64 {
+        return __go_unicode_utf16_demo_fail();
+    };
+    if go_unicode_utf16_decode_rune(p8.r1, p8.r2) != 65537i64 {
+        return __go_unicode_utf16_demo_fail();
+    };
+    let p9 = go_unicode_utf16_encode_rune(74565i64);
+    if p9.r1 != 55304i64 {
+        return __go_unicode_utf16_demo_fail();
+    };
+    if p9.r2 != 57157i64 {
+        return __go_unicode_utf16_demo_fail();
+    };
+    if go_unicode_utf16_decode_rune(p9.r1, p9.r2) != 74565i64 {
+        return __go_unicode_utf16_demo_fail();
+    };
+    let p10 = go_unicode_utf16_encode_rune(1114111i64);
+    if p10.r1 != 56319i64 {
+        return __go_unicode_utf16_demo_fail();
+    };
+    if p10.r2 != 57343i64 {
+        return __go_unicode_utf16_demo_fail();
+    };
+    if go_unicode_utf16_decode_rune(p10.r1, p10.r2) != 1114111i64 {
+        return __go_unicode_utf16_demo_fail();
+    };
+    let p11 = go_unicode_utf16_encode_rune(1114112i64);
+    if p11.r1 != 65533i64 {
+        return __go_unicode_utf16_demo_fail();
+    };
+    if p11.r2 != 65533i64 {
+        return __go_unicode_utf16_demo_fail();
+    };
+    if go_unicode_utf16_decode_rune(p11.r1, p11.r2) != 65533i64 {
+        return __go_unicode_utf16_demo_fail();
+    };
+    let p12 = go_unicode_utf16_encode_rune(-1i64);
+    if p12.r1 != 65533i64 {
+        return __go_unicode_utf16_demo_fail();
+    };
+    if p12.r2 != 65533i64 {
+        return __go_unicode_utf16_demo_fail();
+    };
+    if go_unicode_utf16_decode_rune(p12.r1, p12.r2) != 65533i64 {
+        return __go_unicode_utf16_demo_fail();
+    };
+    let p13 = go_unicode_utf16_encode_rune(119070i64);
+    if p13.r1 != 55348i64 {
+        return __go_unicode_utf16_demo_fail();
+    };
+    if p13.r2 != 56606i64 {
+        return __go_unicode_utf16_demo_fail();
+    };
+    if go_unicode_utf16_decode_rune(p13.r1, p13.r2) != 119070i64 {
+        return __go_unicode_utf16_demo_fail();
+    };
+    let p14 = go_unicode_utf16_encode_rune(1114109i64);
+    if p14.r1 != 56319i64 {
+        return __go_unicode_utf16_demo_fail();
+    };
+    if p14.r2 != 57341i64 {
+        return __go_unicode_utf16_demo_fail();
+    };
+    if go_unicode_utf16_decode_rune(p14.r1, p14.r2) != 1114109i64 {
+        return __go_unicode_utf16_demo_fail();
+    };
+    return GosUnicodeUtf16DemoResult { n: 45, s: Vec::new(), err: go_errors_nil() };
+}
+
+fn go_unicode_utf16_demo_rune_len() -> GosUnicodeUtf16DemoResult {
+    if go_unicode_utf16_rune_len(0i64) != 1i64 {
+        return __go_unicode_utf16_demo_fail();
+    };
+    if go_unicode_utf16_rune_len(55295i64) != 1i64 {
+        return __go_unicode_utf16_demo_fail();
+    };
+    if go_unicode_utf16_rune_len(57344i64) != 1i64 {
+        return __go_unicode_utf16_demo_fail();
+    };
+    if go_unicode_utf16_rune_len(65535i64) != 1i64 {
+        return __go_unicode_utf16_demo_fail();
+    };
+    if go_unicode_utf16_rune_len(65536i64) != 2i64 {
+        return __go_unicode_utf16_demo_fail();
+    };
+    if go_unicode_utf16_rune_len(1114111i64) != 2i64 {
+        return __go_unicode_utf16_demo_fail();
+    };
+    if go_unicode_utf16_rune_len(1114112i64) != -1i64 {
+        return __go_unicode_utf16_demo_fail();
+    };
+    if go_unicode_utf16_rune_len(-1i64) != -1i64 {
+        return __go_unicode_utf16_demo_fail();
+    };
+    if go_unicode_utf16_rune_len(55296i64) != -1i64 {
+        return __go_unicode_utf16_demo_fail();
+    };
+    if go_unicode_utf16_rune_len(57343i64) != -1i64 {
+        return __go_unicode_utf16_demo_fail();
+    };
+    if go_unicode_utf16_rune_len(57344i64) != 1i64 {
+        return __go_unicode_utf16_demo_fail();
+    };
+    if go_unicode_utf16_rune_len(65535i64) != 1i64 {
+        return __go_unicode_utf16_demo_fail();
+    };
+    if go_unicode_utf16_rune_len(-2i64) != -1i64 {
+        return __go_unicode_utf16_demo_fail();
+    };
+    if go_unicode_utf16_rune_len(1114112i64) != -1i64 {
+        return __go_unicode_utf16_demo_fail();
+    };
+    return GosUnicodeUtf16DemoResult { n: 14, s: Vec::new(), err: go_errors_nil() };
+}
+
+fn go_unicode_utf16_demo_encode() -> GosUnicodeUtf16DemoResult {
+    let e_basic = __go_unicode_utf16_lit_enc_in_basic();
+    if __go_unicode_utf16_vec_eq(go_unicode_utf16_encode(&e_basic), __go_unicode_utf16_lit_enc_out_basic()) != true {
+        return __go_unicode_utf16_demo_fail();
+    };
+    if __go_unicode_utf16_vec_eq(__go_unicode_utf16_lit_append_basic(), __go_unicode_utf16_lit_enc_out_basic()) != true {
+        return __go_unicode_utf16_demo_fail();
+    };
+    let e_bmp_surrogates = __go_unicode_utf16_lit_enc_in_bmp_surrogates();
+    if __go_unicode_utf16_vec_eq(go_unicode_utf16_encode(&e_bmp_surrogates), __go_unicode_utf16_lit_enc_out_bmp_surrogates()) != true {
+        return __go_unicode_utf16_demo_fail();
+    };
+    if __go_unicode_utf16_vec_eq(__go_unicode_utf16_lit_append_bmp_surrogates(), __go_unicode_utf16_lit_enc_out_bmp_surrogates()) != true {
+        return __go_unicode_utf16_demo_fail();
+    };
+    let e_invalid_runes = __go_unicode_utf16_lit_enc_in_invalid_runes();
+    if __go_unicode_utf16_vec_eq(go_unicode_utf16_encode(&e_invalid_runes), __go_unicode_utf16_lit_enc_out_invalid_runes()) != true {
+        return __go_unicode_utf16_demo_fail();
+    };
+    if __go_unicode_utf16_vec_eq(__go_unicode_utf16_lit_append_invalid_runes(), __go_unicode_utf16_lit_enc_out_invalid_runes()) != true {
+        return __go_unicode_utf16_demo_fail();
+    };
+    let e_empty = __go_unicode_utf16_lit_enc_in_empty();
+    if __go_unicode_utf16_vec_eq(go_unicode_utf16_encode(&e_empty), __go_unicode_utf16_lit_enc_out_empty()) != true {
+        return __go_unicode_utf16_demo_fail();
+    };
+    if __go_unicode_utf16_vec_eq(__go_unicode_utf16_lit_append_empty(), __go_unicode_utf16_lit_enc_out_empty()) != true {
+        return __go_unicode_utf16_demo_fail();
+    };
+    let e_single_pair = __go_unicode_utf16_lit_enc_in_single_pair();
+    if __go_unicode_utf16_vec_eq(go_unicode_utf16_encode(&e_single_pair), __go_unicode_utf16_lit_enc_out_single_pair()) != true {
+        return __go_unicode_utf16_demo_fail();
+    };
+    if __go_unicode_utf16_vec_eq(__go_unicode_utf16_lit_append_single_pair(), __go_unicode_utf16_lit_enc_out_single_pair()) != true {
+        return __go_unicode_utf16_demo_fail();
+    };
+    let e_lone_high = __go_unicode_utf16_lit_enc_in_lone_high();
+    if __go_unicode_utf16_vec_eq(go_unicode_utf16_encode(&e_lone_high), __go_unicode_utf16_lit_enc_out_lone_high()) != true {
+        return __go_unicode_utf16_demo_fail();
+    };
+    if __go_unicode_utf16_vec_eq(__go_unicode_utf16_lit_append_lone_high(), __go_unicode_utf16_lit_enc_out_lone_high()) != true {
+        return __go_unicode_utf16_demo_fail();
+    };
+    let e_max = __go_unicode_utf16_lit_enc_in_max();
+    if __go_unicode_utf16_vec_eq(go_unicode_utf16_encode(&e_max), __go_unicode_utf16_lit_enc_out_max()) != true {
+        return __go_unicode_utf16_demo_fail();
+    };
+    if __go_unicode_utf16_vec_eq(__go_unicode_utf16_lit_append_max(), __go_unicode_utf16_lit_enc_out_max()) != true {
+        return __go_unicode_utf16_demo_fail();
+    };
+    let e_mixed = __go_unicode_utf16_lit_enc_in_mixed();
+    if __go_unicode_utf16_vec_eq(go_unicode_utf16_encode(&e_mixed), __go_unicode_utf16_lit_enc_out_mixed()) != true {
+        return __go_unicode_utf16_demo_fail();
+    };
+    if __go_unicode_utf16_vec_eq(__go_unicode_utf16_lit_append_mixed(), __go_unicode_utf16_lit_enc_out_mixed()) != true {
+        return __go_unicode_utf16_demo_fail();
+    };
+    let e_ascii = __go_unicode_utf16_lit_enc_in_ascii();
+    if __go_unicode_utf16_vec_eq(go_unicode_utf16_encode(&e_ascii), __go_unicode_utf16_lit_enc_out_ascii()) != true {
+        return __go_unicode_utf16_demo_fail();
+    };
+    if __go_unicode_utf16_vec_eq(__go_unicode_utf16_lit_append_ascii(), __go_unicode_utf16_lit_enc_out_ascii()) != true {
+        return __go_unicode_utf16_demo_fail();
+    };
+    return GosUnicodeUtf16DemoResult { n: 18, s: Vec::new(), err: go_errors_nil() };
+}
+
+fn go_unicode_utf16_demo_decode() -> GosUnicodeUtf16DemoResult {
+    let d_basic = __go_unicode_utf16_lit_dec_in_basic();
+    if __go_unicode_utf16_vec_eq(go_unicode_utf16_decode(&d_basic), __go_unicode_utf16_lit_dec_out_basic()) != true {
+        return __go_unicode_utf16_demo_fail();
+    };
+    let d_pairs = __go_unicode_utf16_lit_dec_in_pairs();
+    if __go_unicode_utf16_vec_eq(go_unicode_utf16_decode(&d_pairs), __go_unicode_utf16_lit_dec_out_pairs()) != true {
+        return __go_unicode_utf16_demo_fail();
+    };
+    let d_lone_high_ascii = __go_unicode_utf16_lit_dec_in_lone_high_ascii();
+    if __go_unicode_utf16_vec_eq(go_unicode_utf16_decode(&d_lone_high_ascii), __go_unicode_utf16_lit_dec_out_lone_high_ascii()) != true {
+        return __go_unicode_utf16_demo_fail();
+    };
+    let d_lone_low = __go_unicode_utf16_lit_dec_in_lone_low();
+    if __go_unicode_utf16_vec_eq(go_unicode_utf16_decode(&d_lone_low), __go_unicode_utf16_lit_dec_out_lone_low()) != true {
+        return __go_unicode_utf16_demo_fail();
+    };
+    let d_empty = __go_unicode_utf16_lit_dec_in_empty();
+    if __go_unicode_utf16_vec_eq(go_unicode_utf16_decode(&d_empty), __go_unicode_utf16_lit_dec_out_empty()) != true {
+        return __go_unicode_utf16_demo_fail();
+    };
+    let d_lone_low_only = __go_unicode_utf16_lit_dec_in_lone_low_only();
+    if __go_unicode_utf16_vec_eq(go_unicode_utf16_decode(&d_lone_low_only), __go_unicode_utf16_lit_dec_out_lone_low_only()) != true {
+        return __go_unicode_utf16_demo_fail();
+    };
+    let d_trailing_high = __go_unicode_utf16_lit_dec_in_trailing_high();
+    if __go_unicode_utf16_vec_eq(go_unicode_utf16_decode(&d_trailing_high), __go_unicode_utf16_lit_dec_out_trailing_high()) != true {
+        return __go_unicode_utf16_demo_fail();
+    };
+    let d_high_high = __go_unicode_utf16_lit_dec_in_high_high();
+    if __go_unicode_utf16_vec_eq(go_unicode_utf16_decode(&d_high_high), __go_unicode_utf16_lit_dec_out_high_high()) != true {
+        return __go_unicode_utf16_demo_fail();
+    };
+    let d_mixed = __go_unicode_utf16_lit_dec_in_mixed();
+    if __go_unicode_utf16_vec_eq(go_unicode_utf16_decode(&d_mixed), __go_unicode_utf16_lit_dec_out_mixed()) != true {
+        return __go_unicode_utf16_demo_fail();
+    };
+    let rt_basic = __go_unicode_utf16_lit_enc_in_basic();
+    let re_basic = go_unicode_utf16_encode(&rt_basic);
+    if __go_unicode_utf16_vec_eq(go_unicode_utf16_decode(&re_basic), __go_unicode_utf16_lit_enc_rt_basic()) != true {
+        return __go_unicode_utf16_demo_fail();
+    };
+    let rt_bmp_surrogates = __go_unicode_utf16_lit_enc_in_bmp_surrogates();
+    let re_bmp_surrogates = go_unicode_utf16_encode(&rt_bmp_surrogates);
+    if __go_unicode_utf16_vec_eq(go_unicode_utf16_decode(&re_bmp_surrogates), __go_unicode_utf16_lit_enc_rt_bmp_surrogates()) != true {
+        return __go_unicode_utf16_demo_fail();
+    };
+    let rt_invalid_runes = __go_unicode_utf16_lit_enc_in_invalid_runes();
+    let re_invalid_runes = go_unicode_utf16_encode(&rt_invalid_runes);
+    if __go_unicode_utf16_vec_eq(go_unicode_utf16_decode(&re_invalid_runes), __go_unicode_utf16_lit_enc_rt_invalid_runes()) != true {
+        return __go_unicode_utf16_demo_fail();
+    };
+    let rt_empty = __go_unicode_utf16_lit_enc_in_empty();
+    let re_empty = go_unicode_utf16_encode(&rt_empty);
+    if __go_unicode_utf16_vec_eq(go_unicode_utf16_decode(&re_empty), __go_unicode_utf16_lit_enc_rt_empty()) != true {
+        return __go_unicode_utf16_demo_fail();
+    };
+    let rt_single_pair = __go_unicode_utf16_lit_enc_in_single_pair();
+    let re_single_pair = go_unicode_utf16_encode(&rt_single_pair);
+    if __go_unicode_utf16_vec_eq(go_unicode_utf16_decode(&re_single_pair), __go_unicode_utf16_lit_enc_rt_single_pair()) != true {
+        return __go_unicode_utf16_demo_fail();
+    };
+    let rt_lone_high = __go_unicode_utf16_lit_enc_in_lone_high();
+    let re_lone_high = go_unicode_utf16_encode(&rt_lone_high);
+    if __go_unicode_utf16_vec_eq(go_unicode_utf16_decode(&re_lone_high), __go_unicode_utf16_lit_enc_rt_lone_high()) != true {
+        return __go_unicode_utf16_demo_fail();
+    };
+    let rt_max = __go_unicode_utf16_lit_enc_in_max();
+    let re_max = go_unicode_utf16_encode(&rt_max);
+    if __go_unicode_utf16_vec_eq(go_unicode_utf16_decode(&re_max), __go_unicode_utf16_lit_enc_rt_max()) != true {
+        return __go_unicode_utf16_demo_fail();
+    };
+    let rt_mixed = __go_unicode_utf16_lit_enc_in_mixed();
+    let re_mixed = go_unicode_utf16_encode(&rt_mixed);
+    if __go_unicode_utf16_vec_eq(go_unicode_utf16_decode(&re_mixed), __go_unicode_utf16_lit_enc_rt_mixed()) != true {
+        return __go_unicode_utf16_demo_fail();
+    };
+    let rt_ascii = __go_unicode_utf16_lit_enc_in_ascii();
+    let re_ascii = go_unicode_utf16_encode(&rt_ascii);
+    if __go_unicode_utf16_vec_eq(go_unicode_utf16_decode(&re_ascii), __go_unicode_utf16_lit_enc_rt_ascii()) != true {
+        return __go_unicode_utf16_demo_fail();
+    };
+    return GosUnicodeUtf16DemoResult { n: 18, s: Vec::new(), err: go_errors_nil() };
+}
+// unicode_utf16_tables.sla - generated literals for gostd
+// unicode/utf16 (task 170 wave 2, splice 72). Generated by
+// wave2-oracle/unicode_utf16/gen_unicode_utf16.py from the same
+// fixture data as unicode_utf16_model.py; do not hand-edit.
+
+fn __go_unicode_utf16_lit_empty_i64() -> Vec<i64> {
+    let v: Vec<i64> = Vec::new();
+    return v;
+}
+
+fn __go_unicode_utf16_lit_enc_in_basic() -> Vec<i64> {
+    let v: Vec<i64> = Vec::new();
+    v.push(1i64);
+    v.push(2i64);
+    v.push(3i64);
+    v.push(4i64);
+    return v;
+}
+
+fn __go_unicode_utf16_lit_enc_out_basic() -> Vec<i64> {
+    let v: Vec<i64> = Vec::new();
+    v.push(1i64);
+    v.push(2i64);
+    v.push(3i64);
+    v.push(4i64);
+    return v;
+}
+
+fn __go_unicode_utf16_lit_enc_rt_basic() -> Vec<i64> {
+    let v: Vec<i64> = Vec::new();
+    v.push(1i64);
+    v.push(2i64);
+    v.push(3i64);
+    v.push(4i64);
+    return v;
+}
+
+fn __go_unicode_utf16_lit_append_basic() -> Vec<i64> {
+    let a: Vec<i64> = Vec::new();
+    a = go_unicode_utf16_append_rune(a, 1i64);
+    a = go_unicode_utf16_append_rune(a, 2i64);
+    a = go_unicode_utf16_append_rune(a, 3i64);
+    a = go_unicode_utf16_append_rune(a, 4i64);
+    return a;
+}
+
+fn __go_unicode_utf16_lit_enc_in_bmp_surrogates() -> Vec<i64> {
+    let v: Vec<i64> = Vec::new();
+    v.push(65535i64);
+    v.push(65536i64);
+    v.push(65537i64);
+    v.push(74565i64);
+    v.push(1114111i64);
+    return v;
+}
+
+fn __go_unicode_utf16_lit_enc_out_bmp_surrogates() -> Vec<i64> {
+    let v: Vec<i64> = Vec::new();
+    v.push(65535i64);
+    v.push(55296i64);
+    v.push(56320i64);
+    v.push(55296i64);
+    v.push(56321i64);
+    v.push(55304i64);
+    v.push(57157i64);
+    v.push(56319i64);
+    v.push(57343i64);
+    return v;
+}
+
+fn __go_unicode_utf16_lit_enc_rt_bmp_surrogates() -> Vec<i64> {
+    let v: Vec<i64> = Vec::new();
+    v.push(65535i64);
+    v.push(65536i64);
+    v.push(65537i64);
+    v.push(74565i64);
+    v.push(1114111i64);
+    return v;
+}
+
+fn __go_unicode_utf16_lit_append_bmp_surrogates() -> Vec<i64> {
+    let a: Vec<i64> = Vec::new();
+    a = go_unicode_utf16_append_rune(a, 65535i64);
+    a = go_unicode_utf16_append_rune(a, 65536i64);
+    a = go_unicode_utf16_append_rune(a, 65537i64);
+    a = go_unicode_utf16_append_rune(a, 74565i64);
+    a = go_unicode_utf16_append_rune(a, 1114111i64);
+    return a;
+}
+
+fn __go_unicode_utf16_lit_enc_in_invalid_runes() -> Vec<i64> {
+    let v: Vec<i64> = Vec::new();
+    v.push(97i64);
+    v.push(98i64);
+    v.push(55295i64);
+    v.push(55296i64);
+    v.push(57343i64);
+    v.push(57344i64);
+    v.push(1114112i64);
+    v.push(-1i64);
+    return v;
+}
+
+fn __go_unicode_utf16_lit_enc_out_invalid_runes() -> Vec<i64> {
+    let v: Vec<i64> = Vec::new();
+    v.push(97i64);
+    v.push(98i64);
+    v.push(55295i64);
+    v.push(65533i64);
+    v.push(65533i64);
+    v.push(57344i64);
+    v.push(65533i64);
+    v.push(65533i64);
+    return v;
+}
+
+fn __go_unicode_utf16_lit_enc_rt_invalid_runes() -> Vec<i64> {
+    let v: Vec<i64> = Vec::new();
+    v.push(97i64);
+    v.push(98i64);
+    v.push(55295i64);
+    v.push(65533i64);
+    v.push(65533i64);
+    v.push(57344i64);
+    v.push(65533i64);
+    v.push(65533i64);
+    return v;
+}
+
+fn __go_unicode_utf16_lit_append_invalid_runes() -> Vec<i64> {
+    let a: Vec<i64> = Vec::new();
+    a = go_unicode_utf16_append_rune(a, 97i64);
+    a = go_unicode_utf16_append_rune(a, 98i64);
+    a = go_unicode_utf16_append_rune(a, 55295i64);
+    a = go_unicode_utf16_append_rune(a, 55296i64);
+    a = go_unicode_utf16_append_rune(a, 57343i64);
+    a = go_unicode_utf16_append_rune(a, 57344i64);
+    a = go_unicode_utf16_append_rune(a, 1114112i64);
+    a = go_unicode_utf16_append_rune(a, -1i64);
+    return a;
+}
+
+fn __go_unicode_utf16_lit_enc_in_empty() -> Vec<i64> {
+    let v: Vec<i64> = Vec::new();
+    return v;
+}
+
+fn __go_unicode_utf16_lit_enc_out_empty() -> Vec<i64> {
+    let v: Vec<i64> = Vec::new();
+    return v;
+}
+
+fn __go_unicode_utf16_lit_enc_rt_empty() -> Vec<i64> {
+    let v: Vec<i64> = Vec::new();
+    return v;
+}
+
+fn __go_unicode_utf16_lit_append_empty() -> Vec<i64> {
+    let a: Vec<i64> = Vec::new();
+    return a;
+}
+
+fn __go_unicode_utf16_lit_enc_in_single_pair() -> Vec<i64> {
+    let v: Vec<i64> = Vec::new();
+    v.push(119070i64);
+    return v;
+}
+
+fn __go_unicode_utf16_lit_enc_out_single_pair() -> Vec<i64> {
+    let v: Vec<i64> = Vec::new();
+    v.push(55348i64);
+    v.push(56606i64);
+    return v;
+}
+
+fn __go_unicode_utf16_lit_enc_rt_single_pair() -> Vec<i64> {
+    let v: Vec<i64> = Vec::new();
+    v.push(119070i64);
+    return v;
+}
+
+fn __go_unicode_utf16_lit_append_single_pair() -> Vec<i64> {
+    let a: Vec<i64> = Vec::new();
+    a = go_unicode_utf16_append_rune(a, 119070i64);
+    return a;
+}
+
+fn __go_unicode_utf16_lit_enc_in_lone_high() -> Vec<i64> {
+    let v: Vec<i64> = Vec::new();
+    v.push(55296i64);
+    return v;
+}
+
+fn __go_unicode_utf16_lit_enc_out_lone_high() -> Vec<i64> {
+    let v: Vec<i64> = Vec::new();
+    v.push(65533i64);
+    return v;
+}
+
+fn __go_unicode_utf16_lit_enc_rt_lone_high() -> Vec<i64> {
+    let v: Vec<i64> = Vec::new();
+    v.push(65533i64);
+    return v;
+}
+
+fn __go_unicode_utf16_lit_append_lone_high() -> Vec<i64> {
+    let a: Vec<i64> = Vec::new();
+    a = go_unicode_utf16_append_rune(a, 55296i64);
+    return a;
+}
+
+fn __go_unicode_utf16_lit_enc_in_max() -> Vec<i64> {
+    let v: Vec<i64> = Vec::new();
+    v.push(1114111i64);
+    return v;
+}
+
+fn __go_unicode_utf16_lit_enc_out_max() -> Vec<i64> {
+    let v: Vec<i64> = Vec::new();
+    v.push(56319i64);
+    v.push(57343i64);
+    return v;
+}
+
+fn __go_unicode_utf16_lit_enc_rt_max() -> Vec<i64> {
+    let v: Vec<i64> = Vec::new();
+    v.push(1114111i64);
+    return v;
+}
+
+fn __go_unicode_utf16_lit_append_max() -> Vec<i64> {
+    let a: Vec<i64> = Vec::new();
+    a = go_unicode_utf16_append_rune(a, 1114111i64);
+    return a;
+}
+
+fn __go_unicode_utf16_lit_enc_in_mixed() -> Vec<i64> {
+    let v: Vec<i64> = Vec::new();
+    v.push(65i64);
+    v.push(65536i64);
+    v.push(55296i64);
+    v.push(1114111i64);
+    v.push(-1i64);
+    v.push(57344i64);
+    return v;
+}
+
+fn __go_unicode_utf16_lit_enc_out_mixed() -> Vec<i64> {
+    let v: Vec<i64> = Vec::new();
+    v.push(65i64);
+    v.push(55296i64);
+    v.push(56320i64);
+    v.push(65533i64);
+    v.push(56319i64);
+    v.push(57343i64);
+    v.push(65533i64);
+    v.push(57344i64);
+    return v;
+}
+
+fn __go_unicode_utf16_lit_enc_rt_mixed() -> Vec<i64> {
+    let v: Vec<i64> = Vec::new();
+    v.push(65i64);
+    v.push(65536i64);
+    v.push(65533i64);
+    v.push(1114111i64);
+    v.push(65533i64);
+    v.push(57344i64);
+    return v;
+}
+
+fn __go_unicode_utf16_lit_append_mixed() -> Vec<i64> {
+    let a: Vec<i64> = Vec::new();
+    a = go_unicode_utf16_append_rune(a, 65i64);
+    a = go_unicode_utf16_append_rune(a, 65536i64);
+    a = go_unicode_utf16_append_rune(a, 55296i64);
+    a = go_unicode_utf16_append_rune(a, 1114111i64);
+    a = go_unicode_utf16_append_rune(a, -1i64);
+    a = go_unicode_utf16_append_rune(a, 57344i64);
+    return a;
+}
+
+fn __go_unicode_utf16_lit_enc_in_ascii() -> Vec<i64> {
+    let v: Vec<i64> = Vec::new();
+    v.push(104i64);
+    v.push(101i64);
+    v.push(108i64);
+    v.push(108i64);
+    v.push(111i64);
+    return v;
+}
+
+fn __go_unicode_utf16_lit_enc_out_ascii() -> Vec<i64> {
+    let v: Vec<i64> = Vec::new();
+    v.push(104i64);
+    v.push(101i64);
+    v.push(108i64);
+    v.push(108i64);
+    v.push(111i64);
+    return v;
+}
+
+fn __go_unicode_utf16_lit_enc_rt_ascii() -> Vec<i64> {
+    let v: Vec<i64> = Vec::new();
+    v.push(104i64);
+    v.push(101i64);
+    v.push(108i64);
+    v.push(108i64);
+    v.push(111i64);
+    return v;
+}
+
+fn __go_unicode_utf16_lit_append_ascii() -> Vec<i64> {
+    let a: Vec<i64> = Vec::new();
+    a = go_unicode_utf16_append_rune(a, 104i64);
+    a = go_unicode_utf16_append_rune(a, 101i64);
+    a = go_unicode_utf16_append_rune(a, 108i64);
+    a = go_unicode_utf16_append_rune(a, 108i64);
+    a = go_unicode_utf16_append_rune(a, 111i64);
+    return a;
+}
+
+fn __go_unicode_utf16_lit_dec_in_basic() -> Vec<i64> {
+    let v: Vec<i64> = Vec::new();
+    v.push(1i64);
+    v.push(2i64);
+    v.push(3i64);
+    v.push(4i64);
+    return v;
+}
+
+fn __go_unicode_utf16_lit_dec_out_basic() -> Vec<i64> {
+    let v: Vec<i64> = Vec::new();
+    v.push(1i64);
+    v.push(2i64);
+    v.push(3i64);
+    v.push(4i64);
+    return v;
+}
+
+fn __go_unicode_utf16_lit_dec_in_pairs() -> Vec<i64> {
+    let v: Vec<i64> = Vec::new();
+    v.push(65535i64);
+    v.push(55296i64);
+    v.push(56320i64);
+    v.push(55296i64);
+    v.push(56321i64);
+    v.push(55304i64);
+    v.push(57157i64);
+    v.push(56319i64);
+    v.push(57343i64);
+    return v;
+}
+
+fn __go_unicode_utf16_lit_dec_out_pairs() -> Vec<i64> {
+    let v: Vec<i64> = Vec::new();
+    v.push(65535i64);
+    v.push(65536i64);
+    v.push(65537i64);
+    v.push(74565i64);
+    v.push(1114111i64);
+    return v;
+}
+
+fn __go_unicode_utf16_lit_dec_in_lone_high_ascii() -> Vec<i64> {
+    let v: Vec<i64> = Vec::new();
+    v.push(55296i64);
+    v.push(97i64);
+    return v;
+}
+
+fn __go_unicode_utf16_lit_dec_out_lone_high_ascii() -> Vec<i64> {
+    let v: Vec<i64> = Vec::new();
+    v.push(65533i64);
+    v.push(97i64);
+    return v;
+}
+
+fn __go_unicode_utf16_lit_dec_in_lone_low() -> Vec<i64> {
+    let v: Vec<i64> = Vec::new();
+    v.push(57343i64);
+    return v;
+}
+
+fn __go_unicode_utf16_lit_dec_out_lone_low() -> Vec<i64> {
+    let v: Vec<i64> = Vec::new();
+    v.push(65533i64);
+    return v;
+}
+
+fn __go_unicode_utf16_lit_dec_in_empty() -> Vec<i64> {
+    let v: Vec<i64> = Vec::new();
+    return v;
+}
+
+fn __go_unicode_utf16_lit_dec_out_empty() -> Vec<i64> {
+    let v: Vec<i64> = Vec::new();
+    return v;
+}
+
+fn __go_unicode_utf16_lit_dec_in_lone_low_only() -> Vec<i64> {
+    let v: Vec<i64> = Vec::new();
+    v.push(56320i64);
+    return v;
+}
+
+fn __go_unicode_utf16_lit_dec_out_lone_low_only() -> Vec<i64> {
+    let v: Vec<i64> = Vec::new();
+    v.push(65533i64);
+    return v;
+}
+
+fn __go_unicode_utf16_lit_dec_in_trailing_high() -> Vec<i64> {
+    let v: Vec<i64> = Vec::new();
+    v.push(65i64);
+    v.push(55296i64);
+    return v;
+}
+
+fn __go_unicode_utf16_lit_dec_out_trailing_high() -> Vec<i64> {
+    let v: Vec<i64> = Vec::new();
+    v.push(65i64);
+    v.push(65533i64);
+    return v;
+}
+
+fn __go_unicode_utf16_lit_dec_in_high_high() -> Vec<i64> {
+    let v: Vec<i64> = Vec::new();
+    v.push(55296i64);
+    v.push(55296i64);
+    return v;
+}
+
+fn __go_unicode_utf16_lit_dec_out_high_high() -> Vec<i64> {
+    let v: Vec<i64> = Vec::new();
+    v.push(65533i64);
+    v.push(65533i64);
+    return v;
+}
+
+fn __go_unicode_utf16_lit_dec_in_mixed() -> Vec<i64> {
+    let v: Vec<i64> = Vec::new();
+    v.push(55296i64);
+    v.push(56320i64);
+    v.push(65i64);
+    v.push(57343i64);
+    v.push(56319i64);
+    v.push(57343i64);
+    v.push(57344i64);
+    return v;
+}
+
+fn __go_unicode_utf16_lit_dec_out_mixed() -> Vec<i64> {
+    let v: Vec<i64> = Vec::new();
+    v.push(65536i64);
+    v.push(65i64);
+    v.push(65533i64);
+    v.push(1114111i64);
+    v.push(57344i64);
+    return v;
+}
+
