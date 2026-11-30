@@ -99,6 +99,8 @@ ef234bea23e699c128e9c2c59629ed8ca1828f544a05c9e01b46ad54e04b2334  gostd/path_fil
 d7b3a767ba7a7c249e2129d1f8f9f1f6f451d3785fa592929d92f533a90777c0  gostd/MANIFEST-path_filepath.md
 2ae0f7151502069bce912b0e7bfde105fd5fde2afc56b060b9924011c923d2f5  gostd/io_fs.sla
 3cb3b84ea9375b0171f288c4aa6e2f09b2c84b77d24e9f6d34da234b821b4646  gostd/MANIFEST-io_fs.md
+4b3f91f6e226f4091164742e0fe61b62c6784f5405fd2dbcd9677a99ab8fcce8  gostd/encoding_binary.sla
+05294d0589a2e9a1e6d5467fba2141c8cd20cc22c5b7354bdcca28b72527e950  gostd/MANIFEST-encoding_binary.md
 4616690ab58de4053dfc51b93265e31be7c1035ce845d5bca48289e916c72c8a  gostd/MANIFEST-crypto_md5.md
 258faeaed576543a3a611a28d20b316639e55071bb55711472c9b39209a02890  gostd/MANIFEST-crypto_hpke.md
 04fa46117546374f8d72d0775ed020980082873badc66a656f3b0c21a619c8a8  gostd/MANIFEST-crypto_hmac.md
@@ -193,3 +195,4 @@ Updated 2026-11-30 ~08:20 CST per Muse relay 23214 (path/filepath batch, same te
 Updated 2026-11-30 per Muse relay 23678 + vote R1771 (errors.sla fix, return-form __go_err_append, exam2 byte-identical to go run): replaced the errors.sla entry line; the other 118 lines unchanged. Total 119 files. Pushed to gosa main in the same commit as the errors.sla fix.
 Updated 2026-11-30 per Muse relay 23685 (strconv NumError fix, ': <cause>' suffix + encoding verbatim use): replaced the strconv.sla, encoding.sla and MANIFEST-encoding.md entry lines; the other 116 lines unchanged. Total 119 files. Pushed to gosa main in the same commit as the strconv fix.
 Updated 2026-11-30 ~10:35 CST per Muse relay 23214 (io/fs batch, same terms as path/filepath; standing rule: push directly on completion, no release wait): added the 2 io/fs files landing with this batch; the other 119 lines unchanged. Total 121 files. Pushed to gosa main in the same commit as the io/fs files.
+Updated 2026-11-30 ~12:25 CST per Muse relay 23214 (encoding/binary batch, same terms as io/fs; standing rule: push directly on completion, no release wait): added the 2 encoding/binary files landing with this batch; the other 121 lines unchanged. Total 123 files. Pushed to gosa main in the same commit as the encoding/binary files.
