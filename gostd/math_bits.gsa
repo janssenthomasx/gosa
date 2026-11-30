@@ -1,0 +1,2727 @@
+// gostd math/bits: the SLA-side model of Go's math/bits package
+// (Go 1.27.2), task 170 wave 2, splice 74, tsgo-closure queue 6
+// (first of the four remaining writable closure packages:
+// math/bits, math/rand/v2, net/url, unicode).
+//
+// The whole package: 49 public functions - LeadingZeros, TrailingZeros,
+// OnesCount, Len, RotateLeft, Reverse, ReverseBytes (each in uint + 8/16/
+// 32/64 widths; no ReverseBytes8 in Go), Add/Sub/Mul/Div/Rem (uint +
+// 32/64 widths), plus the UintSize const (64 on this platform).
+//
+// SLA type mapping (SLA has no u8/u16/u32 types - values ride as u64
+// with masking, the encoding/binary precedent): Go uint8/16/32/64/uint
+// -> u64 (masked to the width on entry); Go int (counts, k) -> i64;
+// Go multi-return -> result structs. All arithmetic is on u64/i64;
+// every intermediate is provably < 2**64 (see the per-fn bound notes),
+// so no operation relies on wrapping arithmetic.
+//
+// Precedence findings (caught by the Python model before any .sla was
+// written; the model validates every corpus algorithm over the full
+// 3,706-case set, 0 mismatches, XCHECK-ALL-OK vs real Go 1.27.2):
+//   - Go's Add64 carryOut bit trick and Sub64/Sub32 borrowOut bit
+//     trick are only defined for carry/borrow in {0,1} (Go's chaining
+//     contract); the corpus computes the same 0/1 values limb-wise.
+//     Add32 widens to u64 in Go, so ANY uint32 carry is in contract
+//     there (carryOut can be 2) - the corpus widens the same way.
+//   - Go's RotateLeft takes k mod width via uint(k) & (w-1); the corpus
+//     reduces k with while loops (identical for every k, incl. negative).
+//   - Go's Div64 is Knuth long division; the corpus uses an overflow-
+//     safe bit loop (rem < y invariant; the trial bit is decided from
+//     t = y - rem without ever forming 2*rem+b), validated by the model
+//     over all Div/Rem cases incl. div-zero and overflow.
+//   - Go's Mul64 limb decomposition is transcribed exactly (w0/t/w1/w2
+//     for hi; the lo middle coefficient uses the direct limb products,
+//     not w1 & mask - the naive form is WRONG by the carry from the
+//     (w0>>32) term, caught by the model on the all-max case).
+//   - Reverse/ReverseBytes narrow widths go through the 64-bit loop
+//     helpers then shift down (rev64(masked) >> 56 / >> 48 / >> 32).
+//
+// Deviations (all disclosed; model + mimic + demos agree):
+//   - Div y == 0 -> error 900437, Div y <= hi (y != 0) -> error 900438,
+//     Rem y == 0 -> error 900437 (Go panics divideError / overflowError
+//     in all three cases; encoding/binary 900419 precedent). On error
+//     the corpus returns quo/rem 0 with the error set.
+//   - Narrow-width inputs are masked to the width (models Go's uint8/
+//     16/32 parameter types); callers must pass values already in range
+//     or accept masking.
+//   - Add64/Sub64/Sub32 carry/borrow are taken as 0/1 per Go's chaining
+//     contract; other values are out of contract (Go's bit tricks are
+//     not defined for them either).
+//
+// Panics: none live (77648+ reserved). Target ids live: 900437 DIV_ZERO,
+// 900438 DIV_OVERFLOW. 900429 stays unassigned.
+//
+// The 23243 round-trip rule: math/bits has no marshal surface, so 23243
+// round-trips are N/A; the executed round-trip coverage is the demo 6
+// composition checks (Reverse(Reverse(x)) == x, RotateLeft inverse,
+// Add/Sub inverse, Mul/Div inverse) plus model round-trip keys.
+
+const GO_MATH_BITS_UINT_SIZE: i64 = 64;
+const GO_MATH_BITS_ERR_DIV_ZERO: i64 = 900437;
+const GO_MATH_BITS_ERR_DIV_OVERFLOW: i64 = 900438;
+
+struct GosMathBitsAddResult {
+    sum: u64,
+    carry_out: u64,
+}
+
+struct GosMathBitsSubResult {
+    diff: u64,
+    borrow_out: u64,
+}
+
+struct GosMathBitsMulResult {
+    hi: u64,
+    lo: u64,
+}
+
+struct GosMathBitsDivResult {
+    quo: u64,
+    rem: u64,
+    err: *GosError,
+}
+
+struct GosMathBitsRemResult {
+    rem: u64,
+    err: *GosError,
+}
+
+struct GosMathBitsDemoResult {
+    n: i64,
+    s: Vec<i64>,
+    err: *GosError,
+}
+
+// ---------- error message literals ----------
+
+fn __go_math_bits_lit_div_zero() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(105u8); v.push(110u8); v.push(116u8); v.push(101u8); v.push(103u8); v.push(101u8); v.push(114u8); v.push(32u8); v.push(100u8); v.push(105u8); v.push(118u8); v.push(105u8); v.push(100u8); v.push(101u8); v.push(32u8); v.push(98u8); v.push(121u8); v.push(32u8); v.push(122u8); v.push(101u8); v.push(114u8); v.push(111u8);
+    return v;
+}
+
+fn __go_math_bits_lit_div_overflow() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(105u8); v.push(110u8); v.push(116u8); v.push(101u8); v.push(103u8); v.push(101u8); v.push(114u8); v.push(32u8); v.push(111u8); v.push(118u8); v.push(101u8); v.push(114u8); v.push(102u8); v.push(108u8); v.push(111u8); v.push(119u8);
+    return v;
+}
+
+// ---------- internal helpers ----------
+
+// Bit length of a u64 (Go's Len64 shape; the final byte is resolved by
+// binary search, not a table). Returns 0 for x == 0.
+fn __go_math_bits_len64(x: u64) -> i64 {
+    if x == 0u64 {
+        return 0;
+    };
+    let v: u64 = x;
+    let n: i64 = 0;
+    if v >= 4294967296u64 {
+        v = v >> 32;
+        n = 32;
+    };
+    if v >= 65536u64 {
+        v = v >> 16;
+        n = n + 16;
+    };
+    if v >= 256u64 {
+        v = v >> 8;
+        n = n + 8;
+    };
+    if v >= 16u64 {
+        v = v >> 4;
+        n = n + 4;
+    };
+    if v >= 4u64 {
+        v = v >> 2;
+        n = n + 2;
+    };
+    if v >= 2u64 {
+        n = n + 1;
+    };
+    return n + 1;
+}
+
+// Trailing zero count; x == 0 returns 64 (callers handle narrow widths).
+fn __go_math_bits_tz64(x: u64) -> i64 {
+    if x == 0u64 {
+        return 64;
+    };
+    let n: i64 = 0;
+    let v: u64 = x;
+    while (v & 1u64) == 0u64 {
+        n = n + 1;
+        v = v >> 1;
+    }
+    return n;
+}
+
+// Population count (bit loop; max 64 iterations).
+fn __go_math_bits_ones64(x: u64) -> i64 {
+    let n: i64 = 0;
+    let v: u64 = x;
+    while v != 0u64 {
+        n = n + ((v & 1u64) as i64);
+        v = v >> 1;
+    }
+    return n;
+}
+
+// Bit reversal (loop; max 64 iterations).
+fn __go_math_bits_rev64(x: u64) -> u64 {
+    let r: u64 = 0u64;
+    let v: u64 = x;
+    let i: i64 = 0;
+    while i < 64 {
+        r = (r << 1) | (v & 1u64);
+        v = v >> 1;
+        i = i + 1;
+    }
+    return r;
+}
+
+// Byte reversal (loop; 8 iterations).
+fn __go_math_bits_revb64(x: u64) -> u64 {
+    let r: u64 = 0u64;
+    let v: u64 = x;
+    let i: i64 = 0;
+    while i < 8 {
+        r = (r << 8) | (v & 255u64);
+        v = v >> 8;
+        i = i + 1;
+    }
+    return r;
+}
+
+// Rotate left by k mod 64 (k reduced with while loops; identical to
+// Go's uint(k) & 63 for every k, incl. negative). s == 0 returns x:
+// a shift by 64 is out of range in SLA (Go's x >> 64 is 0 there).
+fn __go_math_bits_rotl64(x: u64, k: i64) -> u64 {
+    let s: i64 = k;
+    while s >= 64 {
+        s = s - 64;
+    }
+    while s < 0 {
+        s = s + 64;
+    }
+    if s == 0 {
+        return x;
+    };
+    return (x << (s as u64)) | (x >> ((64 - s) as u64));
+}
+
+// Rotate left within a narrow width (x masked; k reduced mod w).
+fn __go_math_bits_rotl_narrow(x: u64, k: i64, w: i64) -> u64 {
+    let m: u64 = (1u64 << (w as u64)) - 1u64;
+    let v: u64 = x & m;
+    let s: i64 = k;
+    while s >= w {
+        s = s - w;
+    }
+    while s < 0 {
+        s = s + w;
+    }
+    if s == 0 {
+        return v;
+    };
+    return ((v << (s as u64)) | (v >> ((w - s) as u64))) & m;
+}
+
+// Add with carry, limb-wise (s0, s1 < 2**33; no wrapping add anywhere).
+fn __go_math_bits_add64_raw(x: u64, y: u64, carry: u64) -> GosMathBitsAddResult {
+    let x0: u64 = x & 0xffffffffu64;
+    let x1: u64 = x >> 32;
+    let y0: u64 = y & 0xffffffffu64;
+    let y1: u64 = y >> 32;
+    let s0: u64 = x0 + y0 + carry;
+    let c0: u64 = s0 >> 32;
+    let s1: u64 = x1 + y1 + c0;
+    let c1: u64 = s1 >> 32;
+    return GosMathBitsAddResult { sum: (s0 & 0xffffffffu64) | ((s1 & 0xffffffffu64) << 32), carry_out: c1 };
+}
+
+// Sub with borrow, limb-wise (borrow in {0,1} per Go's chaining contract).
+fn __go_math_bits_sub64_raw(x: u64, y: u64, borrow: u64) -> GosMathBitsSubResult {
+    let x0: u64 = x & 0xffffffffu64;
+    let x1: u64 = x >> 32;
+    let y0: u64 = y & 0xffffffffu64;
+    let y1: u64 = y >> 32;
+    let d0: u64 = 0u64;
+    let b1: u64 = 0u64;
+    if x0 >= y0 + borrow {
+        d0 = x0 - y0 - borrow;
+        b1 = 0u64;
+    } else {
+        d0 = x0 + 4294967296u64 - y0 - borrow;
+        b1 = 1u64;
+    };
+    let d1: u64 = 0u64;
+    let b2: u64 = 0u64;
+    if x1 >= y1 + b1 {
+        d1 = x1 - y1 - b1;
+        b2 = 0u64;
+    } else {
+        d1 = x1 + 4294967296u64 - y1 - b1;
+        b2 = 1u64;
+    };
+    return GosMathBitsSubResult { diff: d0 | (d1 << 32), borrow_out: b2 };
+}
+
+// 64x64 -> 128 multiply (Go's limb decomposition; hi intermediate is
+// provably < 2**64 - 1 for all inputs, so no wrapping multiply is used).
+fn __go_math_bits_mul64_raw(x: u64, y: u64) -> GosMathBitsMulResult {
+    let x0: u64 = x & 0xffffffffu64;
+    let x1: u64 = x >> 32;
+    let y0: u64 = y & 0xffffffffu64;
+    let y1: u64 = y >> 32;
+    let w0: u64 = x0 * y0;
+    let t: u64 = x1 * y0 + (w0 >> 32);
+    let w1: u64 = (t & 0xffffffffu64) + x0 * y1;
+    let w2: u64 = t >> 32;
+    let hi: u64 = x1 * y1 + w2 + (w1 >> 32);
+    let m1: u64 = (x0 * y1) & 0xffffffffu64;
+    let m2: u64 = (x1 * y0) & 0xffffffffu64;
+    let lo0: u64 = w0 & 0xffffffffu64;
+    let lo1: u64 = (w0 >> 32) + m1 + m2;
+    let lo: u64 = lo0 | ((lo1 & 0xffffffffu64) << 32);
+    return GosMathBitsMulResult { hi: hi, lo: lo };
+}
+
+// 128/64 division, overflow-safe bit loop (rem < y invariant; the trial
+// bit is decided from t = y - rem without ever forming 2*rem + b).
+fn __go_math_bits_div64_raw(hi: u64, lo: u64, y: u64) -> GosMathBitsDivResult {
+    if y == 0u64 {
+        return GosMathBitsDivResult { quo: 0u64, rem: 0u64, err: go_errors_new_with_id(__go_math_bits_lit_div_zero(), GO_MATH_BITS_ERR_DIV_ZERO) };
+    };
+    if y <= hi {
+        return GosMathBitsDivResult { quo: 0u64, rem: 0u64, err: go_errors_new_with_id(__go_math_bits_lit_div_overflow(), GO_MATH_BITS_ERR_DIV_OVERFLOW) };
+    };
+    let quo: u64 = 0u64;
+    let rem: u64 = 0u64;
+    let i: i64 = 127;
+    while i >= 0 {
+        let b: u64 = 0u64;
+        if i >= 64 {
+            b = (hi >> ((i - 64) as u64)) & 1u64;
+        } else {
+            b = (lo >> (i as u64)) & 1u64;
+        };
+        let t: u64 = y - rem;
+        if rem >= t - b {
+            rem = rem - (t - b);
+            if i < 64 {
+                quo = quo | (1u64 << (i as u64));
+            };
+        } else {
+            rem = 2u64 * rem + b;
+        };
+        i = i - 1;
+    }
+    return GosMathBitsDivResult { quo: quo, rem: rem, err: go_errors_nil() };
+}
+
+// 128-bit remainder (same loop, no quotient; no overflow panic in Go).
+fn __go_math_bits_rem64_raw(hi: u64, lo: u64, y: u64) -> GosMathBitsRemResult {
+    if y == 0u64 {
+        return GosMathBitsRemResult { rem: 0u64, err: go_errors_new_with_id(__go_math_bits_lit_div_zero(), GO_MATH_BITS_ERR_DIV_ZERO) };
+    };
+    let rem: u64 = 0u64;
+    let i: i64 = 127;
+    while i >= 0 {
+        let b: u64 = 0u64;
+        if i >= 64 {
+            b = (hi >> ((i - 64) as u64)) & 1u64;
+        } else {
+            b = (lo >> (i as u64)) & 1u64;
+        };
+        let t: u64 = y - rem;
+        if rem >= t - b {
+            rem = rem - (t - b);
+        } else {
+            rem = 2u64 * rem + b;
+        };
+        i = i - 1;
+    }
+    return GosMathBitsRemResult { rem: rem, err: go_errors_nil() };
+}
+
+// 64/32 division via u64 widening (Go's Div32 shape; n < 2**64).
+fn __go_math_bits_div32_raw(hi: u64, lo: u64, y: u64) -> GosMathBitsDivResult {
+    let h: u64 = hi & 0xffffffffu64;
+    let l: u64 = lo & 0xffffffffu64;
+    let yy: u64 = y & 0xffffffffu64;
+    if yy == 0u64 {
+        return GosMathBitsDivResult { quo: 0u64, rem: 0u64, err: go_errors_new_with_id(__go_math_bits_lit_div_zero(), GO_MATH_BITS_ERR_DIV_ZERO) };
+    };
+    if yy <= h {
+        return GosMathBitsDivResult { quo: 0u64, rem: 0u64, err: go_errors_new_with_id(__go_math_bits_lit_div_overflow(), GO_MATH_BITS_ERR_DIV_OVERFLOW) };
+    };
+    let n: u64 = (h << 32) | l;
+    return GosMathBitsDivResult { quo: n / yy, rem: n % yy, err: go_errors_nil() };
+}
+
+// 64-bit remainder via u64 widening (Go's Rem32 shape; no overflow panic).
+fn __go_math_bits_rem32_raw(hi: u64, lo: u64, y: u64) -> GosMathBitsRemResult {
+    let h: u64 = hi & 0xffffffffu64;
+    let l: u64 = lo & 0xffffffffu64;
+    let yy: u64 = y & 0xffffffffu64;
+    if yy == 0u64 {
+        return GosMathBitsRemResult { rem: 0u64, err: go_errors_new_with_id(__go_math_bits_lit_div_zero(), GO_MATH_BITS_ERR_DIV_ZERO) };
+    };
+    let n: u64 = (h << 32) | l;
+    return GosMathBitsRemResult { rem: n % yy, err: go_errors_nil() };
+}
+
+// ---------- public API: leading zeros ----------
+
+fn go_math_bits_leading_zeros(x: u64) -> i64 {
+    return 64 - __go_math_bits_len64(x);
+}
+
+fn go_math_bits_leading_zeros8(x: u64) -> i64 {
+    return 8 - __go_math_bits_len64(x & 255u64);
+}
+
+fn go_math_bits_leading_zeros16(x: u64) -> i64 {
+    return 16 - __go_math_bits_len64(x & 65535u64);
+}
+
+fn go_math_bits_leading_zeros32(x: u64) -> i64 {
+    return 32 - __go_math_bits_len64(x & 0xffffffffu64);
+}
+
+fn go_math_bits_leading_zeros64(x: u64) -> i64 {
+    return 64 - __go_math_bits_len64(x);
+}
+
+// ---------- public API: trailing zeros ----------
+
+fn go_math_bits_trailing_zeros(x: u64) -> i64 {
+    return __go_math_bits_tz64(x);
+}
+
+fn go_math_bits_trailing_zeros8(x: u64) -> i64 {
+    let v: u64 = x & 255u64;
+    if v == 0u64 {
+        return 8;
+    };
+    return __go_math_bits_tz64(v);
+}
+
+fn go_math_bits_trailing_zeros16(x: u64) -> i64 {
+    let v: u64 = x & 65535u64;
+    if v == 0u64 {
+        return 16;
+    };
+    return __go_math_bits_tz64(v);
+}
+
+fn go_math_bits_trailing_zeros32(x: u64) -> i64 {
+    let v: u64 = x & 0xffffffffu64;
+    if v == 0u64 {
+        return 32;
+    };
+    return __go_math_bits_tz64(v);
+}
+
+fn go_math_bits_trailing_zeros64(x: u64) -> i64 {
+    return __go_math_bits_tz64(x);
+}
+
+// ---------- public API: ones count ----------
+
+fn go_math_bits_ones_count(x: u64) -> i64 {
+    return __go_math_bits_ones64(x);
+}
+
+fn go_math_bits_ones_count8(x: u64) -> i64 {
+    return __go_math_bits_ones64(x & 255u64);
+}
+
+fn go_math_bits_ones_count16(x: u64) -> i64 {
+    return __go_math_bits_ones64(x & 65535u64);
+}
+
+fn go_math_bits_ones_count32(x: u64) -> i64 {
+    return __go_math_bits_ones64(x & 0xffffffffu64);
+}
+
+fn go_math_bits_ones_count64(x: u64) -> i64 {
+    return __go_math_bits_ones64(x);
+}
+
+// ---------- public API: len ----------
+
+fn go_math_bits_len(x: u64) -> i64 {
+    return __go_math_bits_len64(x);
+}
+
+fn go_math_bits_len8(x: u64) -> i64 {
+    return __go_math_bits_len64(x & 255u64);
+}
+
+fn go_math_bits_len16(x: u64) -> i64 {
+    return __go_math_bits_len64(x & 65535u64);
+}
+
+fn go_math_bits_len32(x: u64) -> i64 {
+    return __go_math_bits_len64(x & 0xffffffffu64);
+}
+
+fn go_math_bits_len64(x: u64) -> i64 {
+    return __go_math_bits_len64(x);
+}
+
+// ---------- public API: rotate left ----------
+
+fn go_math_bits_rotate_left(x: u64, k: i64) -> u64 {
+    return __go_math_bits_rotl64(x, k);
+}
+
+fn go_math_bits_rotate_left8(x: u64, k: i64) -> u64 {
+    return __go_math_bits_rotl_narrow(x, k, 8);
+}
+
+fn go_math_bits_rotate_left16(x: u64, k: i64) -> u64 {
+    return __go_math_bits_rotl_narrow(x, k, 16);
+}
+
+fn go_math_bits_rotate_left32(x: u64, k: i64) -> u64 {
+    return __go_math_bits_rotl_narrow(x, k, 32);
+}
+
+fn go_math_bits_rotate_left64(x: u64, k: i64) -> u64 {
+    return __go_math_bits_rotl64(x, k);
+}
+
+// ---------- public API: reverse ----------
+
+fn go_math_bits_reverse(x: u64) -> u64 {
+    return __go_math_bits_rev64(x);
+}
+
+fn go_math_bits_reverse8(x: u64) -> u64 {
+    return __go_math_bits_rev64(x & 255u64) >> 56;
+}
+
+fn go_math_bits_reverse16(x: u64) -> u64 {
+    return __go_math_bits_rev64(x & 65535u64) >> 48;
+}
+
+fn go_math_bits_reverse32(x: u64) -> u64 {
+    return __go_math_bits_rev64(x & 0xffffffffu64) >> 32;
+}
+
+fn go_math_bits_reverse64(x: u64) -> u64 {
+    return __go_math_bits_rev64(x);
+}
+
+// ---------- public API: reverse bytes ----------
+
+fn go_math_bits_reverse_bytes(x: u64) -> u64 {
+    return __go_math_bits_revb64(x);
+}
+
+fn go_math_bits_reverse_bytes16(x: u64) -> u64 {
+    return __go_math_bits_revb64(x & 65535u64) >> 48;
+}
+
+fn go_math_bits_reverse_bytes32(x: u64) -> u64 {
+    return __go_math_bits_revb64(x & 0xffffffffu64) >> 32;
+}
+
+fn go_math_bits_reverse_bytes64(x: u64) -> u64 {
+    return __go_math_bits_revb64(x);
+}
+
+// ---------- public API: add / sub ----------
+
+fn go_math_bits_add(x: u64, y: u64, carry: u64) -> GosMathBitsAddResult {
+    return __go_math_bits_add64_raw(x, y, carry);
+}
+
+fn go_math_bits_add32(x: u64, y: u64, carry: u64) -> GosMathBitsAddResult {
+    let xx: u64 = x & 0xffffffffu64;
+    let yy: u64 = y & 0xffffffffu64;
+    let cc: u64 = carry & 0xffffffffu64;
+    let s: u64 = xx + yy + cc;
+    return GosMathBitsAddResult { sum: s & 0xffffffffu64, carry_out: s >> 32 };
+}
+
+fn go_math_bits_add64(x: u64, y: u64, carry: u64) -> GosMathBitsAddResult {
+    return __go_math_bits_add64_raw(x, y, carry);
+}
+
+fn go_math_bits_sub(x: u64, y: u64, borrow: u64) -> GosMathBitsSubResult {
+    return __go_math_bits_sub64_raw(x, y, borrow);
+}
+
+fn go_math_bits_sub32(x: u64, y: u64, borrow: u64) -> GosMathBitsSubResult {
+    let xx: u64 = x & 0xffffffffu64;
+    let yy: u64 = y & 0xffffffffu64;
+    let bb: u64 = borrow & 1u64;
+    let t: u64 = yy + bb;
+    if xx >= t {
+        return GosMathBitsSubResult { diff: xx - t, borrow_out: 0u64 };
+    };
+    return GosMathBitsSubResult { diff: xx + 4294967296u64 - t, borrow_out: 1u64 };
+}
+
+fn go_math_bits_sub64(x: u64, y: u64, borrow: u64) -> GosMathBitsSubResult {
+    return __go_math_bits_sub64_raw(x, y, borrow);
+}
+
+// ---------- public API: mul ----------
+
+fn go_math_bits_mul(x: u64, y: u64) -> GosMathBitsMulResult {
+    return __go_math_bits_mul64_raw(x, y);
+}
+
+fn go_math_bits_mul32(x: u64, y: u64) -> GosMathBitsMulResult {
+    let p: u64 = (x & 0xffffffffu64) * (y & 0xffffffffu64);
+    return GosMathBitsMulResult { hi: p >> 32, lo: p & 0xffffffffu64 };
+}
+
+fn go_math_bits_mul64(x: u64, y: u64) -> GosMathBitsMulResult {
+    return __go_math_bits_mul64_raw(x, y);
+}
+
+// ---------- public API: div / rem ----------
+
+fn go_math_bits_div(hi: u64, lo: u64, y: u64) -> GosMathBitsDivResult {
+    return __go_math_bits_div64_raw(hi, lo, y);
+}
+
+fn go_math_bits_div32(hi: u64, lo: u64, y: u64) -> GosMathBitsDivResult {
+    return __go_math_bits_div32_raw(hi, lo, y);
+}
+
+fn go_math_bits_div64(hi: u64, lo: u64, y: u64) -> GosMathBitsDivResult {
+    return __go_math_bits_div64_raw(hi, lo, y);
+}
+
+fn go_math_bits_rem(hi: u64, lo: u64, y: u64) -> GosMathBitsRemResult {
+    return __go_math_bits_rem64_raw(hi, lo, y);
+}
+
+fn go_math_bits_rem32(hi: u64, lo: u64, y: u64) -> GosMathBitsRemResult {
+    return __go_math_bits_rem32_raw(hi, lo, y);
+}
+
+fn go_math_bits_rem64(hi: u64, lo: u64, y: u64) -> GosMathBitsRemResult {
+    return __go_math_bits_rem64_raw(hi, lo, y);
+}
+fn __go_math_bits_demo_fail() -> GosMathBitsDemoResult {
+    return GosMathBitsDemoResult { n: -1, s: Vec::new(), err: go_errors_nil() };
+}
+
+fn go_math_bits_demo_unary64() -> GosMathBitsDemoResult {
+    if go_math_bits_leading_zeros64(0x0u64) != 64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_trailing_zeros64(0x0u64) != 64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_ones_count64(0x0u64) != 0 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_len64(0x0u64) != 0 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_leading_zeros64(0x1u64) != 63 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_trailing_zeros64(0x1u64) != 0 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_ones_count64(0x1u64) != 1 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_len64(0x1u64) != 1 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_leading_zeros64(0x2u64) != 62 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_trailing_zeros64(0x2u64) != 1 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_ones_count64(0x2u64) != 1 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_len64(0x2u64) != 2 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_leading_zeros64(0xffu64) != 56 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_trailing_zeros64(0xffu64) != 0 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_ones_count64(0xffu64) != 8 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_len64(0xffu64) != 8 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_leading_zeros64(0xffffu64) != 48 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_trailing_zeros64(0xffffu64) != 0 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_ones_count64(0xffffu64) != 16 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_len64(0xffffu64) != 16 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_leading_zeros64(0xffffffffu64) != 32 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_trailing_zeros64(0xffffffffu64) != 0 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_ones_count64(0xffffffffu64) != 32 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_len64(0xffffffffu64) != 32 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_leading_zeros64(0x100000000u64) != 31 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_trailing_zeros64(0x100000000u64) != 32 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_ones_count64(0x100000000u64) != 1 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_len64(0x100000000u64) != 33 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_leading_zeros64(0xffffffffffffffffu64) != 0 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_trailing_zeros64(0xffffffffffffffffu64) != 0 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_ones_count64(0xffffffffffffffffu64) != 64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_len64(0xffffffffffffffffu64) != 64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_leading_zeros64(0x8000000000000000u64) != 0 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_trailing_zeros64(0x8000000000000000u64) != 63 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_ones_count64(0x8000000000000000u64) != 1 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_len64(0x8000000000000000u64) != 64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_leading_zeros64(0xaaaaaaaaaaaaaaaau64) != 0 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_trailing_zeros64(0xaaaaaaaaaaaaaaaau64) != 1 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_ones_count64(0xaaaaaaaaaaaaaaaau64) != 32 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_len64(0xaaaaaaaaaaaaaaaau64) != 64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_leading_zeros64(0x5555555555555555u64) != 1 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_trailing_zeros64(0x5555555555555555u64) != 0 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_ones_count64(0x5555555555555555u64) != 32 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_len64(0x5555555555555555u64) != 63 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_leading_zeros64(0x123456789abcdef0u64) != 3 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_trailing_zeros64(0x123456789abcdef0u64) != 4 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_ones_count64(0x123456789abcdef0u64) != 32 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_len64(0x123456789abcdef0u64) != 61 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_leading_zeros64(0x8000000000000001u64) != 0 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_trailing_zeros64(0x8000000000000001u64) != 0 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_ones_count64(0x8000000000000001u64) != 2 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_len64(0x8000000000000001u64) != 64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_leading_zeros64(0xffffffffu64) != 32 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_trailing_zeros64(0xffffffffu64) != 0 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_ones_count64(0xffffffffu64) != 32 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_len64(0xffffffffu64) != 32 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_leading_zeros64(0xffffffff00000000u64) != 0 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_trailing_zeros64(0xffffffff00000000u64) != 32 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_ones_count64(0xffffffff00000000u64) != 32 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_len64(0xffffffff00000000u64) != 64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_leading_zeros64(0xf0f0f0f0f0f0f0fu64) != 4 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_trailing_zeros64(0xf0f0f0f0f0f0f0fu64) != 0 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_ones_count64(0xf0f0f0f0f0f0f0fu64) != 32 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_len64(0xf0f0f0f0f0f0f0fu64) != 60 {
+        return __go_math_bits_demo_fail();
+    };
+    return GosMathBitsDemoResult { n: 64, s: Vec::new(), err: go_errors_nil() };
+}
+
+fn go_math_bits_demo_unary_narrow() -> GosMathBitsDemoResult {
+    if go_math_bits_leading_zeros8(0x0u64) != 8 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_trailing_zeros8(0x0u64) != 8 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_ones_count8(0x0u64) != 0 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_len8(0x0u64) != 0 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_leading_zeros16(0x0u64) != 16 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_trailing_zeros16(0x0u64) != 16 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_ones_count16(0x0u64) != 0 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_len16(0x0u64) != 0 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_leading_zeros32(0x0u64) != 32 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_trailing_zeros32(0x0u64) != 32 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_ones_count32(0x0u64) != 0 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_len32(0x0u64) != 0 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_leading_zeros8(0x1u64) != 7 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_trailing_zeros8(0x1u64) != 0 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_ones_count8(0x1u64) != 1 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_len8(0x1u64) != 1 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_leading_zeros16(0x1u64) != 15 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_trailing_zeros16(0x1u64) != 0 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_ones_count16(0x1u64) != 1 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_len16(0x1u64) != 1 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_leading_zeros32(0x1u64) != 31 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_trailing_zeros32(0x1u64) != 0 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_ones_count32(0x1u64) != 1 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_len32(0x1u64) != 1 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_leading_zeros8(0xffu64) != 0 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_trailing_zeros8(0xffu64) != 0 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_ones_count8(0xffu64) != 8 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_len8(0xffu64) != 8 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_leading_zeros16(0xffu64) != 8 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_trailing_zeros16(0xffu64) != 0 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_ones_count16(0xffu64) != 8 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_len16(0xffu64) != 8 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_leading_zeros32(0xffu64) != 24 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_trailing_zeros32(0xffu64) != 0 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_ones_count32(0xffu64) != 8 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_len32(0xffu64) != 8 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_leading_zeros8(0x100u64) != 8 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_trailing_zeros8(0x100u64) != 8 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_ones_count8(0x100u64) != 0 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_len8(0x100u64) != 0 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_leading_zeros16(0x100u64) != 7 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_trailing_zeros16(0x100u64) != 8 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_ones_count16(0x100u64) != 1 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_len16(0x100u64) != 9 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_leading_zeros32(0x100u64) != 23 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_trailing_zeros32(0x100u64) != 8 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_ones_count32(0x100u64) != 1 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_len32(0x100u64) != 9 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_leading_zeros8(0xffffu64) != 0 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_trailing_zeros8(0xffffu64) != 0 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_ones_count8(0xffffu64) != 8 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_len8(0xffffu64) != 8 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_leading_zeros16(0xffffu64) != 0 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_trailing_zeros16(0xffffu64) != 0 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_ones_count16(0xffffu64) != 16 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_len16(0xffffu64) != 16 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_leading_zeros32(0xffffu64) != 16 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_trailing_zeros32(0xffffu64) != 0 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_ones_count32(0xffffu64) != 16 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_len32(0xffffu64) != 16 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_leading_zeros8(0x10000u64) != 8 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_trailing_zeros8(0x10000u64) != 8 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_ones_count8(0x10000u64) != 0 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_len8(0x10000u64) != 0 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_leading_zeros16(0x10000u64) != 16 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_trailing_zeros16(0x10000u64) != 16 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_ones_count16(0x10000u64) != 0 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_len16(0x10000u64) != 0 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_leading_zeros32(0x10000u64) != 15 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_trailing_zeros32(0x10000u64) != 16 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_ones_count32(0x10000u64) != 1 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_len32(0x10000u64) != 17 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_leading_zeros8(0xffffffffu64) != 0 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_trailing_zeros8(0xffffffffu64) != 0 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_ones_count8(0xffffffffu64) != 8 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_len8(0xffffffffu64) != 8 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_leading_zeros16(0xffffffffu64) != 0 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_trailing_zeros16(0xffffffffu64) != 0 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_ones_count16(0xffffffffu64) != 16 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_len16(0xffffffffu64) != 16 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_leading_zeros32(0xffffffffu64) != 0 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_trailing_zeros32(0xffffffffu64) != 0 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_ones_count32(0xffffffffu64) != 32 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_len32(0xffffffffu64) != 32 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_leading_zeros8(0x8000000000000000u64) != 8 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_trailing_zeros8(0x8000000000000000u64) != 8 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_ones_count8(0x8000000000000000u64) != 0 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_len8(0x8000000000000000u64) != 0 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_leading_zeros16(0x8000000000000000u64) != 16 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_trailing_zeros16(0x8000000000000000u64) != 16 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_ones_count16(0x8000000000000000u64) != 0 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_len16(0x8000000000000000u64) != 0 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_leading_zeros32(0x8000000000000000u64) != 32 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_trailing_zeros32(0x8000000000000000u64) != 32 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_ones_count32(0x8000000000000000u64) != 0 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_len32(0x8000000000000000u64) != 0 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_leading_zeros8(0xaaaaaaaaaaaaaaaau64) != 0 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_trailing_zeros8(0xaaaaaaaaaaaaaaaau64) != 1 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_ones_count8(0xaaaaaaaaaaaaaaaau64) != 4 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_len8(0xaaaaaaaaaaaaaaaau64) != 8 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_leading_zeros16(0xaaaaaaaaaaaaaaaau64) != 0 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_trailing_zeros16(0xaaaaaaaaaaaaaaaau64) != 1 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_ones_count16(0xaaaaaaaaaaaaaaaau64) != 8 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_len16(0xaaaaaaaaaaaaaaaau64) != 16 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_leading_zeros32(0xaaaaaaaaaaaaaaaau64) != 0 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_trailing_zeros32(0xaaaaaaaaaaaaaaaau64) != 1 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_ones_count32(0xaaaaaaaaaaaaaaaau64) != 16 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_len32(0xaaaaaaaaaaaaaaaau64) != 32 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_leading_zeros8(0x123456789abcdef0u64) != 0 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_trailing_zeros8(0x123456789abcdef0u64) != 4 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_ones_count8(0x123456789abcdef0u64) != 4 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_len8(0x123456789abcdef0u64) != 8 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_leading_zeros16(0x123456789abcdef0u64) != 0 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_trailing_zeros16(0x123456789abcdef0u64) != 4 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_ones_count16(0x123456789abcdef0u64) != 10 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_len16(0x123456789abcdef0u64) != 16 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_leading_zeros32(0x123456789abcdef0u64) != 0 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_trailing_zeros32(0x123456789abcdef0u64) != 4 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_ones_count32(0x123456789abcdef0u64) != 19 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_len32(0x123456789abcdef0u64) != 32 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_leading_zeros8(0x8000000000000001u64) != 7 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_trailing_zeros8(0x8000000000000001u64) != 0 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_ones_count8(0x8000000000000001u64) != 1 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_len8(0x8000000000000001u64) != 1 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_leading_zeros16(0x8000000000000001u64) != 15 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_trailing_zeros16(0x8000000000000001u64) != 0 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_ones_count16(0x8000000000000001u64) != 1 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_len16(0x8000000000000001u64) != 1 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_leading_zeros32(0x8000000000000001u64) != 31 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_trailing_zeros32(0x8000000000000001u64) != 0 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_ones_count32(0x8000000000000001u64) != 1 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_len32(0x8000000000000001u64) != 1 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_leading_zeros8(0xffffffffu64) != 0 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_trailing_zeros8(0xffffffffu64) != 0 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_ones_count8(0xffffffffu64) != 8 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_len8(0xffffffffu64) != 8 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_leading_zeros16(0xffffffffu64) != 0 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_trailing_zeros16(0xffffffffu64) != 0 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_ones_count16(0xffffffffu64) != 16 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_len16(0xffffffffu64) != 16 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_leading_zeros32(0xffffffffu64) != 0 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_trailing_zeros32(0xffffffffu64) != 0 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_ones_count32(0xffffffffu64) != 32 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_len32(0xffffffffu64) != 32 {
+        return __go_math_bits_demo_fail();
+    };
+    return GosMathBitsDemoResult { n: 144, s: Vec::new(), err: go_errors_nil() };
+}
+
+fn go_math_bits_demo_rotate_reverse() -> GosMathBitsDemoResult {
+    if go_math_bits_rotate_left64(0x0u64, -1) != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left64(0x0u64, 0) != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left64(0x0u64, 1) != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left64(0x0u64, 63) != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left64(0x0u64, 64) != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left64(0x0u64, 65) != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_reverse64(0x0u64) != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_reverse_bytes64(0x0u64) != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left64(0x1u64, -1) != 0x8000000000000000u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left64(0x1u64, 0) != 0x1u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left64(0x1u64, 1) != 0x2u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left64(0x1u64, 63) != 0x8000000000000000u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left64(0x1u64, 64) != 0x1u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left64(0x1u64, 65) != 0x2u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_reverse64(0x1u64) != 0x8000000000000000u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_reverse_bytes64(0x1u64) != 0x100000000000000u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left64(0xffu64, -1) != 0x800000000000007fu64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left64(0xffu64, 0) != 0xffu64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left64(0xffu64, 1) != 0x1feu64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left64(0xffu64, 63) != 0x800000000000007fu64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left64(0xffu64, 64) != 0xffu64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left64(0xffu64, 65) != 0x1feu64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_reverse64(0xffu64) != 0xff00000000000000u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_reverse_bytes64(0xffu64) != 0xff00000000000000u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left64(0xffffffffu64, -1) != 0x800000007fffffffu64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left64(0xffffffffu64, 0) != 0xffffffffu64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left64(0xffffffffu64, 1) != 0x1fffffffeu64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left64(0xffffffffu64, 63) != 0x800000007fffffffu64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left64(0xffffffffu64, 64) != 0xffffffffu64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left64(0xffffffffu64, 65) != 0x1fffffffeu64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_reverse64(0xffffffffu64) != 0xffffffff00000000u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_reverse_bytes64(0xffffffffu64) != 0xffffffff00000000u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left64(0x8000000000000000u64, -1) != 0x4000000000000000u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left64(0x8000000000000000u64, 0) != 0x8000000000000000u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left64(0x8000000000000000u64, 1) != 0x1u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left64(0x8000000000000000u64, 63) != 0x4000000000000000u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left64(0x8000000000000000u64, 64) != 0x8000000000000000u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left64(0x8000000000000000u64, 65) != 0x1u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_reverse64(0x8000000000000000u64) != 0x1u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_reverse_bytes64(0x8000000000000000u64) != 0x80u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left64(0xaaaaaaaaaaaaaaaau64, -1) != 0x5555555555555555u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left64(0xaaaaaaaaaaaaaaaau64, 0) != 0xaaaaaaaaaaaaaaaau64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left64(0xaaaaaaaaaaaaaaaau64, 1) != 0x5555555555555555u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left64(0xaaaaaaaaaaaaaaaau64, 63) != 0x5555555555555555u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left64(0xaaaaaaaaaaaaaaaau64, 64) != 0xaaaaaaaaaaaaaaaau64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left64(0xaaaaaaaaaaaaaaaau64, 65) != 0x5555555555555555u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_reverse64(0xaaaaaaaaaaaaaaaau64) != 0x5555555555555555u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_reverse_bytes64(0xaaaaaaaaaaaaaaaau64) != 0xaaaaaaaaaaaaaaaau64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left64(0x123456789abcdef0u64, -1) != 0x91a2b3c4d5e6f78u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left64(0x123456789abcdef0u64, 0) != 0x123456789abcdef0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left64(0x123456789abcdef0u64, 1) != 0x2468acf13579bde0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left64(0x123456789abcdef0u64, 63) != 0x91a2b3c4d5e6f78u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left64(0x123456789abcdef0u64, 64) != 0x123456789abcdef0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left64(0x123456789abcdef0u64, 65) != 0x2468acf13579bde0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_reverse64(0x123456789abcdef0u64) != 0xf7b3d591e6a2c48u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_reverse_bytes64(0x123456789abcdef0u64) != 0xf0debc9a78563412u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left64(0x101010101010101u64, -1) != 0x8080808080808080u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left64(0x101010101010101u64, 0) != 0x101010101010101u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left64(0x101010101010101u64, 1) != 0x202020202020202u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left64(0x101010101010101u64, 63) != 0x8080808080808080u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left64(0x101010101010101u64, 64) != 0x101010101010101u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left64(0x101010101010101u64, 65) != 0x202020202020202u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_reverse64(0x101010101010101u64) != 0x8080808080808080u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_reverse_bytes64(0x101010101010101u64) != 0x101010101010101u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left8(0x0u64, -1) != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left8(0x0u64, 0) != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left8(0x0u64, 7) != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left16(0x0u64, -1) != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left16(0x0u64, 0) != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left16(0x0u64, 7) != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left32(0x0u64, -1) != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left32(0x0u64, 0) != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left32(0x0u64, 7) != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_reverse8(0x0u64) != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_reverse16(0x0u64) != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_reverse32(0x0u64) != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_reverse_bytes16(0x0u64) != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_reverse_bytes32(0x0u64) != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left8(0x1u64, -1) != 0x80u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left8(0x1u64, 0) != 0x1u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left8(0x1u64, 7) != 0x80u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left16(0x1u64, -1) != 0x8000u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left16(0x1u64, 0) != 0x1u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left16(0x1u64, 7) != 0x80u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left32(0x1u64, -1) != 0x80000000u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left32(0x1u64, 0) != 0x1u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left32(0x1u64, 7) != 0x80u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_reverse8(0x1u64) != 0x80u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_reverse16(0x1u64) != 0x8000u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_reverse32(0x1u64) != 0x80000000u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_reverse_bytes16(0x1u64) != 0x100u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_reverse_bytes32(0x1u64) != 0x1000000u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left8(0xffu64, -1) != 0xffu64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left8(0xffu64, 0) != 0xffu64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left8(0xffu64, 7) != 0xffu64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left16(0xffu64, -1) != 0x807fu64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left16(0xffu64, 0) != 0xffu64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left16(0xffu64, 7) != 0x7f80u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left32(0xffu64, -1) != 0x8000007fu64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left32(0xffu64, 0) != 0xffu64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left32(0xffu64, 7) != 0x7f80u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_reverse8(0xffu64) != 0xffu64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_reverse16(0xffu64) != 0xff00u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_reverse32(0xffu64) != 0xff000000u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_reverse_bytes16(0xffu64) != 0xff00u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_reverse_bytes32(0xffu64) != 0xff000000u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left8(0xffffu64, -1) != 0xffu64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left8(0xffffu64, 0) != 0xffu64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left8(0xffffu64, 7) != 0xffu64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left16(0xffffu64, -1) != 0xffffu64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left16(0xffffu64, 0) != 0xffffu64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left16(0xffffu64, 7) != 0xffffu64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left32(0xffffu64, -1) != 0x80007fffu64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left32(0xffffu64, 0) != 0xffffu64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left32(0xffffu64, 7) != 0x7fff80u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_reverse8(0xffffu64) != 0xffu64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_reverse16(0xffffu64) != 0xffffu64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_reverse32(0xffffu64) != 0xffff0000u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_reverse_bytes16(0xffffu64) != 0xffffu64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_reverse_bytes32(0xffffu64) != 0xffff0000u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left8(0xffffffffu64, -1) != 0xffu64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left8(0xffffffffu64, 0) != 0xffu64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left8(0xffffffffu64, 7) != 0xffu64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left16(0xffffffffu64, -1) != 0xffffu64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left16(0xffffffffu64, 0) != 0xffffu64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left16(0xffffffffu64, 7) != 0xffffu64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left32(0xffffffffu64, -1) != 0xffffffffu64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left32(0xffffffffu64, 0) != 0xffffffffu64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left32(0xffffffffu64, 7) != 0xffffffffu64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_reverse8(0xffffffffu64) != 0xffu64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_reverse16(0xffffffffu64) != 0xffffu64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_reverse32(0xffffffffu64) != 0xffffffffu64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_reverse_bytes16(0xffffffffu64) != 0xffffu64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_reverse_bytes32(0xffffffffu64) != 0xffffffffu64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left8(0x8000000000000000u64, -1) != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left8(0x8000000000000000u64, 0) != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left8(0x8000000000000000u64, 7) != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left16(0x8000000000000000u64, -1) != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left16(0x8000000000000000u64, 0) != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left16(0x8000000000000000u64, 7) != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left32(0x8000000000000000u64, -1) != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left32(0x8000000000000000u64, 0) != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left32(0x8000000000000000u64, 7) != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_reverse8(0x8000000000000000u64) != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_reverse16(0x8000000000000000u64) != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_reverse32(0x8000000000000000u64) != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_reverse_bytes16(0x8000000000000000u64) != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_reverse_bytes32(0x8000000000000000u64) != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    return GosMathBitsDemoResult { n: 148, s: Vec::new(), err: go_errors_nil() };
+}
+
+fn go_math_bits_demo_add_sub() -> GosMathBitsDemoResult {
+    let t0 = go_math_bits_add64(0x0u64, 0x0u64, 0u64);
+    if t0.sum != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t0.carry_out != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    let t1 = go_math_bits_sub64(0x0u64, 0x0u64, 0u64);
+    if t1.diff != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t1.borrow_out != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    let t2 = go_math_bits_add32(0x0u64, 0x0u64, 0u64);
+    if t2.sum != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t2.carry_out != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    let t3 = go_math_bits_sub32(0x0u64, 0x0u64, 0u64);
+    if t3.diff != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t3.borrow_out != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    let t4 = go_math_bits_add64(0x0u64, 0x0u64, 1u64);
+    if t4.sum != 0x1u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t4.carry_out != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    let t5 = go_math_bits_sub64(0x0u64, 0x0u64, 1u64);
+    if t5.diff != 0xffffffffffffffffu64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t5.borrow_out != 0x1u64 {
+        return __go_math_bits_demo_fail();
+    };
+    let t6 = go_math_bits_add32(0x0u64, 0x0u64, 1u64);
+    if t6.sum != 0x1u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t6.carry_out != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    let t7 = go_math_bits_sub32(0x0u64, 0x0u64, 1u64);
+    if t7.diff != 0xffffffffu64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t7.borrow_out != 0x1u64 {
+        return __go_math_bits_demo_fail();
+    };
+    let t8 = go_math_bits_add64(0xffffffffffffffffu64, 0xffffffffffffffffu64, 1u64);
+    if t8.sum != 0xffffffffffffffffu64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t8.carry_out != 0x1u64 {
+        return __go_math_bits_demo_fail();
+    };
+    let t9 = go_math_bits_sub64(0xffffffffffffffffu64, 0xffffffffffffffffu64, 1u64);
+    if t9.diff != 0xffffffffffffffffu64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t9.borrow_out != 0x1u64 {
+        return __go_math_bits_demo_fail();
+    };
+    let t10 = go_math_bits_add32(0xffffffffffffffffu64, 0xffffffffffffffffu64, 1u64);
+    if t10.sum != 0xffffffffu64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t10.carry_out != 0x1u64 {
+        return __go_math_bits_demo_fail();
+    };
+    let t11 = go_math_bits_sub32(0xffffffffffffffffu64, 0xffffffffffffffffu64, 1u64);
+    if t11.diff != 0xffffffffu64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t11.borrow_out != 0x1u64 {
+        return __go_math_bits_demo_fail();
+    };
+    let t12 = go_math_bits_add64(0xffffffffffffffffu64, 0x0u64, 1u64);
+    if t12.sum != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t12.carry_out != 0x1u64 {
+        return __go_math_bits_demo_fail();
+    };
+    let t13 = go_math_bits_sub64(0xffffffffffffffffu64, 0x0u64, 1u64);
+    if t13.diff != 0xfffffffffffffffeu64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t13.borrow_out != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    let t14 = go_math_bits_add32(0xffffffffffffffffu64, 0x0u64, 1u64);
+    if t14.sum != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t14.carry_out != 0x1u64 {
+        return __go_math_bits_demo_fail();
+    };
+    let t15 = go_math_bits_sub32(0xffffffffffffffffu64, 0x0u64, 1u64);
+    if t15.diff != 0xfffffffeu64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t15.borrow_out != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    let t16 = go_math_bits_add64(0x0u64, 0xffffffffffffffffu64, 1u64);
+    if t16.sum != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t16.carry_out != 0x1u64 {
+        return __go_math_bits_demo_fail();
+    };
+    let t17 = go_math_bits_sub64(0x0u64, 0xffffffffffffffffu64, 1u64);
+    if t17.diff != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t17.borrow_out != 0x1u64 {
+        return __go_math_bits_demo_fail();
+    };
+    let t18 = go_math_bits_add32(0x0u64, 0xffffffffffffffffu64, 1u64);
+    if t18.sum != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t18.carry_out != 0x1u64 {
+        return __go_math_bits_demo_fail();
+    };
+    let t19 = go_math_bits_sub32(0x0u64, 0xffffffffffffffffu64, 1u64);
+    if t19.diff != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t19.borrow_out != 0x1u64 {
+        return __go_math_bits_demo_fail();
+    };
+    let t20 = go_math_bits_add64(0x8000000000000000u64, 0x8000000000000000u64, 1u64);
+    if t20.sum != 0x1u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t20.carry_out != 0x1u64 {
+        return __go_math_bits_demo_fail();
+    };
+    let t21 = go_math_bits_sub64(0x8000000000000000u64, 0x8000000000000000u64, 1u64);
+    if t21.diff != 0xffffffffffffffffu64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t21.borrow_out != 0x1u64 {
+        return __go_math_bits_demo_fail();
+    };
+    let t22 = go_math_bits_add32(0x8000000000000000u64, 0x8000000000000000u64, 1u64);
+    if t22.sum != 0x1u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t22.carry_out != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    let t23 = go_math_bits_sub32(0x8000000000000000u64, 0x8000000000000000u64, 1u64);
+    if t23.diff != 0xffffffffu64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t23.borrow_out != 0x1u64 {
+        return __go_math_bits_demo_fail();
+    };
+    let t24 = go_math_bits_add64(0x1u64, 0xffffffffffffffffu64, 1u64);
+    if t24.sum != 0x1u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t24.carry_out != 0x1u64 {
+        return __go_math_bits_demo_fail();
+    };
+    let t25 = go_math_bits_sub64(0x1u64, 0xffffffffffffffffu64, 1u64);
+    if t25.diff != 0x1u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t25.borrow_out != 0x1u64 {
+        return __go_math_bits_demo_fail();
+    };
+    let t26 = go_math_bits_add32(0x1u64, 0xffffffffffffffffu64, 1u64);
+    if t26.sum != 0x1u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t26.carry_out != 0x1u64 {
+        return __go_math_bits_demo_fail();
+    };
+    let t27 = go_math_bits_sub32(0x1u64, 0xffffffffffffffffu64, 1u64);
+    if t27.diff != 0x1u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t27.borrow_out != 0x1u64 {
+        return __go_math_bits_demo_fail();
+    };
+    let t28 = go_math_bits_add64(0x123456789abcdef0u64, 0xfedcba987654321u64, 1u64);
+    if t28.sum != 0x2222222222222212u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t28.carry_out != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    let t29 = go_math_bits_sub64(0x123456789abcdef0u64, 0xfedcba987654321u64, 1u64);
+    if t29.diff != 0x2468acf13579bceu64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t29.borrow_out != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    let t30 = go_math_bits_add32(0x123456789abcdef0u64, 0xfedcba987654321u64, 1u64);
+    if t30.sum != 0x22222212u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t30.carry_out != 0x1u64 {
+        return __go_math_bits_demo_fail();
+    };
+    let t31 = go_math_bits_sub32(0x123456789abcdef0u64, 0xfedcba987654321u64, 1u64);
+    if t31.diff != 0x13579bceu64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t31.borrow_out != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    let t32 = go_math_bits_add64(0xffffffff00000000u64, 0xffffffffu64, 1u64);
+    if t32.sum != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t32.carry_out != 0x1u64 {
+        return __go_math_bits_demo_fail();
+    };
+    let t33 = go_math_bits_sub64(0xffffffff00000000u64, 0xffffffffu64, 1u64);
+    if t33.diff != 0xfffffffe00000000u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t33.borrow_out != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    let t34 = go_math_bits_add32(0xffffffff00000000u64, 0xffffffffu64, 1u64);
+    if t34.sum != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t34.carry_out != 0x1u64 {
+        return __go_math_bits_demo_fail();
+    };
+    let t35 = go_math_bits_sub32(0xffffffff00000000u64, 0xffffffffu64, 1u64);
+    if t35.diff != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t35.borrow_out != 0x1u64 {
+        return __go_math_bits_demo_fail();
+    };
+    let t36 = go_math_bits_add64(0x8000000000000000u64, 0x1u64, 0u64);
+    if t36.sum != 0x8000000000000001u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t36.carry_out != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    let t37 = go_math_bits_sub64(0x8000000000000000u64, 0x1u64, 0u64);
+    if t37.diff != 0x7fffffffffffffffu64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t37.borrow_out != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    let t38 = go_math_bits_add32(0x8000000000000000u64, 0x1u64, 0u64);
+    if t38.sum != 0x1u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t38.carry_out != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    let t39 = go_math_bits_sub32(0x8000000000000000u64, 0x1u64, 0u64);
+    if t39.diff != 0xffffffffu64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t39.borrow_out != 0x1u64 {
+        return __go_math_bits_demo_fail();
+    };
+    let t40 = go_math_bits_add64(0xffffffffffffffffu64, 0xffffffffffffffffu64, 0u64);
+    if t40.sum != 0xfffffffffffffffeu64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t40.carry_out != 0x1u64 {
+        return __go_math_bits_demo_fail();
+    };
+    let t41 = go_math_bits_sub64(0xffffffffffffffffu64, 0xffffffffffffffffu64, 0u64);
+    if t41.diff != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t41.borrow_out != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    let t42 = go_math_bits_add32(0xffffffffffffffffu64, 0xffffffffffffffffu64, 0u64);
+    if t42.sum != 0xfffffffeu64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t42.carry_out != 0x1u64 {
+        return __go_math_bits_demo_fail();
+    };
+    let t43 = go_math_bits_sub32(0xffffffffffffffffu64, 0xffffffffffffffffu64, 0u64);
+    if t43.diff != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t43.borrow_out != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    let t44 = go_math_bits_add64(0x1u64, 0x8000000000000000u64, 0u64);
+    if t44.sum != 0x8000000000000001u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t44.carry_out != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    let t45 = go_math_bits_sub64(0x1u64, 0x8000000000000000u64, 0u64);
+    if t45.diff != 0x8000000000000001u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t45.borrow_out != 0x1u64 {
+        return __go_math_bits_demo_fail();
+    };
+    let t46 = go_math_bits_add32(0x1u64, 0x8000000000000000u64, 0u64);
+    if t46.sum != 0x1u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t46.carry_out != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    let t47 = go_math_bits_sub32(0x1u64, 0x8000000000000000u64, 0u64);
+    if t47.diff != 0x1u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t47.borrow_out != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    let t48 = go_math_bits_add32(0xffffffffu64, 0xffffffffu64, 4294967295u64);
+    if t48.sum != 0xfffffffdu64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t48.carry_out != 0x2u64 {
+        return __go_math_bits_demo_fail();
+    };
+    let t49 = go_math_bits_add32(0x0u64, 0x0u64, 4294967295u64);
+    if t49.sum != 0xffffffffu64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t49.carry_out != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    return GosMathBitsDemoResult { n: 100, s: Vec::new(), err: go_errors_nil() };
+}
+
+fn go_math_bits_demo_mul_div_rem() -> GosMathBitsDemoResult {
+    let t0 = go_math_bits_mul64(0x0u64, 0x0u64);
+    if t0.hi != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t0.lo != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    let t1 = go_math_bits_mul32(0x0u64, 0x0u64);
+    if t1.hi != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t1.lo != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    let t2 = go_math_bits_mul64(0x1u64, 0xffffffffffffffffu64);
+    if t2.hi != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t2.lo != 0xffffffffffffffffu64 {
+        return __go_math_bits_demo_fail();
+    };
+    let t3 = go_math_bits_mul32(0x1u64, 0xffffffffffffffffu64);
+    if t3.hi != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t3.lo != 0xffffffffu64 {
+        return __go_math_bits_demo_fail();
+    };
+    let t4 = go_math_bits_mul64(0xffffffffffffffffu64, 0xffffffffffffffffu64);
+    if t4.hi != 0xfffffffffffffffeu64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t4.lo != 0x1u64 {
+        return __go_math_bits_demo_fail();
+    };
+    let t5 = go_math_bits_mul32(0xffffffffffffffffu64, 0xffffffffffffffffu64);
+    if t5.hi != 0xfffffffeu64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t5.lo != 0x1u64 {
+        return __go_math_bits_demo_fail();
+    };
+    let t6 = go_math_bits_mul64(0xffffffffu64, 0xffffffffu64);
+    if t6.hi != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t6.lo != 0xfffffffe00000001u64 {
+        return __go_math_bits_demo_fail();
+    };
+    let t7 = go_math_bits_mul32(0xffffffffu64, 0xffffffffu64);
+    if t7.hi != 0xfffffffeu64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t7.lo != 0x1u64 {
+        return __go_math_bits_demo_fail();
+    };
+    let t8 = go_math_bits_mul64(0x100000000u64, 0x100000000u64);
+    if t8.hi != 0x1u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t8.lo != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    let t9 = go_math_bits_mul32(0x100000000u64, 0x100000000u64);
+    if t9.hi != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t9.lo != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    let t10 = go_math_bits_mul64(0x8000000000000000u64, 0x2u64);
+    if t10.hi != 0x1u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t10.lo != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    let t11 = go_math_bits_mul32(0x8000000000000000u64, 0x2u64);
+    if t11.hi != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t11.lo != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    let t12 = go_math_bits_mul64(0x123456789abcdef0u64, 0xfedcba987654321u64);
+    if t12.hi != 0x121fa00ad77d742u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t12.lo != 0x2236d88fe5618cf0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    let t13 = go_math_bits_mul32(0x123456789abcdef0u64, 0xfedcba987654321u64);
+    if t13.hi != 0x51d6cea7u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t13.lo != 0xe5618cf0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    let t14 = go_math_bits_mul64(0x2u64, 0x3u64);
+    if t14.hi != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t14.lo != 0x6u64 {
+        return __go_math_bits_demo_fail();
+    };
+    let t15 = go_math_bits_mul32(0x2u64, 0x3u64);
+    if t15.hi != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t15.lo != 0x6u64 {
+        return __go_math_bits_demo_fail();
+    };
+    let t16 = go_math_bits_mul64(0x100000001u64, 0x100000001u64);
+    if t16.hi != 0x1u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t16.lo != 0x200000001u64 {
+        return __go_math_bits_demo_fail();
+    };
+    let t17 = go_math_bits_mul32(0x100000001u64, 0x100000001u64);
+    if t17.hi != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t17.lo != 0x1u64 {
+        return __go_math_bits_demo_fail();
+    };
+    let t18 = go_math_bits_mul64(0xffffffff00000000u64, 0xffffffffu64);
+    if t18.hi != 0xfffffffeu64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t18.lo != 0x100000000u64 {
+        return __go_math_bits_demo_fail();
+    };
+    let t19 = go_math_bits_mul32(0xffffffff00000000u64, 0xffffffffu64);
+    if t19.hi != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t19.lo != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    let t20 = go_math_bits_div64(0x0u64, 0x1u64, 0x1u64);
+    if t20.quo != 0x1u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t20.rem != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t20.err != go_errors_nil() {
+        return __go_math_bits_demo_fail();
+    };
+    let t21 = go_math_bits_rem64(0x0u64, 0x1u64, 0x1u64);
+    if t21.rem != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t21.err != go_errors_nil() {
+        return __go_math_bits_demo_fail();
+    };
+    let t22 = go_math_bits_div32(0x0u64, 0x1u64, 0x1u64);
+    if t22.quo != 0x1u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t22.rem != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t22.err != go_errors_nil() {
+        return __go_math_bits_demo_fail();
+    };
+    let t23 = go_math_bits_rem32(0x0u64, 0x1u64, 0x1u64);
+    if t23.rem != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t23.err != go_errors_nil() {
+        return __go_math_bits_demo_fail();
+    };
+    let t24 = go_math_bits_div64(0x0u64, 0xffffffffffffffffu64, 0x1u64);
+    if t24.quo != 0xffffffffffffffffu64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t24.rem != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t24.err != go_errors_nil() {
+        return __go_math_bits_demo_fail();
+    };
+    let t25 = go_math_bits_rem64(0x0u64, 0xffffffffffffffffu64, 0x1u64);
+    if t25.rem != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t25.err != go_errors_nil() {
+        return __go_math_bits_demo_fail();
+    };
+    let t26 = go_math_bits_div32(0x0u64, 0xffffffffffffffffu64, 0x1u64);
+    if t26.quo != 0xffffffffu64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t26.rem != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t26.err != go_errors_nil() {
+        return __go_math_bits_demo_fail();
+    };
+    let t27 = go_math_bits_rem32(0x0u64, 0xffffffffffffffffu64, 0x1u64);
+    if t27.rem != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t27.err != go_errors_nil() {
+        return __go_math_bits_demo_fail();
+    };
+    let t28 = go_math_bits_div64(0x1u64, 0x0u64, 0x2u64);
+    if t28.quo != 0x8000000000000000u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t28.rem != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t28.err != go_errors_nil() {
+        return __go_math_bits_demo_fail();
+    };
+    let t29 = go_math_bits_rem64(0x1u64, 0x0u64, 0x2u64);
+    if t29.rem != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t29.err != go_errors_nil() {
+        return __go_math_bits_demo_fail();
+    };
+    let t30 = go_math_bits_div32(0x1u64, 0x0u64, 0x2u64);
+    if t30.quo != 0x80000000u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t30.rem != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t30.err != go_errors_nil() {
+        return __go_math_bits_demo_fail();
+    };
+    let t31 = go_math_bits_rem32(0x1u64, 0x0u64, 0x2u64);
+    if t31.rem != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t31.err != go_errors_nil() {
+        return __go_math_bits_demo_fail();
+    };
+    let t32 = go_math_bits_div64(0x0u64, 0x3039u64, 0x7u64);
+    if t32.quo != 0x6e3u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t32.rem != 0x4u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t32.err != go_errors_nil() {
+        return __go_math_bits_demo_fail();
+    };
+    let t33 = go_math_bits_rem64(0x0u64, 0x3039u64, 0x7u64);
+    if t33.rem != 0x4u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t33.err != go_errors_nil() {
+        return __go_math_bits_demo_fail();
+    };
+    let t34 = go_math_bits_div32(0x0u64, 0x3039u64, 0x7u64);
+    if t34.quo != 0x6e3u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t34.rem != 0x4u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t34.err != go_errors_nil() {
+        return __go_math_bits_demo_fail();
+    };
+    let t35 = go_math_bits_rem32(0x0u64, 0x3039u64, 0x7u64);
+    if t35.rem != 0x4u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t35.err != go_errors_nil() {
+        return __go_math_bits_demo_fail();
+    };
+    let t36 = go_math_bits_div64(0xfffffffeu64, 0x0u64, 0xffffffffu64);
+    if t36.quo != 0xfffffffefffffffeu64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t36.rem != 0xfffffffeu64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t36.err != go_errors_nil() {
+        return __go_math_bits_demo_fail();
+    };
+    let t37 = go_math_bits_rem64(0xfffffffeu64, 0x0u64, 0xffffffffu64);
+    if t37.rem != 0xfffffffeu64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t37.err != go_errors_nil() {
+        return __go_math_bits_demo_fail();
+    };
+    let t38 = go_math_bits_div32(0xfffffffeu64, 0x0u64, 0xffffffffu64);
+    if t38.quo != 0xfffffffeu64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t38.rem != 0xfffffffeu64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t38.err != go_errors_nil() {
+        return __go_math_bits_demo_fail();
+    };
+    let t39 = go_math_bits_rem32(0xfffffffeu64, 0x0u64, 0xffffffffu64);
+    if t39.rem != 0xfffffffeu64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t39.err != go_errors_nil() {
+        return __go_math_bits_demo_fail();
+    };
+    let t40 = go_math_bits_div64(0x0u64, 0x64u64, 0x7u64);
+    if t40.quo != 0xeu64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t40.rem != 0x2u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t40.err != go_errors_nil() {
+        return __go_math_bits_demo_fail();
+    };
+    let t41 = go_math_bits_rem64(0x0u64, 0x64u64, 0x7u64);
+    if t41.rem != 0x2u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t41.err != go_errors_nil() {
+        return __go_math_bits_demo_fail();
+    };
+    let t42 = go_math_bits_div32(0x0u64, 0x64u64, 0x7u64);
+    if t42.quo != 0xeu64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t42.rem != 0x2u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t42.err != go_errors_nil() {
+        return __go_math_bits_demo_fail();
+    };
+    let t43 = go_math_bits_rem32(0x0u64, 0x64u64, 0x7u64);
+    if t43.rem != 0x2u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t43.err != go_errors_nil() {
+        return __go_math_bits_demo_fail();
+    };
+    let t44 = go_math_bits_div64(0x1u64, 0xffffffffffffffffu64, 0x3u64);
+    if t44.quo != 0xaaaaaaaaaaaaaaaau64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t44.rem != 0x1u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t44.err != go_errors_nil() {
+        return __go_math_bits_demo_fail();
+    };
+    let t45 = go_math_bits_rem64(0x1u64, 0xffffffffffffffffu64, 0x3u64);
+    if t45.rem != 0x1u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t45.err != go_errors_nil() {
+        return __go_math_bits_demo_fail();
+    };
+    let t46 = go_math_bits_div32(0x1u64, 0xffffffffffffffffu64, 0x3u64);
+    if t46.quo != 0xaaaaaaaau64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t46.rem != 0x1u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t46.err != go_errors_nil() {
+        return __go_math_bits_demo_fail();
+    };
+    let t47 = go_math_bits_rem32(0x1u64, 0xffffffffffffffffu64, 0x3u64);
+    if t47.rem != 0x1u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t47.err != go_errors_nil() {
+        return __go_math_bits_demo_fail();
+    };
+    let t48 = go_math_bits_div64(0x0u64, 0xffffffffffffffffu64, 0xffffffffu64);
+    if t48.quo != 0x100000001u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t48.rem != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t48.err != go_errors_nil() {
+        return __go_math_bits_demo_fail();
+    };
+    let t49 = go_math_bits_rem64(0x0u64, 0xffffffffffffffffu64, 0xffffffffu64);
+    if t49.rem != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t49.err != go_errors_nil() {
+        return __go_math_bits_demo_fail();
+    };
+    let t50 = go_math_bits_div32(0x0u64, 0xffffffffffffffffu64, 0xffffffffu64);
+    if t50.quo != 0x1u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t50.rem != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t50.err != go_errors_nil() {
+        return __go_math_bits_demo_fail();
+    };
+    let t51 = go_math_bits_rem32(0x0u64, 0xffffffffffffffffu64, 0xffffffffu64);
+    if t51.rem != 0x0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t51.err != go_errors_nil() {
+        return __go_math_bits_demo_fail();
+    };
+    let t52 = go_math_bits_div64(0x0u64, 0x5u64, 0u64);
+    if t52.quo != 0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t52.rem != 0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_errors_target_id(t52.err) != 900437 {
+        return __go_math_bits_demo_fail();
+    };
+    if __go_b_eq(go_errors_error_string(t52.err), __go_math_bits_lit_div_zero()) != true {
+        return __go_math_bits_demo_fail();
+    };
+    let t53 = go_math_bits_rem64(0x0u64, 0x5u64, 0u64);
+    if t53.rem != 0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_errors_target_id(t53.err) != 900437 {
+        return __go_math_bits_demo_fail();
+    };
+    let t54 = go_math_bits_div32(0x0u64, 0x5u64, 0u64);
+    if t54.quo != 0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t54.rem != 0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_errors_target_id(t54.err) != 900437 {
+        return __go_math_bits_demo_fail();
+    };
+    if __go_b_eq(go_errors_error_string(t54.err), __go_math_bits_lit_div_zero()) != true {
+        return __go_math_bits_demo_fail();
+    };
+    let t55 = go_math_bits_rem32(0x0u64, 0x5u64, 0u64);
+    if t55.rem != 0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_errors_target_id(t55.err) != 900437 {
+        return __go_math_bits_demo_fail();
+    };
+    let t56 = go_math_bits_div64(0x1u64, 0x2u64, 0u64);
+    if t56.quo != 0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t56.rem != 0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_errors_target_id(t56.err) != 900437 {
+        return __go_math_bits_demo_fail();
+    };
+    if __go_b_eq(go_errors_error_string(t56.err), __go_math_bits_lit_div_zero()) != true {
+        return __go_math_bits_demo_fail();
+    };
+    let t57 = go_math_bits_rem64(0x1u64, 0x2u64, 0u64);
+    if t57.rem != 0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_errors_target_id(t57.err) != 900437 {
+        return __go_math_bits_demo_fail();
+    };
+    let t58 = go_math_bits_div32(0x1u64, 0x2u64, 0u64);
+    if t58.quo != 0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t58.rem != 0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_errors_target_id(t58.err) != 900437 {
+        return __go_math_bits_demo_fail();
+    };
+    if __go_b_eq(go_errors_error_string(t58.err), __go_math_bits_lit_div_zero()) != true {
+        return __go_math_bits_demo_fail();
+    };
+    let t59 = go_math_bits_rem32(0x1u64, 0x2u64, 0u64);
+    if t59.rem != 0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_errors_target_id(t59.err) != 900437 {
+        return __go_math_bits_demo_fail();
+    };
+    let t60 = go_math_bits_div64(0x1u64, 0x0u64, 0x1u64);
+    if t60.quo != 0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t60.rem != 0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_errors_target_id(t60.err) != 900438 {
+        return __go_math_bits_demo_fail();
+    };
+    if __go_b_eq(go_errors_error_string(t60.err), __go_math_bits_lit_div_overflow()) != true {
+        return __go_math_bits_demo_fail();
+    };
+    let t61 = go_math_bits_div32(0x1u64, 0x0u64, 0x1u64);
+    if t61.quo != 0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t61.rem != 0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_errors_target_id(t61.err) != 900438 {
+        return __go_math_bits_demo_fail();
+    };
+    if __go_b_eq(go_errors_error_string(t61.err), __go_math_bits_lit_div_overflow()) != true {
+        return __go_math_bits_demo_fail();
+    };
+    let t62 = go_math_bits_div64(0x5u64, 0x0u64, 0x3u64);
+    if t62.quo != 0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t62.rem != 0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_errors_target_id(t62.err) != 900438 {
+        return __go_math_bits_demo_fail();
+    };
+    if __go_b_eq(go_errors_error_string(t62.err), __go_math_bits_lit_div_overflow()) != true {
+        return __go_math_bits_demo_fail();
+    };
+    let t63 = go_math_bits_div32(0x5u64, 0x0u64, 0x3u64);
+    if t63.quo != 0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t63.rem != 0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_errors_target_id(t63.err) != 900438 {
+        return __go_math_bits_demo_fail();
+    };
+    if __go_b_eq(go_errors_error_string(t63.err), __go_math_bits_lit_div_overflow()) != true {
+        return __go_math_bits_demo_fail();
+    };
+    return GosMathBitsDemoResult { n: 160, s: Vec::new(), err: go_errors_nil() };
+}
+
+fn go_math_bits_demo_roundtrip() -> GosMathBitsDemoResult {
+    if go_math_bits_reverse64(go_math_bits_reverse64(0x1u64)) != 0x1u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_reverse_bytes64(go_math_bits_reverse_bytes64(0x1u64)) != 0x1u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_reverse64(go_math_bits_reverse64(0xffu64)) != 0xffu64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_reverse_bytes64(go_math_bits_reverse_bytes64(0xffu64)) != 0xffu64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_reverse64(go_math_bits_reverse64(0x123456789abcdef0u64)) != 0x123456789abcdef0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_reverse_bytes64(go_math_bits_reverse_bytes64(0x123456789abcdef0u64)) != 0x123456789abcdef0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_reverse64(go_math_bits_reverse64(0x8000000000000000u64)) != 0x8000000000000000u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_reverse_bytes64(go_math_bits_reverse_bytes64(0x8000000000000000u64)) != 0x8000000000000000u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_reverse64(go_math_bits_reverse64(0xaaaaaaaaaaaaaaaau64)) != 0xaaaaaaaaaaaaaaaau64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_reverse_bytes64(go_math_bits_reverse_bytes64(0xaaaaaaaaaaaaaaaau64)) != 0xaaaaaaaaaaaaaaaau64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_reverse64(go_math_bits_reverse64(0x101010101010101u64)) != 0x101010101010101u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_reverse_bytes64(go_math_bits_reverse_bytes64(0x101010101010101u64)) != 0x101010101010101u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left64(go_math_bits_rotate_left64(0x123456789abcdef0u64, 13), 51) != 0x123456789abcdef0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left64(go_math_bits_rotate_left64(0xaaaaaaaaaaaaaaaau64, 1), 63) != 0xaaaaaaaaaaaaaaaau64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left64(go_math_bits_rotate_left64(0x8000000000000001u64, 63), 1) != 0x8000000000000001u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left64(go_math_bits_rotate_left64(0x101010101010101u64, 7), 57) != 0x101010101010101u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left64(go_math_bits_rotate_left64(0xffffffffffffffffu64, 0), 64) != 0xffffffffffffffffu64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_rotate_left64(go_math_bits_rotate_left64(0x123456789abcdef0u64, -5), 5) != 0x123456789abcdef0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    let t0 = go_math_bits_add64(0x123456789abcdef0u64, 0xfedcba987654321u64, 0u64);
+    let t1 = go_math_bits_sub64(t0.sum, 0xfedcba987654321u64, 0u64);
+    if t1.diff != 0x123456789abcdef0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    let t2 = go_math_bits_add64(0x5u64, 0x7u64, 0u64);
+    let t3 = go_math_bits_sub64(t2.sum, 0x7u64, 0u64);
+    if t3.diff != 0x5u64 {
+        return __go_math_bits_demo_fail();
+    };
+    let t4 = go_math_bits_add64(0xffffffffffffffffu64, 0x1u64, 0u64);
+    let t5 = go_math_bits_sub64(t4.sum, 0x1u64, 0u64);
+    if t5.diff != 0xffffffffffffffffu64 {
+        return __go_math_bits_demo_fail();
+    };
+    let t6 = go_math_bits_add64(0x8000000000000000u64, 0x8000000000000000u64, 0u64);
+    let t7 = go_math_bits_sub64(t6.sum, 0x8000000000000000u64, 0u64);
+    if t7.diff != 0x8000000000000000u64 {
+        return __go_math_bits_demo_fail();
+    };
+    let t8 = go_math_bits_mul64(0x123456789abcdef0u64, 0xfedcba987654321u64);
+    let t9 = go_math_bits_div64(t8.hi, t8.lo, 0xfedcba987654321u64);
+    if t9.quo != 0x123456789abcdef0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t9.rem != 0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    let t10 = go_math_bits_mul64(0x3039u64, 0x1a85u64);
+    let t11 = go_math_bits_div64(t10.hi, t10.lo, 0x1a85u64);
+    if t11.quo != 0x3039u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t11.rem != 0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    let t12 = go_math_bits_mul64(0xffffffffu64, 0xffffffffu64);
+    let t13 = go_math_bits_div64(t12.hi, t12.lo, 0xffffffffu64);
+    if t13.quo != 0xffffffffu64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t13.rem != 0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    let t14 = go_math_bits_mul64(0x2u64, 0x8000000000000000u64);
+    let t15 = go_math_bits_div64(t14.hi, t14.lo, 0x8000000000000000u64);
+    if t15.quo != 0x2u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if t15.rem != 0u64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_leading_zeros64(0x1u64) + go_math_bits_len64(0x1u64) != 64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_leading_zeros64(0xffu64) + go_math_bits_len64(0xffu64) != 64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_leading_zeros64(0x123456789abcdef0u64) + go_math_bits_len64(0x123456789abcdef0u64) != 64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_leading_zeros64(0x8000000000000000u64) + go_math_bits_len64(0x8000000000000000u64) != 64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_leading_zeros64(0xaaaaaaaaaaaaaaaau64) + go_math_bits_len64(0xaaaaaaaaaaaaaaaau64) != 64 {
+        return __go_math_bits_demo_fail();
+    };
+    if go_math_bits_leading_zeros64(0x101010101010101u64) + go_math_bits_len64(0x101010101010101u64) != 64 {
+        return __go_math_bits_demo_fail();
+    };
+    return GosMathBitsDemoResult { n: 36, s: Vec::new(), err: go_errors_nil() };
+}
+
