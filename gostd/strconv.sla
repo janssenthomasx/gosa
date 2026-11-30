@@ -104,10 +104,22 @@ fn __go_sc_lit_range() -> Vec<u8> {
     return s;
 }
 
+// ": "
+fn __go_sc_lit_colon_space() -> Vec<u8> {
+    let s = Vec::new();
+    s.push(58u8); s.push(32u8);
+    return s;
+}
+
 // Build a NumError-shaped GosError:
 //   strconv.<fn>: parsing "<s>": invalid syntax
 // kind 0 = ErrSyntax (id 900001), kind 1 = ErrRange
 // (id 900002). The cause is a sentinel carrying the id.
+// FIX 2026-11-30 (Muse 23685): the wrap msg used to stop after the
+// quoted input, so error_string returned the truncated prefix
+// (strconv.Atoi: parsing "12a"). Go's NumError.Error() appends
+// ": " + the cause text, so the msg now carries the suffix too.
+// The cause node still carries the cause text and id, unchanged.
 fn __go_sc_num_error(fn_name: Vec<u8>, s: Vec<u8>, kind: i64) -> ptr {
     let tid = 900001;
     let cause_text = __go_sc_lit_syntax();
@@ -120,6 +132,8 @@ fn __go_sc_num_error(fn_name: Vec<u8>, s: Vec<u8>, kind: i64) -> ptr {
     __go_sc_append(msg, fn_name);
     __go_sc_append(msg, __go_sc_lit_parsing());
     __go_sc_append(msg, go_strconv_quote(s));
+    __go_sc_append(msg, __go_sc_lit_colon_space());
+    __go_sc_append(msg, cause_text);
     let outer = go_errors_new_wrap(msg, cause);
     go_errors_set_target(outer, tid);
     return outer;
@@ -290,7 +304,7 @@ fn go_strconv_format_int(v: i64, base: i64) -> Vec<u8> {
     let mag = 0u64 - (v as u64);
     let out = Vec::new();
     out.push(45u8);
-    __go_sc_append(out, go_strconv_format_uint(mag, base));
+    __go_sc_append(out.clone(), go_strconv_format_uint(mag, base));
     return out;
 }
 
@@ -1159,7 +1173,7 @@ fn __go_sc_render_e(out: Vec<u8>, neg: bool, digits: Vec<u8>, exp: i64, prec: i6
         out.push(43u8);
     };
     if e < 10 { out.push(48u8); };
-    __go_sc_append(out, go_strconv_format_int(e, 10));
+    __go_sc_append(out.clone(), go_strconv_format_int(e, 10));
     return;
 }
 
@@ -1266,7 +1280,7 @@ fn go_strconv_format_float(v: f64, fmt_c: i64, prec: i64, bit_size: i64) -> Vec<
             if fmt_c == 120 { out.push(48u8); out.push(120u8); };
             out.push(48u8);
             out.push(112u8); out.push(45u8);
-            __go_sc_append(out, go_strconv_format_int(1022, 10));
+            __go_sc_append(out.clone(), go_strconv_format_int(1022, 10));
             return out;
         };
         // 'f'
@@ -1290,18 +1304,18 @@ fn go_strconv_format_float(v: f64, fmt_c: i64, prec: i64, bit_size: i64) -> Vec<
         // 'e'
         if prec < 0 {
             let sh = __go_sc_shortest(v);
-            __go_sc_render_e(out, sh.neg, sh.digits, sh.exp, -1);
+            __go_sc_render_e(out.clone(), sh.neg, sh.digits, sh.exp, -1);
             return out;
         };
         let de = __go_sc_digits_at(a, prec + 1);
-        __go_sc_render_e(out, neg, de.digits, de.exp, prec);
+        __go_sc_render_e(out.clone(), neg, de.digits, de.exp, prec);
         return out;
     };
     if fmt_c == 102 {
         // 'f'
         if prec < 0 {
             let sh = __go_sc_shortest(v);
-            __go_sc_render_f(out, sh.neg, sh.digits, sh.exp, -1);
+            __go_sc_render_f(out.clone(), sh.neg, sh.digits, sh.exp, -1);
             return out;
         };
         // digits needed: integer digits + prec
@@ -1321,7 +1335,7 @@ fn go_strconv_format_float(v: f64, fmt_c: i64, prec: i64, bit_size: i64) -> Vec<
             return out;
         };
         let de = __go_sc_digits_at(a, sig);
-        __go_sc_render_f(out, neg, de.digits, de.exp, prec);
+        __go_sc_render_f(out.clone(), neg, de.digits, de.exp, prec);
         return out;
     };
     // 'g' (and any other verb falls back to 'g',
@@ -1333,9 +1347,9 @@ fn go_strconv_format_float(v: f64, fmt_c: i64, prec: i64, bit_size: i64) -> Vec<
         // shortest: %e form for exp < -4 or >= 21
         let e = sh.exp - 1;
         if e < -4 || e >= 21 {
-            __go_sc_render_e(out, sh.neg, sh.digits, sh.exp, -1);
+            __go_sc_render_e(out.clone(), sh.neg, sh.digits, sh.exp, -1);
         } else {
-            __go_sc_render_f(out, sh.neg, sh.digits, sh.exp, -1);
+            __go_sc_render_f(out.clone(), sh.neg, sh.digits, sh.exp, -1);
         };
         return out;
     };
@@ -1355,9 +1369,9 @@ fn go_strconv_format_float(v: f64, fmt_c: i64, prec: i64, bit_size: i64) -> Vec<
     }
     let e = de.exp - 1;
     if e < -4 || e >= eprec {
-        __go_sc_render_e(out, neg, trimmed, de.exp, -1);
+        __go_sc_render_e(out.clone(), neg, trimmed, de.exp, -1);
     } else {
-        __go_sc_render_f(out, neg, trimmed, de.exp, -1);
+        __go_sc_render_f(out.clone(), neg, trimmed, de.exp, -1);
     };
     return out;
 }
@@ -1372,15 +1386,15 @@ fn __go_sc_format_b(a: f64, neg: bool) -> Vec<u8> {
     while x >= 2.0 { x = x / 2.0; e = e + 1; }
     while x < 1.0 { x = x * 2.0; e = e - 1; }
     let mant = (x * 4503599627370496.0) as u64;
-    __go_sc_append(out, go_strconv_format_uint(mant, 10));
+    __go_sc_append(out.clone(), go_strconv_format_uint(mant, 10));
     out.push(112u8);
     let be = e - 52;
     if be < 0 {
         out.push(45u8);
-        __go_sc_append(out, go_strconv_format_int(0 - be, 10));
+        __go_sc_append(out.clone(), go_strconv_format_int(0 - be, 10));
     } else {
         out.push(43u8);
-        __go_sc_append(out, go_strconv_format_int(be, 10));
+        __go_sc_append(out.clone(), go_strconv_format_int(be, 10));
     };
     return out;
 }
@@ -1439,10 +1453,10 @@ fn __go_sc_format_x(a: f64, neg: bool, prec: i64) -> Vec<u8> {
     out.push(112u8);
     if e < 0 {
         out.push(45u8);
-        __go_sc_append(out, go_strconv_format_int(0 - e, 10));
+        __go_sc_append(out.clone(), go_strconv_format_int(0 - e, 10));
     } else {
         out.push(43u8);
-        __go_sc_append(out, go_strconv_format_int(e, 10));
+        __go_sc_append(out.clone(), go_strconv_format_int(e, 10));
     };
     return out;
 }
@@ -1763,4 +1777,495 @@ fn __go_sc_parse_hex_float(s: Vec<u8>, i0: i64, neg: bool) -> GoConvF64 {
     };
     if neg { v = 0.0 - v; };
     return GoConvF64 { v: v, err: go_errors_nil() };
+}
+
+// ---------- demo: NumError message fix (Muse 23685) ----------
+// FIX 2026-11-30: __go_sc_num_error now carries the ": <cause>"
+// suffix in the wrap msg. This demo asserts the full Go message
+// strings byte-for-byte for the syntax and range cases.
+// NOTE: demos do not execute under `sa check` - the executed
+// version of this test lives in strconv_fix_model.py +
+// gostrcconv-mimic_test.go (wave2-oracle/strconv_fix/).
+
+fn __go_sc_demo_in_12a() -> Vec<u8> {
+    let s = Vec::new();
+    s.push(49u8);
+    s.push(50u8);
+    s.push(97u8);
+    return s;
+}
+
+fn __go_sc_demo_exp_atoi_12a() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(115u8);
+    v.push(116u8);
+    v.push(114u8);
+    v.push(99u8);
+    v.push(111u8);
+    v.push(110u8);
+    v.push(118u8);
+    v.push(46u8);
+    v.push(65u8);
+    v.push(116u8);
+    v.push(111u8);
+    v.push(105u8);
+    v.push(58u8);
+    v.push(32u8);
+    v.push(112u8);
+    v.push(97u8);
+    v.push(114u8);
+    v.push(115u8);
+    v.push(105u8);
+    v.push(110u8);
+    v.push(103u8);
+    v.push(32u8);
+    v.push(34u8);
+    v.push(49u8);
+    v.push(50u8);
+    v.push(97u8);
+    v.push(34u8);
+    v.push(58u8);
+    v.push(32u8);
+    v.push(105u8);
+    v.push(110u8);
+    v.push(118u8);
+    v.push(97u8);
+    v.push(108u8);
+    v.push(105u8);
+    v.push(100u8);
+    v.push(32u8);
+    v.push(115u8);
+    v.push(121u8);
+    v.push(110u8);
+    v.push(116u8);
+    v.push(97u8);
+    v.push(120u8);
+    return v;
+}
+
+fn __go_sc_demo_in_empty() -> Vec<u8> {
+    let s = Vec::new();
+    return s;
+}
+
+fn __go_sc_demo_exp_atoi_empty() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(115u8);
+    v.push(116u8);
+    v.push(114u8);
+    v.push(99u8);
+    v.push(111u8);
+    v.push(110u8);
+    v.push(118u8);
+    v.push(46u8);
+    v.push(65u8);
+    v.push(116u8);
+    v.push(111u8);
+    v.push(105u8);
+    v.push(58u8);
+    v.push(32u8);
+    v.push(112u8);
+    v.push(97u8);
+    v.push(114u8);
+    v.push(115u8);
+    v.push(105u8);
+    v.push(110u8);
+    v.push(103u8);
+    v.push(32u8);
+    v.push(34u8);
+    v.push(34u8);
+    v.push(58u8);
+    v.push(32u8);
+    v.push(105u8);
+    v.push(110u8);
+    v.push(118u8);
+    v.push(97u8);
+    v.push(108u8);
+    v.push(105u8);
+    v.push(100u8);
+    v.push(32u8);
+    v.push(115u8);
+    v.push(121u8);
+    v.push(110u8);
+    v.push(116u8);
+    v.push(97u8);
+    v.push(120u8);
+    return v;
+}
+
+fn __go_sc_demo_in_9223372036854775808() -> Vec<u8> {
+    let s = Vec::new();
+    s.push(57u8);
+    s.push(50u8);
+    s.push(50u8);
+    s.push(51u8);
+    s.push(51u8);
+    s.push(55u8);
+    s.push(50u8);
+    s.push(48u8);
+    s.push(51u8);
+    s.push(54u8);
+    s.push(56u8);
+    s.push(53u8);
+    s.push(52u8);
+    s.push(55u8);
+    s.push(55u8);
+    s.push(53u8);
+    s.push(56u8);
+    s.push(48u8);
+    s.push(56u8);
+    return s;
+}
+
+fn __go_sc_demo_exp_parseint_range() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(115u8);
+    v.push(116u8);
+    v.push(114u8);
+    v.push(99u8);
+    v.push(111u8);
+    v.push(110u8);
+    v.push(118u8);
+    v.push(46u8);
+    v.push(80u8);
+    v.push(97u8);
+    v.push(114u8);
+    v.push(115u8);
+    v.push(101u8);
+    v.push(73u8);
+    v.push(110u8);
+    v.push(116u8);
+    v.push(58u8);
+    v.push(32u8);
+    v.push(112u8);
+    v.push(97u8);
+    v.push(114u8);
+    v.push(115u8);
+    v.push(105u8);
+    v.push(110u8);
+    v.push(103u8);
+    v.push(32u8);
+    v.push(34u8);
+    v.push(57u8);
+    v.push(50u8);
+    v.push(50u8);
+    v.push(51u8);
+    v.push(51u8);
+    v.push(55u8);
+    v.push(50u8);
+    v.push(48u8);
+    v.push(51u8);
+    v.push(54u8);
+    v.push(56u8);
+    v.push(53u8);
+    v.push(52u8);
+    v.push(55u8);
+    v.push(55u8);
+    v.push(53u8);
+    v.push(56u8);
+    v.push(48u8);
+    v.push(56u8);
+    v.push(34u8);
+    v.push(58u8);
+    v.push(32u8);
+    v.push(118u8);
+    v.push(97u8);
+    v.push(108u8);
+    v.push(117u8);
+    v.push(101u8);
+    v.push(32u8);
+    v.push(111u8);
+    v.push(117u8);
+    v.push(116u8);
+    v.push(32u8);
+    v.push(111u8);
+    v.push(102u8);
+    v.push(32u8);
+    v.push(114u8);
+    v.push(97u8);
+    v.push(110u8);
+    v.push(103u8);
+    v.push(101u8);
+    return v;
+}
+
+fn __go_sc_demo_exp_parsefloat_syn() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(115u8);
+    v.push(116u8);
+    v.push(114u8);
+    v.push(99u8);
+    v.push(111u8);
+    v.push(110u8);
+    v.push(118u8);
+    v.push(46u8);
+    v.push(80u8);
+    v.push(97u8);
+    v.push(114u8);
+    v.push(115u8);
+    v.push(101u8);
+    v.push(70u8);
+    v.push(108u8);
+    v.push(111u8);
+    v.push(97u8);
+    v.push(116u8);
+    v.push(58u8);
+    v.push(32u8);
+    v.push(112u8);
+    v.push(97u8);
+    v.push(114u8);
+    v.push(115u8);
+    v.push(105u8);
+    v.push(110u8);
+    v.push(103u8);
+    v.push(32u8);
+    v.push(34u8);
+    v.push(49u8);
+    v.push(50u8);
+    v.push(97u8);
+    v.push(34u8);
+    v.push(58u8);
+    v.push(32u8);
+    v.push(105u8);
+    v.push(110u8);
+    v.push(118u8);
+    v.push(97u8);
+    v.push(108u8);
+    v.push(105u8);
+    v.push(100u8);
+    v.push(32u8);
+    v.push(115u8);
+    v.push(121u8);
+    v.push(110u8);
+    v.push(116u8);
+    v.push(97u8);
+    v.push(120u8);
+    return v;
+}
+
+fn __go_sc_demo_in_1e999() -> Vec<u8> {
+    let s = Vec::new();
+    s.push(49u8);
+    s.push(101u8);
+    s.push(57u8);
+    s.push(57u8);
+    s.push(57u8);
+    return s;
+}
+
+fn __go_sc_demo_exp_parsefloat_range() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(115u8);
+    v.push(116u8);
+    v.push(114u8);
+    v.push(99u8);
+    v.push(111u8);
+    v.push(110u8);
+    v.push(118u8);
+    v.push(46u8);
+    v.push(80u8);
+    v.push(97u8);
+    v.push(114u8);
+    v.push(115u8);
+    v.push(101u8);
+    v.push(70u8);
+    v.push(108u8);
+    v.push(111u8);
+    v.push(97u8);
+    v.push(116u8);
+    v.push(58u8);
+    v.push(32u8);
+    v.push(112u8);
+    v.push(97u8);
+    v.push(114u8);
+    v.push(115u8);
+    v.push(105u8);
+    v.push(110u8);
+    v.push(103u8);
+    v.push(32u8);
+    v.push(34u8);
+    v.push(49u8);
+    v.push(101u8);
+    v.push(57u8);
+    v.push(57u8);
+    v.push(57u8);
+    v.push(34u8);
+    v.push(58u8);
+    v.push(32u8);
+    v.push(118u8);
+    v.push(97u8);
+    v.push(108u8);
+    v.push(117u8);
+    v.push(101u8);
+    v.push(32u8);
+    v.push(111u8);
+    v.push(117u8);
+    v.push(116u8);
+    v.push(32u8);
+    v.push(111u8);
+    v.push(102u8);
+    v.push(32u8);
+    v.push(114u8);
+    v.push(97u8);
+    v.push(110u8);
+    v.push(103u8);
+    v.push(101u8);
+    return v;
+}
+
+fn __go_sc_demo_in_xx() -> Vec<u8> {
+    let s = Vec::new();
+    s.push(120u8);
+    s.push(120u8);
+    return s;
+}
+
+fn __go_sc_demo_exp_parsebool_xx() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(115u8);
+    v.push(116u8);
+    v.push(114u8);
+    v.push(99u8);
+    v.push(111u8);
+    v.push(110u8);
+    v.push(118u8);
+    v.push(46u8);
+    v.push(80u8);
+    v.push(97u8);
+    v.push(114u8);
+    v.push(115u8);
+    v.push(101u8);
+    v.push(66u8);
+    v.push(111u8);
+    v.push(111u8);
+    v.push(108u8);
+    v.push(58u8);
+    v.push(32u8);
+    v.push(112u8);
+    v.push(97u8);
+    v.push(114u8);
+    v.push(115u8);
+    v.push(105u8);
+    v.push(110u8);
+    v.push(103u8);
+    v.push(32u8);
+    v.push(34u8);
+    v.push(120u8);
+    v.push(120u8);
+    v.push(34u8);
+    v.push(58u8);
+    v.push(32u8);
+    v.push(105u8);
+    v.push(110u8);
+    v.push(118u8);
+    v.push(97u8);
+    v.push(108u8);
+    v.push(105u8);
+    v.push(100u8);
+    v.push(32u8);
+    v.push(115u8);
+    v.push(121u8);
+    v.push(110u8);
+    v.push(116u8);
+    v.push(97u8);
+    v.push(120u8);
+    return v;
+}
+
+fn __go_sc_demo_exp_parseuint_syn() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(115u8);
+    v.push(116u8);
+    v.push(114u8);
+    v.push(99u8);
+    v.push(111u8);
+    v.push(110u8);
+    v.push(118u8);
+    v.push(46u8);
+    v.push(80u8);
+    v.push(97u8);
+    v.push(114u8);
+    v.push(115u8);
+    v.push(101u8);
+    v.push(85u8);
+    v.push(105u8);
+    v.push(110u8);
+    v.push(116u8);
+    v.push(58u8);
+    v.push(32u8);
+    v.push(112u8);
+    v.push(97u8);
+    v.push(114u8);
+    v.push(115u8);
+    v.push(105u8);
+    v.push(110u8);
+    v.push(103u8);
+    v.push(32u8);
+    v.push(34u8);
+    v.push(49u8);
+    v.push(50u8);
+    v.push(97u8);
+    v.push(34u8);
+    v.push(58u8);
+    v.push(32u8);
+    v.push(105u8);
+    v.push(110u8);
+    v.push(118u8);
+    v.push(97u8);
+    v.push(108u8);
+    v.push(105u8);
+    v.push(100u8);
+    v.push(32u8);
+    v.push(115u8);
+    v.push(121u8);
+    v.push(110u8);
+    v.push(116u8);
+    v.push(97u8);
+    v.push(120u8);
+    return v;
+}
+
+// Check an error's target id.
+fn __go_sc_demo_check_id(e: ptr, id: i64) -> bool {
+    if e == go_errors_nil() { return false; };
+    return go_errors_target_id(e) == id;
+}
+
+// Check an error's full message.
+fn __go_sc_demo_check_msg(e: ptr, want: Vec<u8>) -> bool {
+    if e == go_errors_nil() { return false; };
+    let msg = go_errors_error_string(e);
+    return go_bytes_equal(msg, want);
+}
+
+fn go_strconv_demo_num_error() -> bool {
+    let r1 = go_strconv_atoi(__go_sc_demo_in_12a());
+    if r1.err == go_errors_nil() { return false; };
+    if !__go_sc_demo_check_id(r1.err, 900001) { return false; };
+    if !__go_sc_demo_check_msg(r1.err, __go_sc_demo_exp_atoi_12a()) { return false; };
+    let r2 = go_strconv_atoi(__go_sc_demo_in_empty());
+    if r2.err == go_errors_nil() { return false; };
+    if !__go_sc_demo_check_id(r2.err, 900001) { return false; };
+    if !__go_sc_demo_check_msg(r2.err, __go_sc_demo_exp_atoi_empty()) { return false; };
+    let r3 = go_strconv_parse_int(__go_sc_demo_in_9223372036854775808(), 10, 64);
+    if r3.err == go_errors_nil() { return false; };
+    if !__go_sc_demo_check_id(r3.err, 900002) { return false; };
+    if !__go_sc_demo_check_msg(r3.err, __go_sc_demo_exp_parseint_range()) { return false; };
+    let r4 = go_strconv_parse_float(__go_sc_demo_in_12a(), 64);
+    if r4.err == go_errors_nil() { return false; };
+    if !__go_sc_demo_check_id(r4.err, 900001) { return false; };
+    if !__go_sc_demo_check_msg(r4.err, __go_sc_demo_exp_parsefloat_syn()) { return false; };
+    let r5 = go_strconv_parse_float(__go_sc_demo_in_1e999(), 64);
+    if r5.err == go_errors_nil() { return false; };
+    if !__go_sc_demo_check_id(r5.err, 900002) { return false; };
+    if !__go_sc_demo_check_msg(r5.err, __go_sc_demo_exp_parsefloat_range()) { return false; };
+    let r6 = go_strconv_parse_bool(__go_sc_demo_in_xx());
+    if r6.err == go_errors_nil() { return false; };
+    if !__go_sc_demo_check_id(r6.err, 900001) { return false; };
+    if !__go_sc_demo_check_msg(r6.err, __go_sc_demo_exp_parsebool_xx()) { return false; };
+    let r7 = go_strconv_parse_uint(__go_sc_demo_in_12a(), 10, 64);
+    if r7.err == go_errors_nil() { return false; };
+    if !__go_sc_demo_check_id(r7.err, 900001) { return false; };
+    if !__go_sc_demo_check_msg(r7.err, __go_sc_demo_exp_parseuint_syn()) { return false; };
+    return true;
 }

@@ -34,17 +34,12 @@
 //     text: unknown interface is 900401; UnmarshalBinary short input is
 //     900402 with message "unexpected EOF" (Go binary.Read shape);
 //     UnmarshalText wraps the strconv.Atoi error verbatim as 900403
-//     ("strconv.Atoi: parsing \"12a\": invalid syntax"); the full
-//     message is reconstructed here because the landed strconv's
-//     NumError wrap stores the msg without the cause suffix
-//     (__go_sc_num_error builds "strconv.Atoi: parsing \"12a\"" and
-//     error_string returns a wrap node's msg verbatim), so the corpus
-//     appends ": " + the cause's string via go_errors_unwrap. The
-//     cause is always the 900001/900002 sentinel (go_strconv_atoi
-//     wraps every error through __go_sc_num_error). This is a
-//     composition over landed pieces, not a change to strconv; the
-//     truncation is flagged as a strconv follow-up candidate in the
-//     batch report; method index out of range is 900404.
+//     ("strconv.Atoi: parsing \"12a\": invalid syntax"); the strconv
+//     NumError wrap msg carries the full message since the 2026-11-30
+//     fix (Muse 23685), so the error string is used verbatim here.
+//     Before that fix the msg lacked the cause suffix and the corpus
+//     reconstructed it via go_errors_unwrap; that reconstruction is
+//     removed now (it would double the suffix).
 //
 // Deliberate deviations, stated plainly:
 // - Go interfaces are satisfied implicitly by any type with the methods;
@@ -404,11 +399,11 @@ fn go_encoding_counter_marshal_text(c: &GosEncodingCounter) -> GosEncodingBytesR
 fn go_encoding_counter_unmarshal_text(text: Vec<u8>) -> GosEncodingCounterResult {
     let r = go_strconv_atoi(text);
     if r.err != go_errors_nil() {
-        let base = go_errors_error_string(r.err);
-        let cause = go_errors_unwrap(r.err);
-        __go_b_append(base, __go_encoding_msg_colon_space());
-        __go_b_append(base, go_errors_error_string(cause));
-        return GosEncodingCounterResult { value: GosEncodingCounter { n: 0 }, err: go_errors_new_with_id(base, GO_ENCODING_ERR_TEXT_INVALID) };
+        // FIX 2026-11-30 (Muse 23685): the landed strconv NumError now
+        // carries the ": <cause>" suffix in its wrap msg, so the error
+        // string is used verbatim here. The old unwrap-and-append
+        // reconstruction would double the suffix now.
+        return GosEncodingCounterResult { value: GosEncodingCounter { n: 0 }, err: go_errors_new_with_id(go_errors_error_string(r.err), GO_ENCODING_ERR_TEXT_INVALID) };
     };
     return GosEncodingCounterResult { value: GosEncodingCounter { n: r.v }, err: go_errors_nil() };
 }

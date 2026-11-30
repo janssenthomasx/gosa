@@ -93,8 +93,8 @@ e1274c0f788f19f022bc317589e0d4555cf5926a226e648150f87c149122f4b2  gostd/debug_ma
 c9465223298c95618a8962049169931fa9f4f89bac61ad9a8fb04855c52b593c  gostd/MANIFEST-debug_pe.md
 b91cd8503cb0d45d2ed2d87d6b1834223978826b4c4ccf6e605d8cc88916144f  gostd/debug_plan9obj.sla
 0652c8cf5689f99203778f40a261697ba06628d105ee246420ab9f3a610fdf4a  gostd/MANIFEST-debug_plan9obj.md
-e948c7889d1298452f1d02e1f8d10a389d7164e147acb37b63fc38831ba30bdb  gostd/encoding.sla
-fb1f081b4ccc04cef0c98806a176349dc84264660f4c9f3047faeadf84b4328a  gostd/MANIFEST-encoding.md
+150e175440a4236ec9dd7ea8a78e282b716c637aeb69ef1835a8132ffc5c273c  gostd/encoding.sla
+5046da7196b51740bb4b4307324b78e4629f953bb4067e81b8de9054016b3323  gostd/MANIFEST-encoding.md
 ef234bea23e699c128e9c2c59629ed8ca1828f544a05c9e01b46ad54e04b2334  gostd/path_filepath.sla
 d7b3a767ba7a7c249e2129d1f8f9f1f6f451d3785fa592929d92f533a90777c0  gostd/MANIFEST-path_filepath.md
 4616690ab58de4053dfc51b93265e31be7c1035ce845d5bca48289e916c72c8a  gostd/MANIFEST-crypto_md5.md
@@ -126,7 +126,7 @@ ea8b1b7325c8e6cb184b12456d78991760aadbfc5dfa85e9b6e2e91f6df2202c  gostd/path.sla
 82e7463f500d08380527e2b70b3d1bb419f3113f95e32a3182b6991ed456aa97  gostd/runtime.sla
 b9e989dfdec7618e1154a6ff234c50e61a9e2e63f71f972f0dd0e9bba60b35e9  gostd/slices.sla
 cc292904c2705743455fffdb697b5a4fe79336181720c17c28fdfa0e872bfe78  gostd/sort.sla
-a2caa934528f786f9c3921b64b08ddca8a2ad1982e5001c7f2806be187cc50c9  gostd/strconv.sla
+f1fb1dfd929616443c99f9b39e373fc09d37e013db7881b41d449a3c78aaf1ee  gostd/strconv.sla
 3e6f4bb64c50d64d33a85f8eadf19dc3bb61721b4370fe1eae2af8dfaed6e3bc  gostd/strings.sla
 c5ea34568236dcf566621086a40ce74242c6d0290bb94094b78cb0bdb857fb58  gostd/sync.sla
 c5c165da086df557f285035388ed39f11ea83626be630e83df2a0fb2d70bfc14  gostd/sync_atomic.sla
@@ -189,3 +189,4 @@ Updated 2026-11-30 ~06:25 CST per Muse relay 23214 (debug/plan9obj batch, same t
 Updated 2026-11-30 ~07:13 CST per Muse relay 23214 (encoding batch, same terms as debug/plan9obj; standing rule: push directly on completion, no release wait): added the 2 encoding files landing with this batch; the other 115 lines unchanged. Total 117 files. Pushed to gosa main in the same commit as the encoding files.
 Updated 2026-11-30 ~08:20 CST per Muse relay 23214 (path/filepath batch, same terms as encoding; standing rule: push directly on completion, no release wait): added the 2 path/filepath files landing with this batch; the other 117 lines unchanged. Total 119 files. Pushed to gosa main in the same commit as the path/filepath files.
 Updated 2026-11-30 per Muse relay 23678 + vote R1771 (errors.sla fix, return-form __go_err_append, exam2 byte-identical to go run): replaced the errors.sla entry line; the other 118 lines unchanged. Total 119 files. Pushed to gosa main in the same commit as the errors.sla fix.
+Updated 2026-11-30 per Muse relay 23685 (strconv NumError fix, ': <cause>' suffix + encoding verbatim use): replaced the strconv.sla, encoding.sla and MANIFEST-encoding.md entry lines; the other 116 lines unchanged. Total 119 files. Pushed to gosa main in the same commit as the strconv fix.

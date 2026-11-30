@@ -11,7 +11,7 @@ Single-file check: rc=1, EXPECTED R1 seam — "Undefined call: __go_b_append". L
 
 | file | lines | sha256 |
 |---|---|---|
-| wave2/encoding.sla | 2026 | e948c7889d1298452f1d02e1f8d10a389d7164e147acb37b63fc38831ba30bdb |
+| wave2/encoding.sla | 2021 | 150e175440a4236ec9dd7ea8a78e282b716c637aeb69ef1835a8132ffc5c273c |
 | wave2/encoding_body.sla | 441 | bf195d78698cde6e80bd025622c32ca7f9b7af05609d7716c662b381122dd916 |
 | wave2/encoding_demo.sla | 583 | 3e2b9a3972b5fc348bc6837679636c91d412c62cf5dde99f64b1b64a553198ae |
 | wave2/encoding_tables.sla | 1002 | 4908ff6a93da26c45267e6b9ac1a102ed6ed8aaf3d84001ac32a638fe226cb6c |
@@ -117,16 +117,27 @@ landed strconv helper, which this batch only calls.)
    exactly 8 bytes and ignores the rest; the corpus UnmarshalBinary
    likewise decodes the first 8 bytes and ignores any trailing bytes
    (model key binary_unmarshal.long_9b).
-4. **UnmarshalText message is reconstructed from landed pieces.** The
-   landed strconv's NumError wrap stores the msg WITHOUT the cause
-   suffix (__go_sc_num_error builds `strconv.Atoi: parsing "12a"` and
-   go_errors_error_string returns a wrap node's msg verbatim), so the
-   corpus appends ": " + the cause's string via go_errors_unwrap to
-   reproduce Go's full message (`strconv.Atoi: parsing "12a": invalid
-   syntax`). This is a composition over landed pieces, not a change to
-   strconv. The truncation is flagged as a strconv follow-up candidate
-   (its own comment claims the full shape) — see the WAVE2 report.
+4. **UnmarshalText message uses the strconv error verbatim.** The
+   landed strconv's NumError wrap msg carries the full message since
+   the 2026-11-30 fix (Muse 23685), so the corpus uses
+   go_errors_error_string(r.err) verbatim as the 900403 message
+   (`strconv.Atoi: parsing "12a": invalid syntax`). Before that fix
+   the msg lacked the cause suffix and the corpus reconstructed it
+   via go_errors_unwrap; that reconstruction is removed now (it would
+   double the suffix). See WAVE2-STRCONV-FIX-170.md.
 5. **No file IO, no other marshal surface.** The encoding package has no
    other marshal surface; the executed round-trip coverage is the counter
    binary/text round-trips in the model + Go mimic + XCHECK (191 keys)
    and demos 4–5 (63 checks).
+
+## Fix 2026-11-30 (Muse 23685, with the strconv NumError fix)
+- `go_encoding_counter_unmarshal_text` simplified: the strconv error
+  string is now used verbatim as the 900403 message. The old
+  unwrap-and-append reconstruction is removed — it would double the
+  ": <cause>" suffix now that `__go_sc_num_error` carries it.
+- encoding.sla: 2026 lines (e948c788…) → 2021 lines
+  (150e175440a4236ec9dd7ea8a78e282b716c637aeb69ef1835a8132ffc5c273c).
+  No codes change; model/mimic/XCHECK expectations unchanged (191
+  keys, re-run green). `__go_encoding_msg_colon_space` is now unused
+  (kept; unused helpers are harmless in the corpus).
+- Lands in the same commit as the strconv fix (WAVE2-STRCONV-FIX-170.md).
