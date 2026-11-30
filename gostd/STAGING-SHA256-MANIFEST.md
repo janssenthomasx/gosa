@@ -113,6 +113,8 @@ a08d7fc145f598a383ab5268543f326fc27cccbff57fa7867712312625715afe  gostd/MANIFEST
 2c79cf53218ee73493d9df2e38e8159598396802c87c12d310bf327c235243bb  gostd/MANIFEST-net_url.md
 5bb78de8e233be82330270555f78c473b2d7f23b2ab989bae0140f6b8fecc0c2  gostd/unicode.gsa
 570bd55f5dcb131cd924ed8a6e79f7014bd84d2e736e7e63682da5028aa95e73  gostd/MANIFEST-unicode.md
+e1587021fc74cefd51d894213ea3d9b0493e505dbe69ef65d3fd49e64ac75983  gostd/encoding_ascii85.gsa
+d364ebf4b1ccc1ad597054b05edf50d7e4901987046373e46b6ea37a9296ce24  gostd/MANIFEST-encoding_ascii85.md
 4616690ab58de4053dfc51b93265e31be7c1035ce845d5bca48289e916c72c8a  gostd/MANIFEST-crypto_md5.md
 258faeaed576543a3a611a28d20b316639e55071bb55711472c9b39209a02890  gostd/MANIFEST-crypto_hpke.md
 04fa46117546374f8d72d0775ed020980082873badc66a656f3b0c21a619c8a8  gostd/MANIFEST-crypto_hmac.md
@@ -214,3 +216,4 @@ Updated 2026-11-30 ~19:0x CST per Muse relay 23214 (math/bits batch, same terms 
 Updated 2026-11-30 ~19:50 CST per Muse relay 23214 (math/rand/v2 batch, same terms as math/bits; standing rule: push directly on completion, no release wait): added the 2 math/rand/v2 files landing with this batch; the other 129 lines unchanged. Total 131 files. Pushed to gosa main in the same commit as the math/rand/v2 files.
 Updated 2026-11-30 ~21:00 CST per Muse relay 23214 (net/url batch, same terms as math/rand/v2; standing rule: push directly on completion, no release wait): added the 2 net/url files landing with this batch; the other 131 lines unchanged. Total 133 files. Pushed to gosa main in the same commit as the net/url files.
 Updated 2026-11-30 ~23:47 CST per Muse relay 23214 (unicode batch, same terms as net/url; standing rule: push directly on completion, no release wait): added the 2 unicode files landing with this batch; the other 133 lines unchanged. Total 135 files. Pushed to gosa main in the same commit as the unicode files.
+Updated 2026-12-01 ~02:57 CST per Muse relay 23214 (encoding/ascii85 batch, same terms as unicode; standing rule: push directly on completion, no release wait): added the 2 encoding/ascii85 files landing with this batch; the other 135 lines unchanged. Total 137 files. Pushed to gosa main in the same commit as the encoding/ascii85 files.
