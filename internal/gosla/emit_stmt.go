@@ -41,6 +41,18 @@ func (e *emitter) emitMakeSlice(name string, c *ast.CallExpr, define bool) error
 	e.useVec = true
 	e.bind(name, "Vec::new()", define)
 	if len(c.Args) == 2 {
+		// The fill value is the element type's zero value, not a
+		// hardcoded 0: make([]bool, n) must push false, make([]string, n)
+		// must push "". An element type with no renderable zero value is
+		// a located refusal, never a silent 0.
+		st, ok := e.info.TypeOf(c.Args[0]).Underlying().(*types.Slice)
+		if !ok {
+			return e.refuse(c.Pos(), "make: unsupported slice type")
+		}
+		zv, ok := e.zeroValue(st.Elem())
+		if !ok {
+			return e.refuse(c.Pos(), "make: zero value for element type %s not yet supported", st.Elem())
+		}
 		n, err := e.expr(c.Args[1])
 		if err != nil {
 			return err
@@ -49,7 +61,7 @@ func (e *emitter) emitMakeSlice(name string, c *ast.CallExpr, define bool) error
 		e.line("let %s = 0;", ctr)
 		e.line("while %s < %s {", ctr, n)
 		e.ind++
-		e.line("%s.push(0);", name)
+		e.line("%s.push(%s);", name, zv)
 		e.line("%s = %s + 1;", ctr, ctr)
 		e.ind--
 		e.line("}")
@@ -182,8 +194,11 @@ func (e *emitter) zeroValue(t types.Type) (string, bool) {
 	switch u := t.Underlying().(type) {
 	case *types.Basic:
 		switch u.Kind() {
-		case types.Int:
+		case types.Int, types.Int8, types.Int16, types.Int32, types.Int64,
+			types.Uint, types.Uint8, types.Uint16, types.Uint32, types.Uint64, types.Uintptr:
 			return "0", true
+		case types.Float32, types.Float64:
+			return "0.0", true
 		case types.Bool:
 			return "false", true
 		case types.String:
