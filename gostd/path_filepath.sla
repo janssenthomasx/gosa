@@ -1,0 +1,3843 @@
+// gostd path/filepath: the SLA-side model of Go's path/filepath
+// package (Go 1.27.2), task 170 wave 2, splice 69. Unix semantics only:
+// Separator '/' (47), ListSeparator ':' (58). The pure functions
+// delegate to the landed go_path_* helpers (identical on unix:
+// Clean, Base, Dir, Ext, Split, Join, IsAbs); Match delegates to
+// go_path_match with path's 900022 error mapped to this package's
+// own 900405. IsLocal/Localize are implemented directly per
+// filepathlite (unixIsLocal, fs.ValidPath, unix NUL check). Rel is
+// implemented directly per path.go. Abs is Clean for absolute
+// inputs; relative inputs, EvalSymlinks and Glob are admission
+// errors (900408, "no file IO surface in corpus") — the corpus has
+// no host file IO. Walk/WalkDir take no callback (a callback param
+// cannot be represented) and panic(77406): loud refusal, the
+// bytes.sla precedent. VolumeName is "" on unix. SkipDir/SkipAll
+// are the fs sentinel ids 900409/900410, shared with the future
+// io/fs package, which MUST reuse these ids for fs.SkipDir/fs.SkipAll.
+//
+// Panic codes (gostd block 77400-77499; this file):
+//   77406  Walk/WalkDir called (callback refusal).
+//
+// Target ids (errors.sla reserves 900000-999999):
+//   900405 ErrBadPattern ("syntax error in pattern")
+//   900406 Rel error ("Rel: can't make <targ> relative to <base>")
+//   900407 errInvalidPath ("invalid path")
+//   900408 admission ("no file IO surface in corpus")
+//   900409 SkipDir ("skip this directory")
+//   900410 SkipAll ("skip everything and stop the walk")
+// Reserved: 900411+.
+//
+// The 23243 round-trip rule: path/filepath has NO marshal/write
+// surface (read-only path functions), so there is no round-trip
+// test to run; stated explicitly in the MANIFEST and the report.
+
+struct GosPathFilepathSplit {
+    dir: Vec<u8>,
+    file: Vec<u8>,
+}
+
+struct GosPathFilepathMatch {
+    matched: bool,
+    err: ptr,
+}
+
+struct GosPathFilepathStringResult {
+    value: Vec<u8>,
+    err: ptr,
+}
+
+struct GosPathFilepathStringsResult {
+    values: Vec<Vec<u8>>,
+    err: ptr,
+}
+
+struct GosPathFilepathDemoResult {
+    n: i64,
+    s: Vec<u8>,
+    err: ptr,
+}
+
+const GO_PATH_FILEPATH_SEPARATOR: i64 = 47;
+const GO_PATH_FILEPATH_LIST_SEPARATOR: i64 = 58;
+const GO_PATH_FILEPATH_ERR_BAD_PATTERN: i64 = 900405;
+const GO_PATH_FILEPATH_ERR_REL: i64 = 900406;
+const GO_PATH_FILEPATH_ERR_INVALID_PATH: i64 = 900407;
+const GO_PATH_FILEPATH_ERR_NO_FILE_IO: i64 = 900408;
+const GO_PATH_FILEPATH_ERR_SKIP_DIR: i64 = 900409;
+const GO_PATH_FILEPATH_ERR_SKIP_ALL: i64 = 900410;
+
+// ---------- error constructors ----------
+
+fn __go_path_filepath_err_bad_pattern() -> ptr {
+    let m = Vec::new();
+    m.push(115u8); m.push(121u8); m.push(110u8); m.push(116u8); m.push(97u8); m.push(120u8); m.push(32u8); m.push(101u8); m.push(114u8); m.push(114u8);
+    m.push(111u8); m.push(114u8); m.push(32u8); m.push(105u8); m.push(110u8); m.push(32u8); m.push(112u8); m.push(97u8); m.push(116u8); m.push(116u8);
+    m.push(101u8); m.push(114u8); m.push(110u8);
+    return go_errors_new_with_id(m, 900405);
+}
+
+fn __go_path_filepath_err_invalid_path() -> ptr {
+    let m = Vec::new();
+    m.push(105u8); m.push(110u8); m.push(118u8); m.push(97u8); m.push(108u8); m.push(105u8); m.push(100u8); m.push(32u8); m.push(112u8); m.push(97u8);
+    m.push(116u8); m.push(104u8);
+    return go_errors_new_with_id(m, 900407);
+}
+
+fn __go_path_filepath_err_no_file_io() -> ptr {
+    let m = Vec::new();
+    m.push(110u8); m.push(111u8); m.push(32u8); m.push(102u8); m.push(105u8); m.push(108u8); m.push(101u8); m.push(32u8); m.push(73u8); m.push(79u8);
+    m.push(32u8); m.push(115u8); m.push(117u8); m.push(114u8); m.push(102u8); m.push(97u8); m.push(99u8); m.push(101u8); m.push(32u8); m.push(105u8);
+    m.push(110u8); m.push(32u8); m.push(99u8); m.push(111u8); m.push(114u8); m.push(112u8); m.push(117u8); m.push(115u8);
+    return go_errors_new_with_id(m, 900408);
+}
+
+fn __go_path_filepath_err_skip_dir() -> ptr {
+    let m = Vec::new();
+    m.push(115u8); m.push(107u8); m.push(105u8); m.push(112u8); m.push(32u8); m.push(116u8); m.push(104u8); m.push(105u8); m.push(115u8); m.push(32u8);
+    m.push(100u8); m.push(105u8); m.push(114u8); m.push(101u8); m.push(99u8); m.push(116u8); m.push(111u8); m.push(114u8); m.push(121u8);
+    return go_errors_new_with_id(m, 900409);
+}
+
+fn __go_path_filepath_err_skip_all() -> ptr {
+    let m = Vec::new();
+    m.push(115u8); m.push(107u8); m.push(105u8); m.push(112u8); m.push(32u8); m.push(101u8); m.push(118u8); m.push(101u8); m.push(114u8); m.push(121u8);
+    m.push(116u8); m.push(104u8); m.push(105u8); m.push(110u8); m.push(103u8); m.push(32u8); m.push(97u8); m.push(110u8); m.push(100u8); m.push(32u8);
+    m.push(115u8); m.push(116u8); m.push(111u8); m.push(112u8); m.push(32u8); m.push(116u8); m.push(104u8); m.push(101u8); m.push(32u8); m.push(119u8);
+    m.push(97u8); m.push(108u8); m.push(107u8);
+    return go_errors_new_with_id(m, 900410);
+}
+
+// "Rel: can't make <targ> relative to <base>" with the ORIGINAL
+// (uncleaned) arguments, exactly as Go's Rel builds it.
+fn __go_path_filepath_err_rel(targ: &Vec<u8>, base: &Vec<u8>) -> ptr {
+    let m = Vec::new();
+    m.push(82u8); m.push(101u8); m.push(108u8); m.push(58u8); m.push(32u8); m.push(99u8); m.push(97u8); m.push(110u8); m.push(39u8); m.push(116u8);
+    m.push(32u8); m.push(109u8); m.push(97u8); m.push(107u8); m.push(101u8); m.push(32u8);
+    let i = 0;
+    while i < len(targ) {
+        m.push(targ[i]);
+        i = i + 1;
+    }
+    m.push(32u8); m.push(114u8); m.push(101u8); m.push(108u8); m.push(97u8); m.push(116u8); m.push(105u8); m.push(118u8); m.push(101u8); m.push(32u8);
+    m.push(116u8); m.push(111u8); m.push(32u8);
+    let j = 0;
+    while j < len(base) {
+        m.push(base[j]);
+        j = j + 1;
+    }
+    return go_errors_new_with_id(m, 900406);
+}
+
+// ---------- self-contained helpers ----------
+
+fn __go_path_filepath_clone_u8(v: &Vec<u8>) -> Vec<u8> {
+    let out = Vec::new();
+    let i = 0;
+    while i < len(v) {
+        out.push(v[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn __go_path_filepath_vec_eq(a: &Vec<u8>, b: &Vec<u8>) -> bool {
+    if len(a) != len(b) { return false; };
+    let i = 0;
+    while i < len(a) {
+        if a[i] != b[i] { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn __go_path_filepath_slice(b: Vec<u8>, lo: i64, hi: i64) -> Vec<u8> {
+    let out = Vec::new();
+    let i = lo;
+    while i < hi {
+        out.push(b[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+// Compare the ranges a[a0:a1] and b[b0:b1] without allocating.
+fn __go_path_filepath_slice_eq(a: &Vec<u8>, a0: i64, a1: i64, b: &Vec<u8>, b0: i64, b1: i64) -> bool {
+    if a1 - a0 != b1 - b0 { return false; };
+    let i = 0;
+    while i < a1 - a0 {
+        if a[a0 + i] != b[b0 + i] { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn __go_path_filepath_has_prefix(p: &Vec<u8>, prefix: &Vec<u8>) -> bool {
+    if len(prefix) > len(p) { return false; };
+    let i = 0;
+    while i < len(prefix) {
+        if p[i] != prefix[i] { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+// io/fs.ValidPath, Go 1.27.2 fs.go: utf8.ValidString, "." is valid,
+// then every element must be non-empty and not "." or "..".
+// Validity is the __go_utf8_decode_first signal: (65533, 1) means an
+// invalid byte; a valid U+FFFD decodes as (65533, 3).
+fn __go_path_filepath_valid_path(name: &Vec<u8>) -> bool {
+    let i = 0;
+    while i < len(name) {
+        let (r, size) = __go_utf8_decode_first(name, i, len(name));
+        if r == 65533 {
+            if size == 1 { return false; };
+        };
+        i = i + size;
+    }
+    let dot = __go_path_filepath_lit_dot();
+    if __go_path_filepath_vec_eq(name, &dot) { return true; };
+    let start = 0;
+    while true {
+        let end = start;
+        while end < len(name) {
+            if name[end] == 47u8 { break; };
+            end = end + 1;
+        }
+        if end - start == 0 { return false; };
+        if end - start == 1 {
+            if name[start] == 46u8 { return false; };
+        };
+        if end - start == 2 {
+            if name[start] == 46u8 {
+                if name[start + 1] == 46u8 { return false; };
+            };
+        };
+        if end >= len(name) { return true; };
+        start = end + 1;
+    }
+    return true;
+}
+
+// Fresh empty values (a moved value cannot be reused across
+// return sites, so each site calls a helper).
+fn __go_path_filepath_empty_u8() -> Vec<u8> {
+    return Vec::new();
+}
+
+fn __go_path_filepath_empty_vv() -> Vec<Vec<u8>> {
+    return Vec::new();
+}
+
+// Copy b[lo:hi] without moving b.
+fn __go_path_filepath_copy_range(b: &Vec<u8>, lo: i64, hi: i64) -> Vec<u8> {
+    let out = Vec::new();
+    let i = lo;
+    while i < hi {
+        out.push(b[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---------- public API ----------
+
+// filepath.Clean == path.Clean on unix (volLen 0).
+fn go_path_filepath_clean(path: Vec<u8>) -> Vec<u8> {
+    return go_path_clean(path);
+}
+
+// filepathlite.unixIsLocal.
+fn go_path_filepath_is_local(path: Vec<u8>) -> bool {
+    if len(path) == 0 { return false; };
+    if path[0] == 47u8 { return false; };
+    let has_dots = false;
+    let start = 0;
+    while start <= len(path) {
+        let end = start;
+        while end < len(path) {
+            if path[end] == 47u8 { break; };
+            end = end + 1;
+        }
+        if end - start == 1 {
+            if path[start] == 46u8 { has_dots = true; break; };
+        };
+        if end - start == 2 {
+            if path[start] == 46u8 {
+                if path[start + 1] == 46u8 { has_dots = true; break; };
+            };
+        };
+        if end >= len(path) { break; };
+        start = end + 1;
+    }
+    let p = path;
+    if has_dots { p = go_path_clean(p); };
+    let dd = __go_path_filepath_lit_dotdot();
+    if __go_path_filepath_vec_eq(&p, &dd) { return false; };
+    if len(p) >= 3 {
+        if p[0] == 46u8 {
+            if p[1] == 46u8 {
+                if p[2] == 47u8 { return false; };
+            };
+        };
+    };
+    return true;
+}
+
+// filepathlite.Localize: fs.ValidPath, then the unix NUL check.
+// Both failures are errInvalidPath (900407).
+fn go_path_filepath_localize(path: Vec<u8>) -> GosPathFilepathStringResult {
+    if !__go_path_filepath_valid_path(&path) {
+        return GosPathFilepathStringResult { value: __go_path_filepath_empty_u8(), err: __go_path_filepath_err_invalid_path() };
+    };
+    let i = 0;
+    while i < len(path) {
+        if path[i] == 0u8 {
+            return GosPathFilepathStringResult { value: __go_path_filepath_empty_u8(), err: __go_path_filepath_err_invalid_path() };
+        };
+        i = i + 1;
+    }
+    return GosPathFilepathStringResult { value: path, err: go_errors_nil() };
+}
+
+// filepath.ToSlash / FromSlash: identity on unix.
+fn go_path_filepath_to_slash(path: Vec<u8>) -> Vec<u8> {
+    return path;
+}
+
+fn go_path_filepath_from_slash(path: Vec<u8>) -> Vec<u8> {
+    return path;
+}
+
+fn go_path_filepath_split_list(path: Vec<u8>) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = Vec::new();
+    if len(path) == 0 { return out; };
+    let start = 0;
+    let i = 0;
+    while i < len(path) {
+        if path[i] == 58u8 {
+            out.push(__go_path_filepath_copy_range(&path, start, i));
+            start = i + 1;
+        };
+        i = i + 1;
+    }
+    out.push(__go_path_filepath_copy_range(&path, start, len(path)));
+    return out;
+}
+
+fn go_path_filepath_split(path: Vec<u8>) -> GosPathFilepathSplit {
+    let s = go_path_split(path);
+    return GosPathFilepathSplit { dir: s.dir, file: s.file };
+}
+
+fn go_path_filepath_join(elems: Vec<Vec<u8>>) -> Vec<u8> {
+    return go_path_join(elems);
+}
+
+fn go_path_filepath_ext(path: Vec<u8>) -> Vec<u8> {
+    return go_path_ext(path);
+}
+
+fn go_path_filepath_base(path: Vec<u8>) -> Vec<u8> {
+    return go_path_base(path);
+}
+
+fn go_path_filepath_dir(path: Vec<u8>) -> Vec<u8> {
+    return go_path_dir(path);
+}
+
+fn go_path_filepath_is_abs(path: Vec<u8>) -> bool {
+    return go_path_is_abs(path);
+}
+
+fn go_path_filepath_volume_name(path: Vec<u8>) -> Vec<u8> {
+    return __go_path_filepath_empty_u8();
+}
+
+fn go_path_filepath_has_prefix(p: Vec<u8>, prefix: Vec<u8>) -> bool {
+    return __go_path_filepath_has_prefix(&p, &prefix);
+}
+
+// filepath.Abs: absolute inputs are Cleaned; relative inputs have
+// no file IO surface in the corpus (900408).
+fn go_path_filepath_abs(path: Vec<u8>) -> GosPathFilepathStringResult {
+    if len(path) > 0 {
+        if path[0] == 47u8 {
+            return GosPathFilepathStringResult { value: go_path_clean(path), err: go_errors_nil() };
+        };
+    };
+    return GosPathFilepathStringResult { value: __go_path_filepath_empty_u8(), err: __go_path_filepath_err_no_file_io() };
+}
+
+// filepath.EvalSymlinks: no file IO surface in the corpus (900408).
+fn go_path_filepath_eval_symlinks(path: Vec<u8>) -> GosPathFilepathStringResult {
+    return GosPathFilepathStringResult { value: __go_path_filepath_empty_u8(), err: __go_path_filepath_err_no_file_io() };
+}
+
+// filepath.Match: delegate to go_path_match; path's ErrBadPattern
+// (900022) is mapped to this package's own 900405.
+fn go_path_filepath_match(pattern: Vec<u8>, name: Vec<u8>) -> GosPathFilepathMatch {
+    let m = go_path_match(pattern, name);
+    if m.err != go_errors_nil() {
+        return GosPathFilepathMatch { matched: false, err: __go_path_filepath_err_bad_pattern() };
+    };
+    return GosPathFilepathMatch { matched: m.matched, err: go_errors_nil() };
+}
+
+// filepath.Glob: validate the pattern with Match(pattern, ""),
+// exactly as globWithLimit does; a well-formed pattern then hits
+// the no-file-IO admission (900408).
+fn go_path_filepath_glob(pattern: Vec<u8>) -> GosPathFilepathStringsResult {
+    let m = go_path_match(pattern, Vec::new());
+    if m.err != go_errors_nil() {
+        return GosPathFilepathStringsResult { values: __go_path_filepath_empty_vv(), err: __go_path_filepath_err_bad_pattern() };
+    };
+    return GosPathFilepathStringsResult { values: __go_path_filepath_empty_vv(), err: __go_path_filepath_err_no_file_io() };
+}
+
+// filepath.SkipDir / SkipAll: the fs sentinel ids, shared with
+// the future io/fs package (which must reuse 900409/900410).
+fn go_path_filepath_skip_dir() -> ptr {
+    return __go_path_filepath_err_skip_dir();
+}
+
+fn go_path_filepath_skip_all() -> ptr {
+    return __go_path_filepath_err_skip_all();
+}
+
+// filepath.Walk / WalkDir: no callback can be represented, so the
+// calls are a loud refusal, the bytes.sla precedent.
+fn go_path_filepath_walk(root: Vec<u8>) -> ptr {
+    panic(77406);
+}
+
+fn go_path_filepath_walk_dir(root: Vec<u8>) -> ptr {
+    panic(77406);
+}
+
+// filepath.Rel, Go 1.27.2 path.go (unix: vols empty, sameWord == ==).
+fn go_path_filepath_rel(base_path: Vec<u8>, targ_path: Vec<u8>) -> GosPathFilepathStringResult {
+    let base = go_path_clean(__go_path_filepath_clone_u8(&base_path));
+    let targ = go_path_clean(__go_path_filepath_clone_u8(&targ_path));
+    let dot = __go_path_filepath_lit_dot();
+    if __go_path_filepath_vec_eq(&targ, &base) {
+        return GosPathFilepathStringResult { value: __go_path_filepath_clone_u8(&dot), err: go_errors_nil() };
+    };
+    if __go_path_filepath_vec_eq(&base, &dot) { base = Vec::new(); };
+    let base_slashed = false;
+    if len(base) > 0 {
+        if base[0] == 47u8 { base_slashed = true; };
+    };
+    let targ_slashed = false;
+    if len(targ) > 0 {
+        if targ[0] == 47u8 { targ_slashed = true; };
+    };
+    if base_slashed != targ_slashed {
+        return GosPathFilepathStringResult { value: __go_path_filepath_empty_u8(), err: __go_path_filepath_err_rel(&targ_path, &base_path) };
+    };
+    let bl = len(base);
+    let tl = len(targ);
+    let b0 = 0;
+    let bi = 0;
+    let t0 = 0;
+    let ti = 0;
+    while true {
+        while bi < bl {
+            if base[bi] == 47u8 { break; };
+            bi = bi + 1;
+        }
+        while ti < tl {
+            if targ[ti] == 47u8 { break; };
+            ti = ti + 1;
+        }
+        if !__go_path_filepath_slice_eq(&targ, t0, ti, &base, b0, bi) { break; };
+        if bi < bl { bi = bi + 1; };
+        if ti < tl { ti = ti + 1; };
+        b0 = bi;
+        t0 = ti;
+    }
+    if bi - b0 == 2 {
+        if base[b0] == 46u8 {
+            if base[b0 + 1] == 46u8 {
+                return GosPathFilepathStringResult { value: __go_path_filepath_empty_u8(), err: __go_path_filepath_err_rel(&targ_path, &base_path) };
+            };
+        };
+    };
+    if b0 != bl {
+        let seps = 0;
+        let k = b0;
+        while k < bl {
+            if base[k] == 47u8 { seps = seps + 1; };
+            k = k + 1;
+        }
+        let buf = Vec::new();
+        buf.push(46u8);
+        buf.push(46u8);
+        let s = 0;
+        while s < seps {
+            buf.push(47u8);
+            buf.push(46u8);
+            buf.push(46u8);
+            s = s + 1;
+        }
+        if t0 != tl {
+            buf.push(47u8);
+            let q = t0;
+            while q < tl {
+                buf.push(targ[q]);
+                q = q + 1;
+            }
+        };
+        return GosPathFilepathStringResult { value: go_path_clean(buf), err: go_errors_nil() };
+    };
+    return GosPathFilepathStringResult { value: __go_path_filepath_slice(targ, t0, tl), err: go_errors_nil() };
+}
+// path_filepath_demo.sla — demos for Go path/filepath (task 170 wave 2, splice 69).
+// Generated by wave2-oracle/path_filepath/gen_path_filepath_demo.py
+// from path_filepath_model.py fixtures; do not edit by hand.
+// Each demo runs the go_path_filepath_* public API and checks the
+// results against the model expectations (expectations.json).
+// Demos return GosPathFilepathDemoResult { n, s, err } (defined in
+// path_filepath_body.sla): n is the assertion count on success, -1 on failure.
+// No marshal/write surface exists in this package, so the 23243
+// round-trip rule does not apply; stated in the MANIFEST and report.
+
+fn __go_path_filepath_demo_eq(a: Vec<u8>, b: Vec<u8>) -> bool {
+    return __go_path_filepath_vec_eq(&a, &b);
+}
+
+fn __go_path_filepath_demo_fail() -> GosPathFilepathDemoResult {
+    return GosPathFilepathDemoResult { n: -1, s: Vec::new(), err: go_errors_nil() };
+}
+
+fn __go_path_filepath_demo_fail_err(e: ptr) -> GosPathFilepathDemoResult {
+    return GosPathFilepathDemoResult { n: -1, s: Vec::new(), err: e };
+}
+
+// Check an error's target id.
+fn __go_path_filepath_demo_check_id(e: ptr, id: i64) -> bool {
+    if e == go_errors_nil() {
+        return false;
+    };
+    return go_errors_target_id(e) == id;
+}
+
+// Check an error's full message.
+fn __go_path_filepath_demo_check_msg(e: ptr, want: Vec<u8>) -> bool {
+    if e == go_errors_nil() {
+        return false;
+    };
+    return __go_path_filepath_demo_eq(go_errors_error_string(e), want);
+}
+
+// Demo 1: Clean — all 38 Go cleantests + non-win rows, 1 check each.
+fn go_path_filepath_demo_clean() -> GosPathFilepathDemoResult {
+    if !__go_path_filepath_demo_eq(go_path_filepath_clean(__go_path_filepath_lit_clean_0()), __go_path_filepath_lit_clean_want_0()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_eq(go_path_filepath_clean(__go_path_filepath_lit_clean_1()), __go_path_filepath_lit_clean_want_1()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_eq(go_path_filepath_clean(__go_path_filepath_lit_clean_2()), __go_path_filepath_lit_clean_want_2()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_eq(go_path_filepath_clean(__go_path_filepath_lit_clean_3()), __go_path_filepath_lit_clean_want_3()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_eq(go_path_filepath_clean(__go_path_filepath_lit_clean_4()), __go_path_filepath_lit_clean_want_4()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_eq(go_path_filepath_clean(__go_path_filepath_lit_clean_5()), __go_path_filepath_lit_clean_want_5()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_eq(go_path_filepath_clean(__go_path_filepath_lit_clean_6()), __go_path_filepath_lit_clean_want_6()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_eq(go_path_filepath_clean(__go_path_filepath_lit_clean_7()), __go_path_filepath_lit_clean_want_7()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_eq(go_path_filepath_clean(__go_path_filepath_lit_clean_8()), __go_path_filepath_lit_clean_want_8()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_eq(go_path_filepath_clean(__go_path_filepath_lit_clean_9()), __go_path_filepath_lit_clean_want_9()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_eq(go_path_filepath_clean(__go_path_filepath_lit_clean_10()), __go_path_filepath_lit_clean_want_10()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_eq(go_path_filepath_clean(__go_path_filepath_lit_clean_11()), __go_path_filepath_lit_clean_want_11()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_eq(go_path_filepath_clean(__go_path_filepath_lit_clean_12()), __go_path_filepath_lit_clean_want_12()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_eq(go_path_filepath_clean(__go_path_filepath_lit_clean_13()), __go_path_filepath_lit_clean_want_13()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_eq(go_path_filepath_clean(__go_path_filepath_lit_clean_14()), __go_path_filepath_lit_clean_want_14()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_eq(go_path_filepath_clean(__go_path_filepath_lit_clean_15()), __go_path_filepath_lit_clean_want_15()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_eq(go_path_filepath_clean(__go_path_filepath_lit_clean_16()), __go_path_filepath_lit_clean_want_16()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_eq(go_path_filepath_clean(__go_path_filepath_lit_clean_17()), __go_path_filepath_lit_clean_want_17()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_eq(go_path_filepath_clean(__go_path_filepath_lit_clean_18()), __go_path_filepath_lit_clean_want_18()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_eq(go_path_filepath_clean(__go_path_filepath_lit_clean_19()), __go_path_filepath_lit_clean_want_19()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_eq(go_path_filepath_clean(__go_path_filepath_lit_clean_20()), __go_path_filepath_lit_clean_want_20()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_eq(go_path_filepath_clean(__go_path_filepath_lit_clean_21()), __go_path_filepath_lit_clean_want_21()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_eq(go_path_filepath_clean(__go_path_filepath_lit_clean_22()), __go_path_filepath_lit_clean_want_22()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_eq(go_path_filepath_clean(__go_path_filepath_lit_clean_23()), __go_path_filepath_lit_clean_want_23()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_eq(go_path_filepath_clean(__go_path_filepath_lit_clean_24()), __go_path_filepath_lit_clean_want_24()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_eq(go_path_filepath_clean(__go_path_filepath_lit_clean_25()), __go_path_filepath_lit_clean_want_25()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_eq(go_path_filepath_clean(__go_path_filepath_lit_clean_26()), __go_path_filepath_lit_clean_want_26()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_eq(go_path_filepath_clean(__go_path_filepath_lit_clean_27()), __go_path_filepath_lit_clean_want_27()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_eq(go_path_filepath_clean(__go_path_filepath_lit_clean_28()), __go_path_filepath_lit_clean_want_28()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_eq(go_path_filepath_clean(__go_path_filepath_lit_clean_29()), __go_path_filepath_lit_clean_want_29()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_eq(go_path_filepath_clean(__go_path_filepath_lit_clean_30()), __go_path_filepath_lit_clean_want_30()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_eq(go_path_filepath_clean(__go_path_filepath_lit_clean_31()), __go_path_filepath_lit_clean_want_31()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_eq(go_path_filepath_clean(__go_path_filepath_lit_clean_32()), __go_path_filepath_lit_clean_want_32()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_eq(go_path_filepath_clean(__go_path_filepath_lit_clean_33()), __go_path_filepath_lit_clean_want_33()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_eq(go_path_filepath_clean(__go_path_filepath_lit_clean_34()), __go_path_filepath_lit_clean_want_34()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_eq(go_path_filepath_clean(__go_path_filepath_lit_clean_35()), __go_path_filepath_lit_clean_want_35()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_eq(go_path_filepath_clean(__go_path_filepath_lit_clean_36()), __go_path_filepath_lit_clean_want_36()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_eq(go_path_filepath_clean(__go_path_filepath_lit_clean_37()), __go_path_filepath_lit_clean_want_37()) {
+        return __go_path_filepath_demo_fail();
+    };
+    return GosPathFilepathDemoResult { n: 38, s: Vec::new(), err: go_errors_nil() };
+}
+
+// Demo 2: Split, Join, Base, Dir, Ext.
+fn go_path_filepath_demo_split_join() -> GosPathFilepathDemoResult {
+    let sp0 = go_path_filepath_split(__go_path_filepath_lit_split_0());
+    if !__go_path_filepath_demo_eq(sp0.dir, __go_path_filepath_lit_split_dir_0()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_eq(sp0.file, __go_path_filepath_lit_split_file_0()) {
+        return __go_path_filepath_demo_fail();
+    };
+    let sp1 = go_path_filepath_split(__go_path_filepath_lit_split_1());
+    if !__go_path_filepath_demo_eq(sp1.dir, __go_path_filepath_lit_split_dir_1()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_eq(sp1.file, __go_path_filepath_lit_split_file_1()) {
+        return __go_path_filepath_demo_fail();
+    };
+    let sp2 = go_path_filepath_split(__go_path_filepath_lit_split_2());
+    if !__go_path_filepath_demo_eq(sp2.dir, __go_path_filepath_lit_split_dir_2()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_eq(sp2.file, __go_path_filepath_lit_split_file_2()) {
+        return __go_path_filepath_demo_fail();
+    };
+    let sp3 = go_path_filepath_split(__go_path_filepath_lit_split_3());
+    if !__go_path_filepath_demo_eq(sp3.dir, __go_path_filepath_lit_split_dir_3()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_eq(sp3.file, __go_path_filepath_lit_split_file_3()) {
+        return __go_path_filepath_demo_fail();
+    };
+    let sp4 = go_path_filepath_split(__go_path_filepath_lit_split_4());
+    if !__go_path_filepath_demo_eq(sp4.dir, __go_path_filepath_lit_split_dir_4()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_eq(sp4.file, __go_path_filepath_lit_split_file_4()) {
+        return __go_path_filepath_demo_fail();
+    };
+    let je0: Vec<Vec<u8>> = Vec::new();
+    if !__go_path_filepath_demo_eq(go_path_filepath_join(je0), __go_path_filepath_lit_join_want_0()) {
+        return __go_path_filepath_demo_fail();
+    };
+    let je1: Vec<Vec<u8>> = Vec::new();
+    je1.push(__go_path_filepath_lit_join_1_e0());
+    if !__go_path_filepath_demo_eq(go_path_filepath_join(je1), __go_path_filepath_lit_join_want_1()) {
+        return __go_path_filepath_demo_fail();
+    };
+    let je2: Vec<Vec<u8>> = Vec::new();
+    je2.push(__go_path_filepath_lit_join_2_e0());
+    if !__go_path_filepath_demo_eq(go_path_filepath_join(je2), __go_path_filepath_lit_join_want_2()) {
+        return __go_path_filepath_demo_fail();
+    };
+    let je3: Vec<Vec<u8>> = Vec::new();
+    je3.push(__go_path_filepath_lit_join_3_e0());
+    if !__go_path_filepath_demo_eq(go_path_filepath_join(je3), __go_path_filepath_lit_join_want_3()) {
+        return __go_path_filepath_demo_fail();
+    };
+    let je4: Vec<Vec<u8>> = Vec::new();
+    je4.push(__go_path_filepath_lit_join_4_e0());
+    je4.push(__go_path_filepath_lit_join_4_e1());
+    if !__go_path_filepath_demo_eq(go_path_filepath_join(je4), __go_path_filepath_lit_join_want_4()) {
+        return __go_path_filepath_demo_fail();
+    };
+    let je5: Vec<Vec<u8>> = Vec::new();
+    je5.push(__go_path_filepath_lit_join_5_e0());
+    je5.push(__go_path_filepath_lit_join_5_e1());
+    if !__go_path_filepath_demo_eq(go_path_filepath_join(je5), __go_path_filepath_lit_join_want_5()) {
+        return __go_path_filepath_demo_fail();
+    };
+    let je6: Vec<Vec<u8>> = Vec::new();
+    je6.push(__go_path_filepath_lit_join_6_e0());
+    je6.push(__go_path_filepath_lit_join_6_e1());
+    if !__go_path_filepath_demo_eq(go_path_filepath_join(je6), __go_path_filepath_lit_join_want_6()) {
+        return __go_path_filepath_demo_fail();
+    };
+    let je7: Vec<Vec<u8>> = Vec::new();
+    je7.push(__go_path_filepath_lit_join_7_e0());
+    je7.push(__go_path_filepath_lit_join_7_e1());
+    if !__go_path_filepath_demo_eq(go_path_filepath_join(je7), __go_path_filepath_lit_join_want_7()) {
+        return __go_path_filepath_demo_fail();
+    };
+    let je8: Vec<Vec<u8>> = Vec::new();
+    je8.push(__go_path_filepath_lit_join_8_e0());
+    je8.push(__go_path_filepath_lit_join_8_e1());
+    if !__go_path_filepath_demo_eq(go_path_filepath_join(je8), __go_path_filepath_lit_join_want_8()) {
+        return __go_path_filepath_demo_fail();
+    };
+    let je9: Vec<Vec<u8>> = Vec::new();
+    je9.push(__go_path_filepath_lit_join_9_e0());
+    je9.push(__go_path_filepath_lit_join_9_e1());
+    if !__go_path_filepath_demo_eq(go_path_filepath_join(je9), __go_path_filepath_lit_join_want_9()) {
+        return __go_path_filepath_demo_fail();
+    };
+    let je10: Vec<Vec<u8>> = Vec::new();
+    je10.push(__go_path_filepath_lit_join_10_e0());
+    je10.push(__go_path_filepath_lit_join_10_e1());
+    if !__go_path_filepath_demo_eq(go_path_filepath_join(je10), __go_path_filepath_lit_join_want_10()) {
+        return __go_path_filepath_demo_fail();
+    };
+    let je11: Vec<Vec<u8>> = Vec::new();
+    je11.push(__go_path_filepath_lit_join_11_e0());
+    je11.push(__go_path_filepath_lit_join_11_e1());
+    if !__go_path_filepath_demo_eq(go_path_filepath_join(je11), __go_path_filepath_lit_join_want_11()) {
+        return __go_path_filepath_demo_fail();
+    };
+    let je12: Vec<Vec<u8>> = Vec::new();
+    je12.push(__go_path_filepath_lit_join_12_e0());
+    je12.push(__go_path_filepath_lit_join_12_e1());
+    if !__go_path_filepath_demo_eq(go_path_filepath_join(je12), __go_path_filepath_lit_join_want_12()) {
+        return __go_path_filepath_demo_fail();
+    };
+    let je13: Vec<Vec<u8>> = Vec::new();
+    je13.push(__go_path_filepath_lit_join_13_e0());
+    je13.push(__go_path_filepath_lit_join_13_e1());
+    if !__go_path_filepath_demo_eq(go_path_filepath_join(je13), __go_path_filepath_lit_join_want_13()) {
+        return __go_path_filepath_demo_fail();
+    };
+    let je14: Vec<Vec<u8>> = Vec::new();
+    je14.push(__go_path_filepath_lit_join_14_e0());
+    je14.push(__go_path_filepath_lit_join_14_e1());
+    if !__go_path_filepath_demo_eq(go_path_filepath_join(je14), __go_path_filepath_lit_join_want_14()) {
+        return __go_path_filepath_demo_fail();
+    };
+    let je15: Vec<Vec<u8>> = Vec::new();
+    je15.push(__go_path_filepath_lit_join_15_e0());
+    je15.push(__go_path_filepath_lit_join_15_e1());
+    if !__go_path_filepath_demo_eq(go_path_filepath_join(je15), __go_path_filepath_lit_join_want_15()) {
+        return __go_path_filepath_demo_fail();
+    };
+    let je16: Vec<Vec<u8>> = Vec::new();
+    je16.push(__go_path_filepath_lit_join_16_e0());
+    je16.push(__go_path_filepath_lit_join_16_e1());
+    je16.push(__go_path_filepath_lit_join_16_e2());
+    if !__go_path_filepath_demo_eq(go_path_filepath_join(je16), __go_path_filepath_lit_join_want_16()) {
+        return __go_path_filepath_demo_fail();
+    };
+    let je17: Vec<Vec<u8>> = Vec::new();
+    je17.push(__go_path_filepath_lit_join_17_e0());
+    je17.push(__go_path_filepath_lit_join_17_e1());
+    if !__go_path_filepath_demo_eq(go_path_filepath_join(je17), __go_path_filepath_lit_join_want_17()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_eq(go_path_filepath_base(__go_path_filepath_lit_base_0()), __go_path_filepath_lit_base_want_0()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_eq(go_path_filepath_base(__go_path_filepath_lit_base_1()), __go_path_filepath_lit_base_want_1()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_eq(go_path_filepath_base(__go_path_filepath_lit_base_2()), __go_path_filepath_lit_base_want_2()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_eq(go_path_filepath_base(__go_path_filepath_lit_base_3()), __go_path_filepath_lit_base_want_3()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_eq(go_path_filepath_base(__go_path_filepath_lit_base_4()), __go_path_filepath_lit_base_want_4()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_eq(go_path_filepath_base(__go_path_filepath_lit_base_5()), __go_path_filepath_lit_base_want_5()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_eq(go_path_filepath_base(__go_path_filepath_lit_base_6()), __go_path_filepath_lit_base_want_6()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_eq(go_path_filepath_base(__go_path_filepath_lit_base_7()), __go_path_filepath_lit_base_want_7()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_eq(go_path_filepath_base(__go_path_filepath_lit_base_8()), __go_path_filepath_lit_base_want_8()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_eq(go_path_filepath_base(__go_path_filepath_lit_base_9()), __go_path_filepath_lit_base_want_9()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_eq(go_path_filepath_base(__go_path_filepath_lit_base_10()), __go_path_filepath_lit_base_want_10()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_eq(go_path_filepath_dir(__go_path_filepath_lit_dir_0()), __go_path_filepath_lit_dir_want_0()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_eq(go_path_filepath_dir(__go_path_filepath_lit_dir_1()), __go_path_filepath_lit_dir_want_1()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_eq(go_path_filepath_dir(__go_path_filepath_lit_dir_2()), __go_path_filepath_lit_dir_want_2()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_eq(go_path_filepath_dir(__go_path_filepath_lit_dir_3()), __go_path_filepath_lit_dir_want_3()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_eq(go_path_filepath_dir(__go_path_filepath_lit_dir_4()), __go_path_filepath_lit_dir_want_4()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_eq(go_path_filepath_dir(__go_path_filepath_lit_dir_5()), __go_path_filepath_lit_dir_want_5()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_eq(go_path_filepath_dir(__go_path_filepath_lit_dir_6()), __go_path_filepath_lit_dir_want_6()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_eq(go_path_filepath_dir(__go_path_filepath_lit_dir_7()), __go_path_filepath_lit_dir_want_7()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_eq(go_path_filepath_dir(__go_path_filepath_lit_dir_8()), __go_path_filepath_lit_dir_want_8()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_eq(go_path_filepath_dir(__go_path_filepath_lit_dir_9()), __go_path_filepath_lit_dir_want_9()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_eq(go_path_filepath_dir(__go_path_filepath_lit_dir_10()), __go_path_filepath_lit_dir_want_10()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_eq(go_path_filepath_dir(__go_path_filepath_lit_dir_11()), __go_path_filepath_lit_dir_want_11()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_eq(go_path_filepath_ext(__go_path_filepath_lit_ext_0()), __go_path_filepath_lit_ext_want_0()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_eq(go_path_filepath_ext(__go_path_filepath_lit_ext_1()), __go_path_filepath_lit_ext_want_1()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_eq(go_path_filepath_ext(__go_path_filepath_lit_ext_2()), __go_path_filepath_lit_ext_want_2()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_eq(go_path_filepath_ext(__go_path_filepath_lit_ext_3()), __go_path_filepath_lit_ext_want_3()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_eq(go_path_filepath_ext(__go_path_filepath_lit_ext_4()), __go_path_filepath_lit_ext_want_4()) {
+        return __go_path_filepath_demo_fail();
+    };
+    return GosPathFilepathDemoResult { n: 56, s: Vec::new(), err: go_errors_nil() };
+}
+
+// Demo 3: IsAbs, VolumeName, ToSlash/FromSlash, SplitList, HasPrefix.
+fn go_path_filepath_demo_abs_slash_list() -> GosPathFilepathDemoResult {
+    if go_path_filepath_is_abs(__go_path_filepath_lit_isabs_0()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !go_path_filepath_is_abs(__go_path_filepath_lit_isabs_1()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !go_path_filepath_is_abs(__go_path_filepath_lit_isabs_2()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if go_path_filepath_is_abs(__go_path_filepath_lit_isabs_3()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !go_path_filepath_is_abs(__go_path_filepath_lit_isabs_4()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if go_path_filepath_is_abs(__go_path_filepath_lit_isabs_5()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if go_path_filepath_is_abs(__go_path_filepath_lit_isabs_6()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if go_path_filepath_is_abs(__go_path_filepath_lit_isabs_7()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if len(go_path_filepath_volume_name(__go_path_filepath_lit_volume_0())) != 0 {
+        return __go_path_filepath_demo_fail();
+    };
+    if len(go_path_filepath_volume_name(__go_path_filepath_lit_volume_1())) != 0 {
+        return __go_path_filepath_demo_fail();
+    };
+    if len(go_path_filepath_volume_name(__go_path_filepath_lit_volume_2())) != 0 {
+        return __go_path_filepath_demo_fail();
+    };
+    if len(go_path_filepath_volume_name(__go_path_filepath_lit_volume_3())) != 0 {
+        return __go_path_filepath_demo_fail();
+    };
+    if len(go_path_filepath_volume_name(__go_path_filepath_lit_volume_4())) != 0 {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_eq(go_path_filepath_to_slash(__go_path_filepath_lit_slash_0()), __go_path_filepath_lit_slash_0()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_eq(go_path_filepath_from_slash(__go_path_filepath_lit_slash_0()), __go_path_filepath_lit_slash_0()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_eq(go_path_filepath_to_slash(__go_path_filepath_lit_slash_1()), __go_path_filepath_lit_slash_1()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_eq(go_path_filepath_from_slash(__go_path_filepath_lit_slash_1()), __go_path_filepath_lit_slash_1()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_eq(go_path_filepath_to_slash(__go_path_filepath_lit_slash_2()), __go_path_filepath_lit_slash_2()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_eq(go_path_filepath_from_slash(__go_path_filepath_lit_slash_2()), __go_path_filepath_lit_slash_2()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_eq(go_path_filepath_to_slash(__go_path_filepath_lit_slash_3()), __go_path_filepath_lit_slash_3()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_eq(go_path_filepath_from_slash(__go_path_filepath_lit_slash_3()), __go_path_filepath_lit_slash_3()) {
+        return __go_path_filepath_demo_fail();
+    };
+    let sl0 = go_path_filepath_split_list(__go_path_filepath_lit_splitlist_0());
+    if len(sl0) != 0 {
+        return __go_path_filepath_demo_fail();
+    };
+    let sl1 = go_path_filepath_split_list(__go_path_filepath_lit_splitlist_1());
+    if len(sl1) != 2 {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_eq(sl1[0], __go_path_filepath_lit_splitlist_1_e0()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_eq(sl1[1], __go_path_filepath_lit_splitlist_1_e1()) {
+        return __go_path_filepath_demo_fail();
+    };
+    let sl2 = go_path_filepath_split_list(__go_path_filepath_lit_splitlist_2());
+    if len(sl2) != 3 {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_eq(sl2[0], __go_path_filepath_lit_splitlist_2_e0()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_eq(sl2[1], __go_path_filepath_lit_splitlist_2_e1()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_eq(sl2[2], __go_path_filepath_lit_splitlist_2_e2()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !go_path_filepath_has_prefix(__go_path_filepath_lit_hasprefix_0(), __go_path_filepath_lit_hasprefix_p_0()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if go_path_filepath_has_prefix(__go_path_filepath_lit_hasprefix_1(), __go_path_filepath_lit_hasprefix_p_1()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !go_path_filepath_has_prefix(__go_path_filepath_lit_hasprefix_2(), __go_path_filepath_lit_hasprefix_p_2()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if go_path_filepath_has_prefix(__go_path_filepath_lit_hasprefix_3(), __go_path_filepath_lit_hasprefix_p_3()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !go_path_filepath_has_prefix(__go_path_filepath_lit_hasprefix_4(), __go_path_filepath_lit_hasprefix_p_4()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !go_path_filepath_has_prefix(__go_path_filepath_lit_hasprefix_5(), __go_path_filepath_lit_hasprefix_p_5()) {
+        return __go_path_filepath_demo_fail();
+    };
+    return GosPathFilepathDemoResult { n: 35, s: Vec::new(), err: go_errors_nil() };
+}
+
+// Demo 4: Match — 16 ok cases (matched + nil err) and 4 bad-pattern
+// cases (matched false + 900405 + message).
+fn go_path_filepath_demo_match() -> GosPathFilepathDemoResult {
+    let mm0 = go_path_filepath_match(__go_path_filepath_lit_match_pat_0(), __go_path_filepath_lit_match_name_0());
+    if !mm0.matched {
+        return __go_path_filepath_demo_fail();
+    };
+    if mm0.err != go_errors_nil() {
+        return __go_path_filepath_demo_fail_err(mm0.err);
+    };
+    let mm1 = go_path_filepath_match(__go_path_filepath_lit_match_pat_1(), __go_path_filepath_lit_match_name_1());
+    if !mm1.matched {
+        return __go_path_filepath_demo_fail();
+    };
+    if mm1.err != go_errors_nil() {
+        return __go_path_filepath_demo_fail_err(mm1.err);
+    };
+    let mm4 = go_path_filepath_match(__go_path_filepath_lit_match_pat_4(), __go_path_filepath_lit_match_name_4());
+    if !mm4.matched {
+        return __go_path_filepath_demo_fail();
+    };
+    if mm4.err != go_errors_nil() {
+        return __go_path_filepath_demo_fail_err(mm4.err);
+    };
+    let mm5 = go_path_filepath_match(__go_path_filepath_lit_match_pat_5(), __go_path_filepath_lit_match_name_5());
+    if mm5.matched {
+        return __go_path_filepath_demo_fail();
+    };
+    if mm5.err != go_errors_nil() {
+        return __go_path_filepath_demo_fail_err(mm5.err);
+    };
+    let mm6 = go_path_filepath_match(__go_path_filepath_lit_match_pat_6(), __go_path_filepath_lit_match_name_6());
+    if !mm6.matched {
+        return __go_path_filepath_demo_fail();
+    };
+    if mm6.err != go_errors_nil() {
+        return __go_path_filepath_demo_fail_err(mm6.err);
+    };
+    let mm7 = go_path_filepath_match(__go_path_filepath_lit_match_pat_7(), __go_path_filepath_lit_match_name_7());
+    if mm7.matched {
+        return __go_path_filepath_demo_fail();
+    };
+    if mm7.err != go_errors_nil() {
+        return __go_path_filepath_demo_fail_err(mm7.err);
+    };
+    let mm8 = go_path_filepath_match(__go_path_filepath_lit_match_pat_8(), __go_path_filepath_lit_match_name_8());
+    if !mm8.matched {
+        return __go_path_filepath_demo_fail();
+    };
+    if mm8.err != go_errors_nil() {
+        return __go_path_filepath_demo_fail_err(mm8.err);
+    };
+    let mm12 = go_path_filepath_match(__go_path_filepath_lit_match_pat_12(), __go_path_filepath_lit_match_name_12());
+    if !mm12.matched {
+        return __go_path_filepath_demo_fail();
+    };
+    if mm12.err != go_errors_nil() {
+        return __go_path_filepath_demo_fail_err(mm12.err);
+    };
+    let mm14 = go_path_filepath_match(__go_path_filepath_lit_match_pat_14(), __go_path_filepath_lit_match_name_14());
+    if !mm14.matched {
+        return __go_path_filepath_demo_fail();
+    };
+    if mm14.err != go_errors_nil() {
+        return __go_path_filepath_demo_fail_err(mm14.err);
+    };
+    let mm15 = go_path_filepath_match(__go_path_filepath_lit_match_pat_15(), __go_path_filepath_lit_match_name_15());
+    if !mm15.matched {
+        return __go_path_filepath_demo_fail();
+    };
+    if mm15.err != go_errors_nil() {
+        return __go_path_filepath_demo_fail_err(mm15.err);
+    };
+    let mm17 = go_path_filepath_match(__go_path_filepath_lit_match_pat_17(), __go_path_filepath_lit_match_name_17());
+    if mm17.matched {
+        return __go_path_filepath_demo_fail();
+    };
+    if mm17.err != go_errors_nil() {
+        return __go_path_filepath_demo_fail_err(mm17.err);
+    };
+    let mm19 = go_path_filepath_match(__go_path_filepath_lit_match_pat_19(), __go_path_filepath_lit_match_name_19());
+    if !mm19.matched {
+        return __go_path_filepath_demo_fail();
+    };
+    if mm19.err != go_errors_nil() {
+        return __go_path_filepath_demo_fail_err(mm19.err);
+    };
+    let mm20 = go_path_filepath_match(__go_path_filepath_lit_match_pat_20(), __go_path_filepath_lit_match_name_20());
+    if !mm20.matched {
+        return __go_path_filepath_demo_fail();
+    };
+    if mm20.err != go_errors_nil() {
+        return __go_path_filepath_demo_fail_err(mm20.err);
+    };
+    let mm22 = go_path_filepath_match(__go_path_filepath_lit_match_pat_22(), __go_path_filepath_lit_match_name_22());
+    if !mm22.matched {
+        return __go_path_filepath_demo_fail();
+    };
+    if mm22.err != go_errors_nil() {
+        return __go_path_filepath_demo_fail_err(mm22.err);
+    };
+    let mm23 = go_path_filepath_match(__go_path_filepath_lit_match_pat_23(), __go_path_filepath_lit_match_name_23());
+    if !mm23.matched {
+        return __go_path_filepath_demo_fail();
+    };
+    if mm23.err != go_errors_nil() {
+        return __go_path_filepath_demo_fail_err(mm23.err);
+    };
+    let mm26 = go_path_filepath_match(__go_path_filepath_lit_match_pat_26(), __go_path_filepath_lit_match_name_26());
+    if !mm26.matched {
+        return __go_path_filepath_demo_fail();
+    };
+    if mm26.err != go_errors_nil() {
+        return __go_path_filepath_demo_fail_err(mm26.err);
+    };
+    let mm38 = go_path_filepath_match(__go_path_filepath_lit_match_pat_38(), __go_path_filepath_lit_match_name_38());
+    if mm38.matched {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_check_id(mm38.err, 900405) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_check_msg(mm38.err, __go_path_filepath_msg_bad_pattern()) {
+        return __go_path_filepath_demo_fail();
+    };
+    let mm44 = go_path_filepath_match(__go_path_filepath_lit_match_pat_44(), __go_path_filepath_lit_match_name_44());
+    if mm44.matched {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_check_id(mm44.err, 900405) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_check_msg(mm44.err, __go_path_filepath_msg_bad_pattern()) {
+        return __go_path_filepath_demo_fail();
+    };
+    let mm45 = go_path_filepath_match(__go_path_filepath_lit_match_pat_45(), __go_path_filepath_lit_match_name_45());
+    if mm45.matched {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_check_id(mm45.err, 900405) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_check_msg(mm45.err, __go_path_filepath_msg_bad_pattern()) {
+        return __go_path_filepath_demo_fail();
+    };
+    let mm49 = go_path_filepath_match(__go_path_filepath_lit_match_pat_49(), __go_path_filepath_lit_match_name_49());
+    if mm49.matched {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_check_id(mm49.err, 900405) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_check_msg(mm49.err, __go_path_filepath_msg_bad_pattern()) {
+        return __go_path_filepath_demo_fail();
+    };
+    return GosPathFilepathDemoResult { n: 44, s: Vec::new(), err: go_errors_nil() };
+}
+
+// Demo 5: Rel — 15 ok cases (value + nil err) and 3 error cases
+// (empty value + 900406 + full message with the original paths).
+fn go_path_filepath_demo_rel() -> GosPathFilepathDemoResult {
+    let rl0 = go_path_filepath_rel(__go_path_filepath_lit_rel_base_0(), __go_path_filepath_lit_rel_targ_0());
+    if !__go_path_filepath_demo_eq(rl0.value, __go_path_filepath_lit_rel_want_0()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if rl0.err != go_errors_nil() {
+        return __go_path_filepath_demo_fail_err(rl0.err);
+    };
+    let rl5 = go_path_filepath_rel(__go_path_filepath_lit_rel_base_5(), __go_path_filepath_lit_rel_targ_5());
+    if !__go_path_filepath_demo_eq(rl5.value, __go_path_filepath_lit_rel_want_5()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if rl5.err != go_errors_nil() {
+        return __go_path_filepath_demo_fail_err(rl5.err);
+    };
+    let rl6 = go_path_filepath_rel(__go_path_filepath_lit_rel_base_6(), __go_path_filepath_lit_rel_targ_6());
+    if !__go_path_filepath_demo_eq(rl6.value, __go_path_filepath_lit_rel_want_6()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if rl6.err != go_errors_nil() {
+        return __go_path_filepath_demo_fail_err(rl6.err);
+    };
+    let rl7 = go_path_filepath_rel(__go_path_filepath_lit_rel_base_7(), __go_path_filepath_lit_rel_targ_7());
+    if !__go_path_filepath_demo_eq(rl7.value, __go_path_filepath_lit_rel_want_7()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if rl7.err != go_errors_nil() {
+        return __go_path_filepath_demo_fail_err(rl7.err);
+    };
+    let rl9 = go_path_filepath_rel(__go_path_filepath_lit_rel_base_9(), __go_path_filepath_lit_rel_targ_9());
+    if !__go_path_filepath_demo_eq(rl9.value, __go_path_filepath_lit_rel_want_9()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if rl9.err != go_errors_nil() {
+        return __go_path_filepath_demo_fail_err(rl9.err);
+    };
+    let rl10 = go_path_filepath_rel(__go_path_filepath_lit_rel_base_10(), __go_path_filepath_lit_rel_targ_10());
+    if !__go_path_filepath_demo_eq(rl10.value, __go_path_filepath_lit_rel_want_10()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if rl10.err != go_errors_nil() {
+        return __go_path_filepath_demo_fail_err(rl10.err);
+    };
+    let rl11 = go_path_filepath_rel(__go_path_filepath_lit_rel_base_11(), __go_path_filepath_lit_rel_targ_11());
+    if !__go_path_filepath_demo_eq(rl11.value, __go_path_filepath_lit_rel_want_11()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if rl11.err != go_errors_nil() {
+        return __go_path_filepath_demo_fail_err(rl11.err);
+    };
+    let rl16 = go_path_filepath_rel(__go_path_filepath_lit_rel_base_16(), __go_path_filepath_lit_rel_targ_16());
+    if !__go_path_filepath_demo_eq(rl16.value, __go_path_filepath_lit_rel_want_16()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if rl16.err != go_errors_nil() {
+        return __go_path_filepath_demo_fail_err(rl16.err);
+    };
+    let rl17 = go_path_filepath_rel(__go_path_filepath_lit_rel_base_17(), __go_path_filepath_lit_rel_targ_17());
+    if !__go_path_filepath_demo_eq(rl17.value, __go_path_filepath_lit_rel_want_17()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if rl17.err != go_errors_nil() {
+        return __go_path_filepath_demo_fail_err(rl17.err);
+    };
+    let rl22 = go_path_filepath_rel(__go_path_filepath_lit_rel_base_22(), __go_path_filepath_lit_rel_targ_22());
+    if !__go_path_filepath_demo_eq(rl22.value, __go_path_filepath_lit_rel_want_22()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if rl22.err != go_errors_nil() {
+        return __go_path_filepath_demo_fail_err(rl22.err);
+    };
+    let rl23 = go_path_filepath_rel(__go_path_filepath_lit_rel_base_23(), __go_path_filepath_lit_rel_targ_23());
+    if !__go_path_filepath_demo_eq(rl23.value, __go_path_filepath_lit_rel_want_23()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if rl23.err != go_errors_nil() {
+        return __go_path_filepath_demo_fail_err(rl23.err);
+    };
+    let rl26 = go_path_filepath_rel(__go_path_filepath_lit_rel_base_26(), __go_path_filepath_lit_rel_targ_26());
+    if !__go_path_filepath_demo_eq(rl26.value, __go_path_filepath_lit_rel_want_26()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if rl26.err != go_errors_nil() {
+        return __go_path_filepath_demo_fail_err(rl26.err);
+    };
+    let rl31 = go_path_filepath_rel(__go_path_filepath_lit_rel_base_31(), __go_path_filepath_lit_rel_targ_31());
+    if !__go_path_filepath_demo_eq(rl31.value, __go_path_filepath_lit_rel_want_31()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if rl31.err != go_errors_nil() {
+        return __go_path_filepath_demo_fail_err(rl31.err);
+    };
+    let rl32 = go_path_filepath_rel(__go_path_filepath_lit_rel_base_32(), __go_path_filepath_lit_rel_targ_32());
+    if !__go_path_filepath_demo_eq(rl32.value, __go_path_filepath_lit_rel_want_32()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if rl32.err != go_errors_nil() {
+        return __go_path_filepath_demo_fail_err(rl32.err);
+    };
+    let rl33 = go_path_filepath_rel(__go_path_filepath_lit_rel_base_33(), __go_path_filepath_lit_rel_targ_33());
+    if !__go_path_filepath_demo_eq(rl33.value, __go_path_filepath_lit_rel_want_33()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if rl33.err != go_errors_nil() {
+        return __go_path_filepath_demo_fail_err(rl33.err);
+    };
+    let rl34 = go_path_filepath_rel(__go_path_filepath_lit_rel_base_34(), __go_path_filepath_lit_rel_targ_34());
+    if !__go_path_filepath_demo_eq(rl34.value, __go_path_filepath_lit_rel_want_34()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if rl34.err != go_errors_nil() {
+        return __go_path_filepath_demo_fail_err(rl34.err);
+    };
+    let rl37 = go_path_filepath_rel(__go_path_filepath_lit_rel_base_37(), __go_path_filepath_lit_rel_targ_37());
+    if len(rl37.value) != 0 {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_check_id(rl37.err, 900406) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_check_msg(rl37.err, __go_path_filepath_lit_rel_errmsg_37()) {
+        return __go_path_filepath_demo_fail();
+    };
+    let rl38 = go_path_filepath_rel(__go_path_filepath_lit_rel_base_38(), __go_path_filepath_lit_rel_targ_38());
+    if len(rl38.value) != 0 {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_check_id(rl38.err, 900406) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_check_msg(rl38.err, __go_path_filepath_lit_rel_errmsg_38()) {
+        return __go_path_filepath_demo_fail();
+    };
+    return GosPathFilepathDemoResult { n: 38, s: Vec::new(), err: go_errors_nil() };
+}
+
+// Demo 6: IsLocal, Localize, Abs, Glob, EvalSymlinks, SkipDir/SkipAll.
+fn go_path_filepath_demo_local_io() -> GosPathFilepathDemoResult {
+    if go_path_filepath_is_local(__go_path_filepath_lit_islocal_0()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !go_path_filepath_is_local(__go_path_filepath_lit_islocal_1()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if go_path_filepath_is_local(__go_path_filepath_lit_islocal_2()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if go_path_filepath_is_local(__go_path_filepath_lit_islocal_3()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if go_path_filepath_is_local(__go_path_filepath_lit_islocal_4()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if go_path_filepath_is_local(__go_path_filepath_lit_islocal_5()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if go_path_filepath_is_local(__go_path_filepath_lit_islocal_6()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !go_path_filepath_is_local(__go_path_filepath_lit_islocal_7()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !go_path_filepath_is_local(__go_path_filepath_lit_islocal_8()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !go_path_filepath_is_local(__go_path_filepath_lit_islocal_9()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !go_path_filepath_is_local(__go_path_filepath_lit_islocal_10()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !go_path_filepath_is_local(__go_path_filepath_lit_islocal_11()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if go_path_filepath_is_local(__go_path_filepath_lit_islocal_12()) {
+        return __go_path_filepath_demo_fail();
+    };
+    let lc0 = go_path_filepath_localize(__go_path_filepath_lit_localize_0());
+    if len(lc0.value) != 0 {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_check_id(lc0.err, 900407) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_check_msg(lc0.err, __go_path_filepath_msg_invalid_path()) {
+        return __go_path_filepath_demo_fail();
+    };
+    let lc1 = go_path_filepath_localize(__go_path_filepath_lit_localize_1());
+    if !__go_path_filepath_demo_eq(lc1.value, __go_path_filepath_lit_localize_want_1()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if lc1.err != go_errors_nil() {
+        return __go_path_filepath_demo_fail_err(lc1.err);
+    };
+    let lc2 = go_path_filepath_localize(__go_path_filepath_lit_localize_2());
+    if len(lc2.value) != 0 {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_check_id(lc2.err, 900407) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_check_msg(lc2.err, __go_path_filepath_msg_invalid_path()) {
+        return __go_path_filepath_demo_fail();
+    };
+    let lc3 = go_path_filepath_localize(__go_path_filepath_lit_localize_3());
+    if len(lc3.value) != 0 {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_check_id(lc3.err, 900407) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_check_msg(lc3.err, __go_path_filepath_msg_invalid_path()) {
+        return __go_path_filepath_demo_fail();
+    };
+    let lc4 = go_path_filepath_localize(__go_path_filepath_lit_localize_4());
+    if len(lc4.value) != 0 {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_check_id(lc4.err, 900407) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_check_msg(lc4.err, __go_path_filepath_msg_invalid_path()) {
+        return __go_path_filepath_demo_fail();
+    };
+    let lc5 = go_path_filepath_localize(__go_path_filepath_lit_localize_5());
+    if len(lc5.value) != 0 {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_check_id(lc5.err, 900407) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_check_msg(lc5.err, __go_path_filepath_msg_invalid_path()) {
+        return __go_path_filepath_demo_fail();
+    };
+    let lc6 = go_path_filepath_localize(__go_path_filepath_lit_localize_6());
+    if len(lc6.value) != 0 {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_check_id(lc6.err, 900407) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_check_msg(lc6.err, __go_path_filepath_msg_invalid_path()) {
+        return __go_path_filepath_demo_fail();
+    };
+    let lc7 = go_path_filepath_localize(__go_path_filepath_lit_localize_7());
+    if len(lc7.value) != 0 {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_check_id(lc7.err, 900407) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_check_msg(lc7.err, __go_path_filepath_msg_invalid_path()) {
+        return __go_path_filepath_demo_fail();
+    };
+    let lc8 = go_path_filepath_localize(__go_path_filepath_lit_localize_8());
+    if len(lc8.value) != 0 {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_check_id(lc8.err, 900407) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_check_msg(lc8.err, __go_path_filepath_msg_invalid_path()) {
+        return __go_path_filepath_demo_fail();
+    };
+    let lc9 = go_path_filepath_localize(__go_path_filepath_lit_localize_9());
+    if len(lc9.value) != 0 {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_check_id(lc9.err, 900407) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_check_msg(lc9.err, __go_path_filepath_msg_invalid_path()) {
+        return __go_path_filepath_demo_fail();
+    };
+    let lc10 = go_path_filepath_localize(__go_path_filepath_lit_localize_10());
+    if !__go_path_filepath_demo_eq(lc10.value, __go_path_filepath_lit_localize_want_10()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if lc10.err != go_errors_nil() {
+        return __go_path_filepath_demo_fail_err(lc10.err);
+    };
+    let lc11 = go_path_filepath_localize(__go_path_filepath_lit_localize_11());
+    if !__go_path_filepath_demo_eq(lc11.value, __go_path_filepath_lit_localize_want_11()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if lc11.err != go_errors_nil() {
+        return __go_path_filepath_demo_fail_err(lc11.err);
+    };
+    let lc12 = go_path_filepath_localize(__go_path_filepath_lit_localize_12());
+    if !__go_path_filepath_demo_eq(lc12.value, __go_path_filepath_lit_localize_want_12()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if lc12.err != go_errors_nil() {
+        return __go_path_filepath_demo_fail_err(lc12.err);
+    };
+    let lc13 = go_path_filepath_localize(__go_path_filepath_lit_localize_13());
+    if !__go_path_filepath_demo_eq(lc13.value, __go_path_filepath_lit_localize_want_13()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if lc13.err != go_errors_nil() {
+        return __go_path_filepath_demo_fail_err(lc13.err);
+    };
+    let ab0 = go_path_filepath_abs(__go_path_filepath_lit_abs_0());
+    if !__go_path_filepath_demo_eq(ab0.value, __go_path_filepath_lit_abs_want_0()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if ab0.err != go_errors_nil() {
+        return __go_path_filepath_demo_fail_err(ab0.err);
+    };
+    let ab1 = go_path_filepath_abs(__go_path_filepath_lit_abs_1());
+    if !__go_path_filepath_demo_eq(ab1.value, __go_path_filepath_lit_abs_want_1()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if ab1.err != go_errors_nil() {
+        return __go_path_filepath_demo_fail_err(ab1.err);
+    };
+    let ab2 = go_path_filepath_abs(__go_path_filepath_lit_abs_2());
+    if !__go_path_filepath_demo_eq(ab2.value, __go_path_filepath_lit_abs_want_2()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if ab2.err != go_errors_nil() {
+        return __go_path_filepath_demo_fail_err(ab2.err);
+    };
+    let ab3 = go_path_filepath_abs(__go_path_filepath_lit_abs_3());
+    if !__go_path_filepath_demo_eq(ab3.value, __go_path_filepath_lit_abs_want_3()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if ab3.err != go_errors_nil() {
+        return __go_path_filepath_demo_fail_err(ab3.err);
+    };
+    let gb0 = go_path_filepath_glob(__go_path_filepath_lit_glob_bad_0());
+    if len(gb0.values) != 0 {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_check_id(gb0.err, 900405) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_check_msg(gb0.err, __go_path_filepath_msg_bad_pattern()) {
+        return __go_path_filepath_demo_fail();
+    };
+    let gb1 = go_path_filepath_glob(__go_path_filepath_lit_glob_bad_1());
+    if len(gb1.values) != 0 {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_check_id(gb1.err, 900405) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_check_msg(gb1.err, __go_path_filepath_msg_bad_pattern()) {
+        return __go_path_filepath_demo_fail();
+    };
+    let gv = go_path_filepath_glob(__go_path_filepath_lit_glob_valid());
+    if len(gv.values) != 0 {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_check_id(gv.err, 900408) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_check_msg(gv.err, __go_path_filepath_msg_no_file_io()) {
+        return __go_path_filepath_demo_fail();
+    };
+    let ev0 = go_path_filepath_eval_symlinks(__go_path_filepath_lit_eval_0());
+    if len(ev0.value) != 0 {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_check_id(ev0.err, 900408) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_check_msg(ev0.err, __go_path_filepath_msg_no_file_io()) {
+        return __go_path_filepath_demo_fail();
+    };
+    let ev1 = go_path_filepath_eval_symlinks(__go_path_filepath_lit_eval_1());
+    if len(ev1.value) != 0 {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_check_id(ev1.err, 900408) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_check_msg(ev1.err, __go_path_filepath_msg_no_file_io()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_check_id(go_path_filepath_skip_dir(), 900409) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_check_msg(go_path_filepath_skip_dir(), __go_path_filepath_msg_skip_dir()) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_check_id(go_path_filepath_skip_all(), 900410) {
+        return __go_path_filepath_demo_fail();
+    };
+    if !__go_path_filepath_demo_check_msg(go_path_filepath_skip_all(), __go_path_filepath_msg_skip_all()) {
+        return __go_path_filepath_demo_fail();
+    };
+    return GosPathFilepathDemoResult { n: 77, s: Vec::new(), err: go_errors_nil() };
+}
+
+// path_filepath_tables.sla — generated literals for the
+// path/filepath demos (task 170 wave 2, splice 69).
+// Generated by wave2-oracle/path_filepath/gen_path_filepath_tables.py
+// from path_filepath_model.py fixtures; do not edit by hand.
+
+fn __go_path_filepath_lit_dot() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(46u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_dotdot() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(46u8); v.push(46u8);
+    return v;
+}
+
+fn __go_path_filepath_msg_bad_pattern() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(115u8); v.push(121u8); v.push(110u8); v.push(116u8); v.push(97u8); v.push(120u8); v.push(32u8); v.push(101u8); v.push(114u8); v.push(114u8);
+    v.push(111u8); v.push(114u8); v.push(32u8); v.push(105u8); v.push(110u8); v.push(32u8); v.push(112u8); v.push(97u8); v.push(116u8); v.push(116u8);
+    v.push(101u8); v.push(114u8); v.push(110u8);
+    return v;
+}
+
+fn __go_path_filepath_msg_invalid_path() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(105u8); v.push(110u8); v.push(118u8); v.push(97u8); v.push(108u8); v.push(105u8); v.push(100u8); v.push(32u8); v.push(112u8); v.push(97u8);
+    v.push(116u8); v.push(104u8);
+    return v;
+}
+
+fn __go_path_filepath_msg_no_file_io() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(110u8); v.push(111u8); v.push(32u8); v.push(102u8); v.push(105u8); v.push(108u8); v.push(101u8); v.push(32u8); v.push(73u8); v.push(79u8);
+    v.push(32u8); v.push(115u8); v.push(117u8); v.push(114u8); v.push(102u8); v.push(97u8); v.push(99u8); v.push(101u8); v.push(32u8); v.push(105u8);
+    v.push(110u8); v.push(32u8); v.push(99u8); v.push(111u8); v.push(114u8); v.push(112u8); v.push(117u8); v.push(115u8);
+    return v;
+}
+
+fn __go_path_filepath_msg_skip_dir() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(115u8); v.push(107u8); v.push(105u8); v.push(112u8); v.push(32u8); v.push(116u8); v.push(104u8); v.push(105u8); v.push(115u8); v.push(32u8);
+    v.push(100u8); v.push(105u8); v.push(114u8); v.push(101u8); v.push(99u8); v.push(116u8); v.push(111u8); v.push(114u8); v.push(121u8);
+    return v;
+}
+
+fn __go_path_filepath_msg_skip_all() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(115u8); v.push(107u8); v.push(105u8); v.push(112u8); v.push(32u8); v.push(101u8); v.push(118u8); v.push(101u8); v.push(114u8); v.push(121u8);
+    v.push(116u8); v.push(104u8); v.push(105u8); v.push(110u8); v.push(103u8); v.push(32u8); v.push(97u8); v.push(110u8); v.push(100u8); v.push(32u8);
+    v.push(115u8); v.push(116u8); v.push(111u8); v.push(112u8); v.push(32u8); v.push(116u8); v.push(104u8); v.push(101u8); v.push(32u8); v.push(119u8);
+    v.push(97u8); v.push(108u8); v.push(107u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_clean_0() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(98u8); v.push(99u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_clean_want_0() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(98u8); v.push(99u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_clean_1() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(98u8); v.push(99u8); v.push(47u8); v.push(100u8); v.push(101u8); v.push(102u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_clean_want_1() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(98u8); v.push(99u8); v.push(47u8); v.push(100u8); v.push(101u8); v.push(102u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_clean_2() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(47u8); v.push(98u8); v.push(47u8); v.push(99u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_clean_want_2() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(47u8); v.push(98u8); v.push(47u8); v.push(99u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_clean_3() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(46u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_clean_want_3() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(46u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_clean_4() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(46u8); v.push(46u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_clean_want_4() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(46u8); v.push(46u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_clean_5() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(46u8); v.push(46u8); v.push(47u8); v.push(46u8); v.push(46u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_clean_want_5() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(46u8); v.push(46u8); v.push(47u8); v.push(46u8); v.push(46u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_clean_6() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(46u8); v.push(46u8); v.push(47u8); v.push(46u8); v.push(46u8); v.push(47u8); v.push(97u8); v.push(98u8); v.push(99u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_clean_want_6() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(46u8); v.push(46u8); v.push(47u8); v.push(46u8); v.push(46u8); v.push(47u8); v.push(97u8); v.push(98u8); v.push(99u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_clean_7() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(47u8); v.push(97u8); v.push(98u8); v.push(99u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_clean_want_7() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(47u8); v.push(97u8); v.push(98u8); v.push(99u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_clean_8() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(47u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_clean_want_8() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(47u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_clean_9() -> Vec<u8> {
+    let v = Vec::new();
+    return v;
+}
+
+fn __go_path_filepath_lit_clean_want_9() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(46u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_clean_10() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(98u8); v.push(99u8); v.push(47u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_clean_want_10() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(98u8); v.push(99u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_clean_11() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(98u8); v.push(99u8); v.push(47u8); v.push(100u8); v.push(101u8); v.push(102u8); v.push(47u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_clean_want_11() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(98u8); v.push(99u8); v.push(47u8); v.push(100u8); v.push(101u8); v.push(102u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_clean_12() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(47u8); v.push(98u8); v.push(47u8); v.push(99u8); v.push(47u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_clean_want_12() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(47u8); v.push(98u8); v.push(47u8); v.push(99u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_clean_13() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(46u8); v.push(47u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_clean_want_13() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(46u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_clean_14() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(46u8); v.push(46u8); v.push(47u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_clean_want_14() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(46u8); v.push(46u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_clean_15() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(46u8); v.push(46u8); v.push(47u8); v.push(46u8); v.push(46u8); v.push(47u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_clean_want_15() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(46u8); v.push(46u8); v.push(47u8); v.push(46u8); v.push(46u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_clean_16() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(47u8); v.push(97u8); v.push(98u8); v.push(99u8); v.push(47u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_clean_want_16() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(47u8); v.push(97u8); v.push(98u8); v.push(99u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_clean_17() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(98u8); v.push(99u8); v.push(47u8); v.push(47u8); v.push(100u8); v.push(101u8); v.push(102u8); v.push(47u8); v.push(47u8);
+    v.push(103u8); v.push(104u8); v.push(105u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_clean_want_17() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(98u8); v.push(99u8); v.push(47u8); v.push(100u8); v.push(101u8); v.push(102u8); v.push(47u8); v.push(103u8); v.push(104u8);
+    v.push(105u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_clean_18() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(98u8); v.push(99u8); v.push(47u8); v.push(47u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_clean_want_18() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(98u8); v.push(99u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_clean_19() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(98u8); v.push(99u8); v.push(47u8); v.push(46u8); v.push(47u8); v.push(100u8); v.push(101u8); v.push(102u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_clean_want_19() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(98u8); v.push(99u8); v.push(47u8); v.push(100u8); v.push(101u8); v.push(102u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_clean_20() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(47u8); v.push(46u8); v.push(47u8); v.push(97u8); v.push(98u8); v.push(99u8); v.push(47u8); v.push(100u8); v.push(101u8); v.push(102u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_clean_want_20() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(47u8); v.push(97u8); v.push(98u8); v.push(99u8); v.push(47u8); v.push(100u8); v.push(101u8); v.push(102u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_clean_21() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(98u8); v.push(99u8); v.push(47u8); v.push(46u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_clean_want_21() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(98u8); v.push(99u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_clean_22() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(98u8); v.push(99u8); v.push(47u8); v.push(100u8); v.push(101u8); v.push(102u8); v.push(47u8); v.push(103u8); v.push(104u8);
+    v.push(105u8); v.push(47u8); v.push(46u8); v.push(46u8); v.push(47u8); v.push(106u8); v.push(107u8); v.push(108u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_clean_want_22() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(98u8); v.push(99u8); v.push(47u8); v.push(100u8); v.push(101u8); v.push(102u8); v.push(47u8); v.push(106u8); v.push(107u8);
+    v.push(108u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_clean_23() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(98u8); v.push(99u8); v.push(47u8); v.push(100u8); v.push(101u8); v.push(102u8); v.push(47u8); v.push(46u8); v.push(46u8);
+    v.push(47u8); v.push(103u8); v.push(104u8); v.push(105u8); v.push(47u8); v.push(46u8); v.push(46u8); v.push(47u8); v.push(106u8); v.push(107u8);
+    v.push(108u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_clean_want_23() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(98u8); v.push(99u8); v.push(47u8); v.push(106u8); v.push(107u8); v.push(108u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_clean_24() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(98u8); v.push(99u8); v.push(47u8); v.push(100u8); v.push(101u8); v.push(102u8); v.push(47u8); v.push(46u8); v.push(46u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_clean_want_24() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(98u8); v.push(99u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_clean_25() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(98u8); v.push(99u8); v.push(47u8); v.push(100u8); v.push(101u8); v.push(102u8); v.push(47u8); v.push(46u8); v.push(46u8);
+    v.push(47u8); v.push(46u8); v.push(46u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_clean_want_25() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(46u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_clean_26() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(47u8); v.push(97u8); v.push(98u8); v.push(99u8); v.push(47u8); v.push(100u8); v.push(101u8); v.push(102u8); v.push(47u8); v.push(46u8);
+    v.push(46u8); v.push(47u8); v.push(46u8); v.push(46u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_clean_want_26() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(47u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_clean_27() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(98u8); v.push(99u8); v.push(47u8); v.push(100u8); v.push(101u8); v.push(102u8); v.push(47u8); v.push(46u8); v.push(46u8);
+    v.push(47u8); v.push(46u8); v.push(46u8); v.push(47u8); v.push(46u8); v.push(46u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_clean_want_27() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(46u8); v.push(46u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_clean_28() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(47u8); v.push(97u8); v.push(98u8); v.push(99u8); v.push(47u8); v.push(100u8); v.push(101u8); v.push(102u8); v.push(47u8); v.push(46u8);
+    v.push(46u8); v.push(47u8); v.push(46u8); v.push(46u8); v.push(47u8); v.push(46u8); v.push(46u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_clean_want_28() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(47u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_clean_29() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(98u8); v.push(99u8); v.push(47u8); v.push(100u8); v.push(101u8); v.push(102u8); v.push(47u8); v.push(46u8); v.push(46u8);
+    v.push(47u8); v.push(46u8); v.push(46u8); v.push(47u8); v.push(46u8); v.push(46u8); v.push(47u8); v.push(103u8); v.push(104u8); v.push(105u8);
+    v.push(47u8); v.push(106u8); v.push(107u8); v.push(108u8); v.push(47u8); v.push(46u8); v.push(46u8); v.push(47u8); v.push(46u8); v.push(46u8);
+    v.push(47u8); v.push(46u8); v.push(46u8); v.push(47u8); v.push(109u8); v.push(110u8); v.push(111u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_clean_want_29() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(46u8); v.push(46u8); v.push(47u8); v.push(46u8); v.push(46u8); v.push(47u8); v.push(109u8); v.push(110u8); v.push(111u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_clean_30() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(47u8); v.push(46u8); v.push(46u8); v.push(47u8); v.push(97u8); v.push(98u8); v.push(99u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_clean_want_30() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(47u8); v.push(97u8); v.push(98u8); v.push(99u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_clean_31() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(47u8); v.push(46u8); v.push(46u8); v.push(47u8); v.push(98u8); v.push(58u8); v.push(47u8); v.push(46u8); v.push(46u8);
+    v.push(47u8); v.push(46u8); v.push(46u8); v.push(47u8); v.push(99u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_clean_want_31() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(46u8); v.push(46u8); v.push(47u8); v.push(99u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_clean_32() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(98u8); v.push(99u8); v.push(47u8); v.push(46u8); v.push(47u8); v.push(46u8); v.push(46u8); v.push(47u8); v.push(100u8);
+    v.push(101u8); v.push(102u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_clean_want_32() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(100u8); v.push(101u8); v.push(102u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_clean_33() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(98u8); v.push(99u8); v.push(47u8); v.push(47u8); v.push(46u8); v.push(47u8); v.push(46u8); v.push(46u8); v.push(47u8);
+    v.push(100u8); v.push(101u8); v.push(102u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_clean_want_33() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(100u8); v.push(101u8); v.push(102u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_clean_34() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(98u8); v.push(99u8); v.push(47u8); v.push(46u8); v.push(46u8); v.push(47u8); v.push(46u8); v.push(46u8); v.push(47u8);
+    v.push(46u8); v.push(47u8); v.push(46u8); v.push(47u8); v.push(46u8); v.push(46u8); v.push(47u8); v.push(100u8); v.push(101u8); v.push(102u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_clean_want_34() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(46u8); v.push(46u8); v.push(47u8); v.push(46u8); v.push(46u8); v.push(47u8); v.push(100u8); v.push(101u8); v.push(102u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_clean_35() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(47u8); v.push(47u8); v.push(97u8); v.push(98u8); v.push(99u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_clean_want_35() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(47u8); v.push(97u8); v.push(98u8); v.push(99u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_clean_36() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(47u8); v.push(47u8); v.push(47u8); v.push(97u8); v.push(98u8); v.push(99u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_clean_want_36() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(47u8); v.push(97u8); v.push(98u8); v.push(99u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_clean_37() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(47u8); v.push(47u8); v.push(97u8); v.push(98u8); v.push(99u8); v.push(47u8); v.push(47u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_clean_want_37() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(47u8); v.push(97u8); v.push(98u8); v.push(99u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_split_0() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(47u8); v.push(98u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_split_dir_0() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(47u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_split_file_0() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(98u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_split_1() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(47u8); v.push(98u8); v.push(47u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_split_dir_1() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(47u8); v.push(98u8); v.push(47u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_split_file_1() -> Vec<u8> {
+    let v = Vec::new();
+    return v;
+}
+
+fn __go_path_filepath_lit_split_2() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(47u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_split_dir_2() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(47u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_split_file_2() -> Vec<u8> {
+    let v = Vec::new();
+    return v;
+}
+
+fn __go_path_filepath_lit_split_3() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_split_dir_3() -> Vec<u8> {
+    let v = Vec::new();
+    return v;
+}
+
+fn __go_path_filepath_lit_split_file_3() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_split_4() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(47u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_split_dir_4() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(47u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_split_file_4() -> Vec<u8> {
+    let v = Vec::new();
+    return v;
+}
+
+fn __go_path_filepath_lit_join_want_0() -> Vec<u8> {
+    let v = Vec::new();
+    return v;
+}
+
+fn __go_path_filepath_lit_join_1_e0() -> Vec<u8> {
+    let v = Vec::new();
+    return v;
+}
+
+fn __go_path_filepath_lit_join_want_1() -> Vec<u8> {
+    let v = Vec::new();
+    return v;
+}
+
+fn __go_path_filepath_lit_join_2_e0() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(47u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_join_want_2() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(47u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_join_3_e0() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_join_want_3() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_join_4_e0() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_join_4_e1() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(98u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_join_want_4() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(47u8); v.push(98u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_join_5_e0() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_join_5_e1() -> Vec<u8> {
+    let v = Vec::new();
+    return v;
+}
+
+fn __go_path_filepath_lit_join_want_5() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_join_6_e0() -> Vec<u8> {
+    let v = Vec::new();
+    return v;
+}
+
+fn __go_path_filepath_lit_join_6_e1() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(98u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_join_want_6() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(98u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_join_7_e0() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(47u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_join_7_e1() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_join_want_7() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(47u8); v.push(97u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_join_8_e0() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(47u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_join_8_e1() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(47u8); v.push(98u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_join_want_8() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(47u8); v.push(97u8); v.push(47u8); v.push(98u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_join_9_e0() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(47u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_join_9_e1() -> Vec<u8> {
+    let v = Vec::new();
+    return v;
+}
+
+fn __go_path_filepath_lit_join_want_9() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(47u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_join_10_e0() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(47u8); v.push(97u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_join_10_e1() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(98u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_join_want_10() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(47u8); v.push(97u8); v.push(47u8); v.push(98u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_join_11_e0() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_join_11_e1() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(47u8); v.push(98u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_join_want_11() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(47u8); v.push(98u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_join_12_e0() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(47u8); v.push(97u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_join_12_e1() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(47u8); v.push(98u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_join_want_12() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(47u8); v.push(97u8); v.push(47u8); v.push(98u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_join_13_e0() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(47u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_join_13_e1() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(98u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_join_want_13() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(47u8); v.push(98u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_join_14_e0() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(47u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_join_14_e1() -> Vec<u8> {
+    let v = Vec::new();
+    return v;
+}
+
+fn __go_path_filepath_lit_join_want_14() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_join_15_e0() -> Vec<u8> {
+    let v = Vec::new();
+    return v;
+}
+
+fn __go_path_filepath_lit_join_15_e1() -> Vec<u8> {
+    let v = Vec::new();
+    return v;
+}
+
+fn __go_path_filepath_lit_join_want_15() -> Vec<u8> {
+    let v = Vec::new();
+    return v;
+}
+
+fn __go_path_filepath_lit_join_16_e0() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(47u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_join_16_e1() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_join_16_e2() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(98u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_join_want_16() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(47u8); v.push(97u8); v.push(47u8); v.push(98u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_join_17_e0() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(47u8); v.push(47u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_join_17_e1() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_join_want_17() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(47u8); v.push(97u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_base_0() -> Vec<u8> {
+    let v = Vec::new();
+    return v;
+}
+
+fn __go_path_filepath_lit_base_want_0() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(46u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_base_1() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(46u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_base_want_1() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(46u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_base_2() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(47u8); v.push(46u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_base_want_2() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(46u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_base_3() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(47u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_base_want_3() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(47u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_base_4() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(47u8); v.push(47u8); v.push(47u8); v.push(47u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_base_want_4() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(47u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_base_5() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(120u8); v.push(47u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_base_want_5() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(120u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_base_6() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(98u8); v.push(99u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_base_want_6() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(98u8); v.push(99u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_base_7() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(98u8); v.push(99u8); v.push(47u8); v.push(100u8); v.push(101u8); v.push(102u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_base_want_7() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(100u8); v.push(101u8); v.push(102u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_base_8() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(47u8); v.push(98u8); v.push(47u8); v.push(46u8); v.push(120u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_base_want_8() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(46u8); v.push(120u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_base_9() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(47u8); v.push(98u8); v.push(47u8); v.push(99u8); v.push(46u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_base_want_9() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(99u8); v.push(46u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_base_10() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(47u8); v.push(98u8); v.push(47u8); v.push(99u8); v.push(46u8); v.push(120u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_base_want_10() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(99u8); v.push(46u8); v.push(120u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_dir_0() -> Vec<u8> {
+    let v = Vec::new();
+    return v;
+}
+
+fn __go_path_filepath_lit_dir_want_0() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(46u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_dir_1() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(46u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_dir_want_1() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(46u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_dir_2() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(47u8); v.push(46u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_dir_want_2() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(47u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_dir_3() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(47u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_dir_want_3() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(47u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_dir_4() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(47u8); v.push(102u8); v.push(111u8); v.push(111u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_dir_want_4() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(47u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_dir_5() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(120u8); v.push(47u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_dir_want_5() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(120u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_dir_6() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(98u8); v.push(99u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_dir_want_6() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(46u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_dir_7() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(98u8); v.push(99u8); v.push(47u8); v.push(100u8); v.push(101u8); v.push(102u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_dir_want_7() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(98u8); v.push(99u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_dir_8() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(47u8); v.push(98u8); v.push(47u8); v.push(46u8); v.push(120u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_dir_want_8() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(47u8); v.push(98u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_dir_9() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(47u8); v.push(98u8); v.push(47u8); v.push(99u8); v.push(46u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_dir_want_9() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(47u8); v.push(98u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_dir_10() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(47u8); v.push(98u8); v.push(47u8); v.push(99u8); v.push(46u8); v.push(120u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_dir_want_10() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(47u8); v.push(98u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_dir_11() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(47u8); v.push(47u8); v.push(47u8); v.push(47u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_dir_want_11() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(47u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_ext_0() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(112u8); v.push(97u8); v.push(116u8); v.push(104u8); v.push(46u8); v.push(103u8); v.push(111u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_ext_want_0() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(46u8); v.push(103u8); v.push(111u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_ext_1() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(112u8); v.push(97u8); v.push(116u8); v.push(104u8); v.push(46u8); v.push(112u8); v.push(98u8); v.push(46u8); v.push(103u8); v.push(111u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_ext_want_1() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(46u8); v.push(103u8); v.push(111u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_ext_2() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(46u8); v.push(100u8); v.push(105u8); v.push(114u8); v.push(47u8); v.push(98u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_ext_want_2() -> Vec<u8> {
+    let v = Vec::new();
+    return v;
+}
+
+fn __go_path_filepath_lit_ext_3() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(46u8); v.push(100u8); v.push(105u8); v.push(114u8); v.push(47u8); v.push(98u8); v.push(46u8); v.push(103u8); v.push(111u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_ext_want_3() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(46u8); v.push(103u8); v.push(111u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_ext_4() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(46u8); v.push(100u8); v.push(105u8); v.push(114u8); v.push(47u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_ext_want_4() -> Vec<u8> {
+    let v = Vec::new();
+    return v;
+}
+
+fn __go_path_filepath_lit_isabs_0() -> Vec<u8> {
+    let v = Vec::new();
+    return v;
+}
+
+fn __go_path_filepath_lit_isabs_1() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(47u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_isabs_2() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(47u8); v.push(117u8); v.push(115u8); v.push(114u8); v.push(47u8); v.push(98u8); v.push(105u8); v.push(110u8); v.push(47u8); v.push(103u8);
+    v.push(99u8); v.push(99u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_isabs_3() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(46u8); v.push(46u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_isabs_4() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(47u8); v.push(97u8); v.push(47u8); v.push(46u8); v.push(46u8); v.push(47u8); v.push(98u8); v.push(98u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_isabs_5() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(46u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_isabs_6() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(46u8); v.push(47u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_isabs_7() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(108u8); v.push(97u8); v.push(108u8); v.push(97u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_volume_0() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(99u8); v.push(58u8); v.push(47u8); v.push(102u8); v.push(111u8); v.push(111u8); v.push(47u8); v.push(98u8); v.push(97u8); v.push(114u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_volume_1() -> Vec<u8> {
+    let v = Vec::new();
+    return v;
+}
+
+fn __go_path_filepath_lit_volume_2() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(47u8); v.push(97u8); v.push(47u8); v.push(98u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_volume_3() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(47u8); v.push(98u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_volume_4() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(47u8); v.push(47u8); v.push(104u8); v.push(111u8); v.push(115u8); v.push(116u8); v.push(47u8); v.push(115u8); v.push(104u8); v.push(97u8);
+    v.push(114u8); v.push(101u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_slash_0() -> Vec<u8> {
+    let v = Vec::new();
+    return v;
+}
+
+fn __go_path_filepath_lit_slash_1() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(47u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_slash_2() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(47u8); v.push(97u8); v.push(47u8); v.push(98u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_slash_3() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(47u8); v.push(47u8); v.push(98u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_splitlist_0() -> Vec<u8> {
+    let v = Vec::new();
+    return v;
+}
+
+fn __go_path_filepath_lit_splitlist_1() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(58u8); v.push(98u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_splitlist_1_e0() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_splitlist_1_e1() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(98u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_splitlist_2() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(58u8); v.push(97u8); v.push(58u8); v.push(98u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_splitlist_2_e0() -> Vec<u8> {
+    let v = Vec::new();
+    return v;
+}
+
+fn __go_path_filepath_lit_splitlist_2_e1() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_splitlist_2_e2() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(98u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_hasprefix_0() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(47u8); v.push(98u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_hasprefix_p_0() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_hasprefix_1() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(47u8); v.push(98u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_hasprefix_p_1() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(98u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_hasprefix_2() -> Vec<u8> {
+    let v = Vec::new();
+    return v;
+}
+
+fn __go_path_filepath_lit_hasprefix_p_2() -> Vec<u8> {
+    let v = Vec::new();
+    return v;
+}
+
+fn __go_path_filepath_lit_hasprefix_3() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(98u8); v.push(99u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_hasprefix_p_3() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(98u8); v.push(99u8); v.push(100u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_hasprefix_4() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(47u8); v.push(97u8); v.push(47u8); v.push(98u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_hasprefix_p_4() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(47u8); v.push(97u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_hasprefix_5() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(47u8); v.push(98u8); v.push(47u8); v.push(99u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_hasprefix_p_5() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(47u8); v.push(98u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_match_pat_0() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(98u8); v.push(99u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_match_name_0() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(98u8); v.push(99u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_match_pat_1() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(42u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_match_name_1() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(98u8); v.push(99u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_match_pat_4() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(42u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_match_name_4() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(98u8); v.push(99u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_match_pat_5() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(42u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_match_name_5() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(98u8); v.push(47u8); v.push(99u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_match_pat_6() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(42u8); v.push(47u8); v.push(98u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_match_name_6() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(98u8); v.push(99u8); v.push(47u8); v.push(98u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_match_pat_7() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(42u8); v.push(47u8); v.push(98u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_match_name_7() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(47u8); v.push(99u8); v.push(47u8); v.push(98u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_match_pat_8() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(42u8); v.push(98u8); v.push(42u8); v.push(99u8); v.push(42u8); v.push(100u8); v.push(42u8); v.push(101u8); v.push(42u8);
+    v.push(47u8); v.push(102u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_match_name_8() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(120u8); v.push(98u8); v.push(120u8); v.push(99u8); v.push(120u8); v.push(100u8); v.push(120u8); v.push(101u8); v.push(47u8);
+    v.push(102u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_match_pat_12() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(42u8); v.push(98u8); v.push(63u8); v.push(99u8); v.push(42u8); v.push(120u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_match_name_12() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(98u8); v.push(120u8); v.push(98u8); v.push(98u8); v.push(120u8); v.push(100u8); v.push(98u8); v.push(120u8); v.push(101u8);
+    v.push(98u8); v.push(120u8); v.push(99u8); v.push(122u8); v.push(122u8); v.push(120u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_match_pat_14() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(98u8); v.push(91u8); v.push(99u8); v.push(93u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_match_name_14() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(98u8); v.push(99u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_match_pat_15() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(98u8); v.push(91u8); v.push(98u8); v.push(45u8); v.push(100u8); v.push(93u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_match_name_15() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(98u8); v.push(99u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_match_pat_17() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(98u8); v.push(91u8); v.push(94u8); v.push(99u8); v.push(93u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_match_name_17() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(98u8); v.push(99u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_match_pat_19() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(98u8); v.push(91u8); v.push(94u8); v.push(101u8); v.push(45u8); v.push(103u8); v.push(93u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_match_name_19() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(98u8); v.push(99u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_match_pat_20() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(92u8); v.push(42u8); v.push(98u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_match_name_20() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(42u8); v.push(98u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_match_pat_22() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(63u8); v.push(98u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_match_name_22() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(226u8); v.push(152u8); v.push(186u8); v.push(98u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_match_pat_23() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(91u8); v.push(94u8); v.push(97u8); v.push(93u8); v.push(98u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_match_name_23() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(226u8); v.push(152u8); v.push(186u8); v.push(98u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_match_pat_26() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(91u8); v.push(97u8); v.push(45u8); v.push(206u8); v.push(182u8); v.push(93u8); v.push(42u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_match_name_26() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(206u8); v.push(177u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_match_pat_38() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(91u8); v.push(93u8); v.push(97u8); v.push(93u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_match_name_38() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(93u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_match_pat_44() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(91u8); v.push(45u8); v.push(120u8); v.push(93u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_match_name_44() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(45u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_match_pat_45() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(91u8); v.push(45u8); v.push(120u8); v.push(93u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_match_name_45() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_match_pat_49() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(91u8); v.push(94u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_match_name_49() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_rel_base_0() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(47u8); v.push(98u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_rel_targ_0() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(47u8); v.push(98u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_rel_want_0() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(46u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_rel_base_5() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(98u8); v.push(47u8); v.push(99u8); v.push(100u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_rel_targ_5() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(98u8); v.push(47u8); v.push(99u8); v.push(100u8); v.push(101u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_rel_want_5() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(46u8); v.push(46u8); v.push(47u8); v.push(99u8); v.push(100u8); v.push(101u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_rel_base_6() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(98u8); v.push(47u8); v.push(99u8); v.push(100u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_rel_targ_6() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(98u8); v.push(47u8); v.push(99u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_rel_want_6() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(46u8); v.push(46u8); v.push(47u8); v.push(99u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_rel_base_7() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(47u8); v.push(98u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_rel_targ_7() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(47u8); v.push(98u8); v.push(47u8); v.push(99u8); v.push(47u8); v.push(100u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_rel_want_7() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(99u8); v.push(47u8); v.push(100u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_rel_base_9() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(47u8); v.push(98u8); v.push(47u8); v.push(46u8); v.push(46u8); v.push(47u8); v.push(99u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_rel_targ_9() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(47u8); v.push(98u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_rel_want_9() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(46u8); v.push(46u8); v.push(47u8); v.push(98u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_rel_base_10() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(47u8); v.push(98u8); v.push(47u8); v.push(99u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_rel_targ_10() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(47u8); v.push(99u8); v.push(47u8); v.push(100u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_rel_want_10() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(46u8); v.push(46u8); v.push(47u8); v.push(46u8); v.push(46u8); v.push(47u8); v.push(99u8); v.push(47u8); v.push(100u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_rel_base_11() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(47u8); v.push(98u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_rel_targ_11() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(99u8); v.push(47u8); v.push(100u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_rel_want_11() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(46u8); v.push(46u8); v.push(47u8); v.push(46u8); v.push(46u8); v.push(47u8); v.push(99u8); v.push(47u8); v.push(100u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_rel_base_16() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(46u8); v.push(46u8); v.push(47u8); v.push(46u8); v.push(46u8); v.push(47u8); v.push(97u8); v.push(47u8); v.push(98u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_rel_targ_16() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(46u8); v.push(46u8); v.push(47u8); v.push(46u8); v.push(46u8); v.push(47u8); v.push(97u8); v.push(47u8); v.push(98u8); v.push(47u8);
+    v.push(99u8); v.push(47u8); v.push(100u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_rel_want_16() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(99u8); v.push(47u8); v.push(100u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_rel_base_17() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(47u8); v.push(97u8); v.push(47u8); v.push(98u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_rel_targ_17() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(47u8); v.push(97u8); v.push(47u8); v.push(98u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_rel_want_17() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(46u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_rel_base_22() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(47u8); v.push(97u8); v.push(47u8); v.push(98u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_rel_targ_22() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(47u8); v.push(97u8); v.push(47u8); v.push(98u8); v.push(47u8); v.push(99u8); v.push(47u8); v.push(100u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_rel_want_22() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(99u8); v.push(47u8); v.push(100u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_rel_base_23() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(47u8); v.push(97u8); v.push(47u8); v.push(98u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_rel_targ_23() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(47u8); v.push(97u8); v.push(47u8); v.push(98u8); v.push(47u8); v.push(46u8); v.push(46u8); v.push(47u8); v.push(99u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_rel_want_23() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(46u8); v.push(46u8); v.push(47u8); v.push(99u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_rel_base_26() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(47u8); v.push(97u8); v.push(47u8); v.push(98u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_rel_targ_26() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(47u8); v.push(99u8); v.push(47u8); v.push(100u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_rel_want_26() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(46u8); v.push(46u8); v.push(47u8); v.push(46u8); v.push(46u8); v.push(47u8); v.push(99u8); v.push(47u8); v.push(100u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_rel_base_31() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(47u8); v.push(46u8); v.push(46u8); v.push(47u8); v.push(46u8); v.push(46u8); v.push(47u8); v.push(97u8); v.push(47u8); v.push(98u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_rel_targ_31() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(47u8); v.push(46u8); v.push(46u8); v.push(47u8); v.push(46u8); v.push(46u8); v.push(47u8); v.push(97u8); v.push(47u8); v.push(98u8);
+    v.push(47u8); v.push(99u8); v.push(47u8); v.push(100u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_rel_want_31() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(99u8); v.push(47u8); v.push(100u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_rel_base_32() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(46u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_rel_targ_32() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(47u8); v.push(98u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_rel_want_32() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(47u8); v.push(98u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_rel_base_33() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(46u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_rel_targ_33() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(46u8); v.push(46u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_rel_want_33() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(46u8); v.push(46u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_rel_base_34() -> Vec<u8> {
+    let v = Vec::new();
+    return v;
+}
+
+fn __go_path_filepath_lit_rel_targ_34() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(46u8); v.push(46u8); v.push(47u8); v.push(46u8); v.push(46u8); v.push(47u8); v.push(46u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_rel_want_34() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(46u8); v.push(46u8); v.push(47u8); v.push(46u8); v.push(46u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_rel_base_37() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(46u8); v.push(46u8); v.push(47u8); v.push(46u8); v.push(46u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_rel_targ_37() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(46u8); v.push(46u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_rel_errmsg_37() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(82u8); v.push(101u8); v.push(108u8); v.push(58u8); v.push(32u8); v.push(99u8); v.push(97u8); v.push(110u8); v.push(39u8); v.push(116u8);
+    v.push(32u8); v.push(109u8); v.push(97u8); v.push(107u8); v.push(101u8); v.push(32u8); v.push(46u8); v.push(46u8); v.push(32u8); v.push(114u8);
+    v.push(101u8); v.push(108u8); v.push(97u8); v.push(116u8); v.push(105u8); v.push(118u8); v.push(101u8); v.push(32u8); v.push(116u8); v.push(111u8);
+    v.push(32u8); v.push(46u8); v.push(46u8); v.push(47u8); v.push(46u8); v.push(46u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_rel_base_38() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_rel_targ_38() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(47u8); v.push(97u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_rel_errmsg_38() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(82u8); v.push(101u8); v.push(108u8); v.push(58u8); v.push(32u8); v.push(99u8); v.push(97u8); v.push(110u8); v.push(39u8); v.push(116u8);
+    v.push(32u8); v.push(109u8); v.push(97u8); v.push(107u8); v.push(101u8); v.push(32u8); v.push(47u8); v.push(97u8); v.push(32u8); v.push(114u8);
+    v.push(101u8); v.push(108u8); v.push(97u8); v.push(116u8); v.push(105u8); v.push(118u8); v.push(101u8); v.push(32u8); v.push(116u8); v.push(111u8);
+    v.push(32u8); v.push(97u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_islocal_0() -> Vec<u8> {
+    let v = Vec::new();
+    return v;
+}
+
+fn __go_path_filepath_lit_islocal_1() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(46u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_islocal_2() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(46u8); v.push(46u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_islocal_3() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(46u8); v.push(46u8); v.push(47u8); v.push(97u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_islocal_4() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(47u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_islocal_5() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(47u8); v.push(97u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_islocal_6() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(47u8); v.push(97u8); v.push(47u8); v.push(46u8); v.push(46u8); v.push(47u8); v.push(46u8); v.push(46u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_islocal_7() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_islocal_8() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(47u8); v.push(46u8); v.push(46u8); v.push(47u8); v.push(97u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_islocal_9() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(47u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_islocal_10() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(47u8); v.push(46u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_islocal_11() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(47u8); v.push(46u8); v.push(47u8); v.push(98u8); v.push(47u8); v.push(46u8); v.push(47u8); v.push(99u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_islocal_12() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(47u8); v.push(46u8); v.push(46u8); v.push(47u8); v.push(98u8); v.push(58u8); v.push(47u8); v.push(46u8); v.push(46u8);
+    v.push(47u8); v.push(46u8); v.push(46u8); v.push(47u8); v.push(99u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_localize_0() -> Vec<u8> {
+    let v = Vec::new();
+    return v;
+}
+
+fn __go_path_filepath_lit_localize_1() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(46u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_localize_want_1() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(46u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_localize_2() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(46u8); v.push(46u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_localize_3() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(47u8); v.push(46u8); v.push(46u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_localize_4() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(47u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_localize_5() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(47u8); v.push(97u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_localize_6() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(255u8); v.push(98u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_localize_7() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(47u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_localize_8() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(47u8); v.push(46u8); v.push(47u8); v.push(98u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_localize_9() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(0u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_localize_10() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_localize_want_10() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_localize_11() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(47u8); v.push(98u8); v.push(47u8); v.push(99u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_localize_want_11() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(47u8); v.push(98u8); v.push(47u8); v.push(99u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_localize_12() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(35u8); v.push(97u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_localize_want_12() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(35u8); v.push(97u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_localize_13() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(92u8); v.push(98u8); v.push(58u8); v.push(99u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_localize_want_13() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(92u8); v.push(98u8); v.push(58u8); v.push(99u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_abs_0() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(47u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_abs_want_0() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(47u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_abs_1() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(47u8); v.push(97u8); v.push(47u8); v.push(98u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_abs_want_1() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(47u8); v.push(97u8); v.push(47u8); v.push(98u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_abs_2() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(47u8); v.push(97u8); v.push(47u8); v.push(46u8); v.push(46u8); v.push(47u8); v.push(98u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_abs_want_2() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(47u8); v.push(98u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_abs_3() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(47u8); v.push(97u8); v.push(47u8); v.push(46u8); v.push(47u8); v.push(98u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_abs_want_3() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(47u8); v.push(97u8); v.push(47u8); v.push(98u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_glob_bad_0() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(91u8); v.push(93u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_glob_bad_1() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(110u8); v.push(111u8); v.push(110u8); v.push(101u8); v.push(120u8); v.push(105u8); v.push(115u8); v.push(116u8); v.push(47u8); v.push(91u8);
+    v.push(93u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_glob_valid() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(42u8); v.push(46u8); v.push(103u8); v.push(111u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_eval_0() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8); v.push(47u8); v.push(98u8);
+    return v;
+}
+
+fn __go_path_filepath_lit_eval_1() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(47u8); v.push(97u8); v.push(47u8); v.push(98u8);
+    return v;
+}
+

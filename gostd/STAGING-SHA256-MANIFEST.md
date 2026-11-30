@@ -95,6 +95,8 @@ b91cd8503cb0d45d2ed2d87d6b1834223978826b4c4ccf6e605d8cc88916144f  gostd/debug_pl
 0652c8cf5689f99203778f40a261697ba06628d105ee246420ab9f3a610fdf4a  gostd/MANIFEST-debug_plan9obj.md
 e948c7889d1298452f1d02e1f8d10a389d7164e147acb37b63fc38831ba30bdb  gostd/encoding.sla
 fb1f081b4ccc04cef0c98806a176349dc84264660f4c9f3047faeadf84b4328a  gostd/MANIFEST-encoding.md
+ef234bea23e699c128e9c2c59629ed8ca1828f544a05c9e01b46ad54e04b2334  gostd/path_filepath.sla
+d7b3a767ba7a7c249e2129d1f8f9f1f6f451d3785fa592929d92f533a90777c0  gostd/MANIFEST-path_filepath.md
 4616690ab58de4053dfc51b93265e31be7c1035ce845d5bca48289e916c72c8a  gostd/MANIFEST-crypto_md5.md
 258faeaed576543a3a611a28d20b316639e55071bb55711472c9b39209a02890  gostd/MANIFEST-crypto_hpke.md
 04fa46117546374f8d72d0775ed020980082873badc66a656f3b0c21a619c8a8  gostd/MANIFEST-crypto_hmac.md
@@ -185,3 +187,4 @@ Updated 2026-11-30 ~03:30 CST per Muse relay 23214 (debug/macho batch, same term
 Updated 2026-11-30 ~04:53 CST per Muse relay 23214 (debug/pe batch, same terms as debug/macho; standing rule: push directly on completion, no release wait): added the 2 debug/pe files landing with this batch; the other 111 lines unchanged. Total 113 files. Pushed to gosa main in the same commit as the debug/pe files.
 Updated 2026-11-30 ~06:25 CST per Muse relay 23214 (debug/plan9obj batch, same terms as debug/pe; standing rule: push directly on completion, no release wait): added the 2 debug/plan9obj files landing with this batch; the other 113 lines unchanged. Total 115 files. Pushed to gosa main in the same commit as the debug/plan9obj files.
 Updated 2026-11-30 ~07:13 CST per Muse relay 23214 (encoding batch, same terms as debug/plan9obj; standing rule: push directly on completion, no release wait): added the 2 encoding files landing with this batch; the other 115 lines unchanged. Total 117 files. Pushed to gosa main in the same commit as the encoding files.
+Updated 2026-11-30 ~08:20 CST per Muse relay 23214 (path/filepath batch, same terms as encoding; standing rule: push directly on completion, no release wait): added the 2 path/filepath files landing with this batch; the other 117 lines unchanged. Total 119 files. Pushed to gosa main in the same commit as the path/filepath files.
