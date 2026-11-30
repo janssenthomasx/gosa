@@ -432,6 +432,20 @@ func (e *emitter) ifStmt(st *ast.IfStmt) error {
 }
 
 func (e *emitter) forStmt(st *ast.ForStmt) error {
+	// The init declaration is scoped to the for statement in Go, but it
+	// is emitted outside the while block; without a wrapping block, two
+	// loops in one function that reuse a name (for i := ...) collide as
+	// SLA redeclarations. A bare block scopes the init let's the same
+	// way Go scopes them.
+	e.line("{")
+	e.ind++
+	err := e.forStmtBody(st)
+	e.ind--
+	e.line("}")
+	return err
+}
+
+func (e *emitter) forStmtBody(st *ast.ForStmt) error {
 	if st.Init != nil {
 		if err := e.stmt(st.Init); err != nil {
 			return err
