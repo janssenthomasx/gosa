@@ -5,6 +5,7 @@ import (
 	"go/ast"
 	"go/token"
 	"go/types"
+	"strconv"
 	"strings"
 )
 
@@ -208,6 +209,9 @@ func (e *emitter) call(c *ast.CallExpr) (string, error) {
 			}
 			return "", nil
 		}
+		if pkg, ok := sel.X.(*ast.Ident); ok && pkg.Name == "fmt" && sel.Sel.Name == "Printf" {
+			return e.fmtPrintf(c)
+		}
 		return "", e.refuse(c.Pos(), "unsupported selector call")
 	}
 	id, ok := c.Fun.(*ast.Ident)
@@ -236,4 +240,69 @@ func (e *emitter) call(c *ast.CallExpr) (string, error) {
 		args = append(args, v)
 	}
 	return fmt.Sprintf("%s(%s)", id.Name, strings.Join(args, ", ")), nil
+}
+
+// fmtPrintf lowers fmt.Printf with a string-literal format to a single
+// SLA println: %d/%v/%s verbs become {}, %% becomes %, and one trailing
+// newline is dropped (println supplies the line terminator). Anything
+// outside that subset — non-literal format, other verbs, flags/width,
+// interior newlines, verb/arg count mismatch — is a positioned refusal,
+// never an approximation (AGENTS.md rule 4).
+func (e *emitter) fmtPrintf(c *ast.CallExpr) (string, error) {
+	if len(c.Args) == 0 {
+		return "", e.refuse(c.Pos(), "fmt.Printf needs at least a format argument")
+	}
+	lit, ok := c.Args[0].(*ast.BasicLit)
+	if !ok || lit.Kind != token.STRING {
+		return "", e.refuse(c.Pos(), "fmt.Printf format must be a string literal")
+	}
+	format, err := strconv.Unquote(lit.Value)
+	if err != nil {
+		return "", e.refuse(c.Pos(), "fmt.Printf format literal does not unquote")
+	}
+	var text strings.Builder
+	verbs := 0
+	for i := 0; i < len(format); i++ {
+		ch := format[i]
+		if ch == '\n' {
+			if i != len(format)-1 {
+				return "", e.refuse(c.Pos(), "fmt.Printf format with interior newline not yet supported")
+			}
+			continue // trailing newline: println terminates the line
+		}
+		if ch != '%' {
+			text.WriteByte(ch)
+			continue
+		}
+		i++
+		if i >= len(format) {
+			return "", e.refuse(c.Pos(), "fmt.Printf format ends with a bare %%")
+		}
+		switch format[i] {
+		case '%':
+			text.WriteByte('%')
+		case 'd', 'v', 's':
+			text.WriteString("{}")
+			verbs++
+		default:
+			return "", e.refuse(c.Pos(), "fmt.Printf verb %%%c not yet supported", format[i])
+		}
+	}
+	if verbs != len(c.Args)-1 {
+		return "", e.refuse(c.Pos(), "fmt.Printf format has %d verbs for %d args", verbs, len(c.Args)-1)
+	}
+	var args []string
+	for _, a := range c.Args[1:] {
+		v, err := e.expr(a)
+		if err != nil {
+			return "", err
+		}
+		args = append(args, v)
+	}
+	if len(args) == 0 {
+		e.line("println(%s);", strconv.Quote(text.String()))
+	} else {
+		e.line("println(%s, %s);", strconv.Quote(text.String()), strings.Join(args, ", "))
+	}
+	return "", nil
 }

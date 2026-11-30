@@ -1,0 +1,12 @@
+@import "sa_std/io/print.sai"
+@import "sa_std/fmt.sai"
+
+fn main() -> i32 {
+    let pc = 42;
+    let name = "primes";
+    println("primes={} psum={}", pc, 100);
+    println("{} done", name);
+    println("100%");
+    return 0;
+}
+
