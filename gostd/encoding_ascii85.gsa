@@ -1947,7 +1947,7 @@ fn go_encoding_ascii85_demo_decoder() -> GosEncodingAscii85DemoResult {
     if s0_rd2.n == 0 != true {
         return __go_encoding_ascii85_demo_fail();
     };
-    if s0_rd2.err == go_errors_nil() || go_errors_target_id(s0_rd2.err) != 900010 != true {
+    if s0_rd2.err == go_errors_nil() || go_errors_target_id(s0_rd2.err) == 900010 != true {
         return __go_encoding_ascii85_demo_fail();
     };
     if go_bytes_equal(go_errors_error_string(s0_rd2.err), __go_encoding_ascii85_lit_47()) != true {
@@ -2114,7 +2114,7 @@ fn go_encoding_ascii85_demo_decoder() -> GosEncodingAscii85DemoResult {
     if s4_rd1.n == 0 != true {
         return __go_encoding_ascii85_demo_fail();
     };
-    if s4_rd1.err == go_errors_nil() || go_errors_target_id(s4_rd1.err) != 900010 != true {
+    if s4_rd1.err == go_errors_nil() || go_errors_target_id(s4_rd1.err) == 900010 != true {
         return __go_encoding_ascii85_demo_fail();
     };
     if go_bytes_equal(go_errors_error_string(s4_rd1.err), __go_encoding_ascii85_lit_47()) != true {
@@ -2126,7 +2126,7 @@ fn go_encoding_ascii85_demo_decoder() -> GosEncodingAscii85DemoResult {
     if s4_rd2.n == 0 != true {
         return __go_encoding_ascii85_demo_fail();
     };
-    if s4_rd2.err == go_errors_nil() || go_errors_target_id(s4_rd2.err) != 900010 != true {
+    if s4_rd2.err == go_errors_nil() || go_errors_target_id(s4_rd2.err) == 900010 != true {
         return __go_encoding_ascii85_demo_fail();
     };
     if go_bytes_equal(go_errors_error_string(s4_rd2.err), __go_encoding_ascii85_lit_47()) != true {
@@ -2193,7 +2193,7 @@ fn go_encoding_ascii85_demo_decoder() -> GosEncodingAscii85DemoResult {
     if s6_rd1.n == 0 != true {
         return __go_encoding_ascii85_demo_fail();
     };
-    if s6_rd1.err == go_errors_nil() || go_errors_target_id(s6_rd1.err) != 900010 != true {
+    if s6_rd1.err == go_errors_nil() || go_errors_target_id(s6_rd1.err) == 900010 != true {
         return __go_encoding_ascii85_demo_fail();
     };
     if go_bytes_equal(go_errors_error_string(s6_rd1.err), __go_encoding_ascii85_lit_47()) != true {
@@ -2205,7 +2205,7 @@ fn go_encoding_ascii85_demo_decoder() -> GosEncodingAscii85DemoResult {
     if s6_rd2.n == 0 != true {
         return __go_encoding_ascii85_demo_fail();
     };
-    if s6_rd2.err == go_errors_nil() || go_errors_target_id(s6_rd2.err) != 900010 != true {
+    if s6_rd2.err == go_errors_nil() || go_errors_target_id(s6_rd2.err) == 900010 != true {
         return __go_encoding_ascii85_demo_fail();
     };
     if go_bytes_equal(go_errors_error_string(s6_rd2.err), __go_encoding_ascii85_lit_47()) != true {
@@ -2222,7 +2222,7 @@ fn go_encoding_ascii85_demo_decoder() -> GosEncodingAscii85DemoResult {
     if s7_rd0.n == 0 != true {
         return __go_encoding_ascii85_demo_fail();
     };
-    if s7_rd0.err == go_errors_nil() || go_errors_target_id(s7_rd0.err) != 900010 != true {
+    if s7_rd0.err == go_errors_nil() || go_errors_target_id(s7_rd0.err) == 900010 != true {
         return __go_encoding_ascii85_demo_fail();
     };
     if go_bytes_equal(go_errors_error_string(s7_rd0.err), __go_encoding_ascii85_lit_47()) != true {
@@ -2234,7 +2234,7 @@ fn go_encoding_ascii85_demo_decoder() -> GosEncodingAscii85DemoResult {
     if s7_rd1.n == 0 != true {
         return __go_encoding_ascii85_demo_fail();
     };
-    if s7_rd1.err == go_errors_nil() || go_errors_target_id(s7_rd1.err) != 900010 != true {
+    if s7_rd1.err == go_errors_nil() || go_errors_target_id(s7_rd1.err) == 900010 != true {
         return __go_encoding_ascii85_demo_fail();
     };
     if go_bytes_equal(go_errors_error_string(s7_rd1.err), __go_encoding_ascii85_lit_47()) != true {

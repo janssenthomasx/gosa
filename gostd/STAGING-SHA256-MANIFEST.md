@@ -113,7 +113,7 @@ a08d7fc145f598a383ab5268543f326fc27cccbff57fa7867712312625715afe  gostd/MANIFEST
 2c79cf53218ee73493d9df2e38e8159598396802c87c12d310bf327c235243bb  gostd/MANIFEST-net_url.md
 5bb78de8e233be82330270555f78c473b2d7f23b2ab989bae0140f6b8fecc0c2  gostd/unicode.gsa
 570bd55f5dcb131cd924ed8a6e79f7014bd84d2e736e7e63682da5028aa95e73  gostd/MANIFEST-unicode.md
-e1587021fc74cefd51d894213ea3d9b0493e505dbe69ef65d3fd49e64ac75983  gostd/encoding_ascii85.gsa
+0b283afd95edb84a2e1775eecb21a3fe80af7bc9ecfd0850d9cb571d5d98ab3a  gostd/encoding_ascii85.gsa
 d364ebf4b1ccc1ad597054b05edf50d7e4901987046373e46b6ea37a9296ce24  gostd/MANIFEST-encoding_ascii85.md
 9cb6342166331fa433497bf0bca781a9f5b160a75d65edcb168ee06b9dc9feb7  gostd/encoding_asn1.gsa
 6b09fac286bfe61ae0c79981c810b040ab071ee90ad8b21105dae4809af1f921  gostd/MANIFEST-encoding_asn1.md
@@ -226,3 +226,4 @@ Updated 2026-12-01 ~02:57 CST per Muse relay 23214 (encoding/ascii85 batch, same
 Updated 2026-12-01 ~07:50 CST per Muse relay 23214 (encoding/asn1 batch, same terms as encoding/ascii85; standing rule: push directly on completion, no release wait): added the 2 encoding/asn1 files landing with this batch; the other 137 lines unchanged. Total 139 files. Pushed to gosa main in the same commit as the encoding/asn1 files.
 Updated 2026-12-01 ~10:21 CST per Muse relay 23214 (encoding/base32 batch, same terms as encoding/asn1; standing rule: push directly on completion, no release wait): added the 2 encoding/base32 files landing with this batch; the other 139 lines unchanged. Total 141 files. Pushed to gosa main in the same commit as the encoding/base32 files.
 Updated 2026-12-01 ~12:5x CST per Muse relay 23214 (encoding/csv batch, same terms as encoding/base32; standing rule: push directly on completion, no release wait): added the 2 encoding/csv files landing with this batch; the other 141 lines unchanged. Total 143 files. Pushed to gosa main in the same commit as the encoding/csv files.
+Updated 2026-12-01 ~12:5x CST per Muse relay 23214 (encoding/ascii85 EOF-check fix, same terms as encoding/csv; standing rule: push directly on completion, no release wait): replaced the encoding_ascii85.gsa entry line (demo EOF check flipped != to == at 7 sites, 1425/1592/1604/1671/1683/1700/1712); the MANIFEST entry unchanged; the other 142 lines unchanged. Total 143 files. Pushed to gosa main in the same commit as the corrected ascii85 file.
