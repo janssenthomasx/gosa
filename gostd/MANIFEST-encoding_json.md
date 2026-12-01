@@ -1,4 +1,14 @@
-# MANIFEST — gostd encoding/json (task 170, wave 1b)
+# MANIFEST — gostd encoding/json (task 170, wave 1b + wave-2 float extension)
+
+**Wave-2 update (2026-12-01, splice82):** the float extension LANDED in
+this wave — seam (c) is CLOSED. Body `json_body.gsa` (5,604 lines, sha
+`4cbe8fc6…`) + extension `json_float_ext.gsa` (986 lines, sha
+`af98331d…`) + demo `json_demo.gsa` (1,567 lines, sha `30aa9230…`),
+assembled `json.gsa` 8,157 lines sha `60a4895e…`. See "Wave-2 float
+extension" below and the DONE report WAVE2-ENCODING-JSON-170.md.
+All wave-1b figures below were re-verified against the wave-2 body
+(236 fns, 140 public + 96 private, 25 structs, 117 consts — the
+const count grew by the 4 float type codes).
 
 Writer line: encoding/json package. Write-first, no compilation, no tests.
 Oracle: Go 1.27.2 stdlib `src/encoding/json` (read 2026-11-27):
@@ -11,17 +21,56 @@ subset: string/int/bool scalars, []T, map[string]T, struct fields of
 those types, Marshal/Unmarshal concrete-type generation paths;
 any/interface{} and generic reflection-style encode/decode NOT in
 the first wave (need a reflection surface, base gap); float types
-wait for float to land. jsontext / v2 are separate packages
+LANDED in wave 2 (see "Wave-2 float extension" — the "float waits"
+language in the rest of this manifest is superseded wherever it
+says float is out). jsontext / v2 are separate packages
 (§7.2.2), not here.
 
 ## Files
 
-- VM: `~/workspace/task170-work/wave1b/encoding_json.sla` — 5,563 lines,
-  236 functions (140 public + 96 private helpers), 25 structs, 113 consts
-- VM: `~/workspace/task170-work/wave1b/MANIFEST-encoding_json.md` (this file)
-- sha256 of `encoding_json.sla`:
+- VM: `~/workspace/task170-work/wave2/json_body.gsa` — 5,604 lines,
+  236 functions (140 public + 96 private helpers), 25 structs, 117 consts.
+  sha256: 4cbe8fc6cb2eb84fda1dbf7bee8d0350334088a0ee6f434c4b82d5dabd3f3667.
+  Derived from the wave-1b body (5,563 lines, sha `a7081ecd…`) by the
+  `ptr` → `*GosError` fix (53 lines, the splice form), the 4 float type
+  codes, the 4 `__go_json_append_type_name` float branches, header
+  updates, and one tilde reword (see "Wave-2 float extension").
+- VM: `~/workspace/task170-work/wave2/json_float_ext.gsa` — 986 lines,
+  44 functions (26 public + 18 private helpers), 3 structs, 0 consts.
+  sha256: af98331db4d1e0bdcefde8bdeb1c6346e92c59c7efcd13d76ad17c8cdda4d5c0.
+- VM: `~/workspace/task170-work/wave2/json_demo.gsa` — 1,567 lines,
+  6 demos, 228 checks. sha256:
+  30aa9230b24831579f3f8e09f5703a38bc3a0434a5f2dcb858e6c28eaf9ad35b.
+- VM: `~/workspace/task170-work/wave2/json.gsa` (assembled body + ext +
+  demo) — 8,157 lines, 396 fns, 29 structs, 117 consts. sha256:
+  60a4895e49750f9a6b35f4879c6e129a52c67bce98ae293b8e501a9cec80ae53.
+- VM: `~/workspace/task170-work/wave1b/encoding_json.sla` — the wave-1b
+  body, 5,563 lines, sha256
   a7081ecdfd684cb6798462ba35639cd2cd312a9468a909e5b92f6bb31d382937
+  (superseded as the landing body by `json_body.gsa` above; kept as
+  the wave-1b record).
+- VM: `~/workspace/task170-work/wave1b/MANIFEST-encoding_json.md` (this
+  file's wave-1b original; this copy in `wave2/` is the maintained one)
+- Box: splice82 `splice82_json.gsa` — 261,583 lines, sha256
+  995116f29a2963b2eb54db30c61ee92cf881899c5745fcc7103214e59fc334c5
+  (base splice81 258,988 lines sha `dc10b368…`, json section replaced
+  lines 22280–27841). Fresh `gosla check` rc=0 PASS
+  (`check82_fresh.log`).
   (this manifest's own hash is not recorded inside itself.)
+
+**Stability note — wave-2 addendum.** The wave-1b stability note below
+still describes the wave-1b history correctly, but its sha
+(`a7081ecd…`) is STALE as the landing body: the wave-2 body is
+`json_body.gsa`, 5,604 lines, sha `4cbe8fc6…` (see "Files" above).
+Every figure in this manifest was re-verified against the wave-2
+files on 2026-12-01 (grep/wc/sha256sum first-hand): body 236 fns
+(140 public `^fn go_encoding_json`, 96 private `^fn __go_`), 25
+structs, 117 consts; ext 44 fns (26 public, 18 private), 3 structs;
+demo 6 fns, 228 checks (`fail()` call sites 229 minus 1 definition
+line); panics 43 live `panic(77426)` (36 body + 7 ext), 1 live
+`panic(77425)` (body). If the writer line touches `json_body.gsa`
+or `json_float_ext.gsa` again, the shas above are stale and the
+manifest must be re-issued against the new files.
 
 **Stability note — read before trusting the sha.** This file was
 still being written while this manifest was prepared: the parent
@@ -53,8 +102,11 @@ The file is organised in the header's three layers:
   Unmarshal (+ MarshalIndent) for string, int (i64), uint (u64),
   bool, []byte (base64), json.Number, []string, []int, []bool,
   map[string]string, map[string]int, map[string]bool, RawMessage,
-  plus the streaming Encoder / Decoder over a byte buffer for
-  those same types (+ Token / More / InputOffset / Buffered).
+  plus (wave 2) float64, float32, []float64, []float32
+  (Marshal / Unmarshal / MarshalIndent / Encoder / Decoder,
+  `number_float64`, `token_float`), plus the streaming Encoder /
+  Decoder over a byte buffer for those same types (+ Token / More /
+  InputOffset / Buffered).
 - **(C) Structs are frontend-emitted**: the field list, tags and
   fold matching come from the frontend; this file supplies field
   framing, tag parsing, case-insensitive matching, omitempty /
@@ -63,7 +115,7 @@ The file is organised in the header's three layers:
   recipe is spelled out in the comment on
   `go_encoding_json_decode_new`).
 
-Public functions (140), by group:
+Public functions (140 wave-1b + 26 wave-2 float = 166), by group:
 
 - Error constructors (2): `go_encoding_json_syntax_error`,
   `go_encoding_json_type_error`.
@@ -198,6 +250,35 @@ Public functions (140), by group:
 - Loud refusals (2): `go_encoding_json_refuse_marshal`,
   `go_encoding_json_refuse_unmarshal`.
 
+Float extension (26, wave 2 — `json_float_ext.gsa`):
+
+- Marshal float (11): `go_encoding_json_marshal_float_value`,
+  `go_encoding_json_marshal_float`,
+  `go_encoding_json_marshal_float32`,
+  `go_encoding_json_marshal_float_quoted`,
+  `go_encoding_json_marshal_float32_quoted`,
+  `go_encoding_json_marshal_float_slice`,
+  `go_encoding_json_marshal_float32_slice`,
+  `go_encoding_json_marshal_indent_float`,
+  `go_encoding_json_marshal_indent_float32`,
+  `go_encoding_json_marshal_indent_float_slice`,
+  `go_encoding_json_marshal_indent_float32_slice`.
+- Literal store float (1): `go_encoding_json_decode_literal_float`.
+- Unmarshal float (4): `go_encoding_json_unmarshal_float`,
+  `go_encoding_json_unmarshal_float32`,
+  `go_encoding_json_unmarshal_float_slice`,
+  `go_encoding_json_unmarshal_float32_slice`.
+- Number float (1): `go_encoding_json_number_float64`.
+- Encoder float (4): `go_encoding_json_encoder_encode_float`,
+  `go_encoding_json_encoder_encode_float32`,
+  `go_encoding_json_encoder_encode_float_slice`,
+  `go_encoding_json_encoder_encode_float32_slice`.
+- Decoder float (5): `go_encoding_json_decoder_decode_float`,
+  `go_encoding_json_decoder_decode_float32`,
+  `go_encoding_json_decoder_decode_float_slice`,
+  `go_encoding_json_decoder_decode_float32_slice`,
+  `go_encoding_json_token_float`.
+
 Private helpers (96): `__go_json_append`, `__go_json_slice`,
 `__go_json_bytes_eq`, `__go_json_hex_digit`, `__go_json_is_space`,
 `__go_json_is_digit`, `__go_json_is_hex_digit`, the ten message
@@ -253,26 +334,43 @@ fragments (`__go_json_msg_cannot_unmarshal`,
 `__go_json_decoder_token_error`, `__go_json_decoder_next_value`,
 `__go_json_empty_token`.
 
-Structs (25): `GoJsonScanner`, `GoJsonBytes`, `GoJsonBytesResult`,
+Float private helpers (18, wave 2): the 7 literal helpers
+(`__go_json_lit_1e_neg6`, `__go_json_lit_1e21`,
+`__go_json_lit_neg_zero`, `__go_json_lit_zero`, `__go_json_lit_nan`,
+`__go_json_lit_pos_inf`, `__go_json_lit_neg_inf`), the 2 message
+helpers (`__go_json_msg_unsupported_value`,
+`__go_json_msg_token_not_number`),
+`__go_json_unsupported_float_error`, `__go_json_clean_exp`,
+`__go_json_f32_shortest_g`, `__go_json_mantissa_digits`,
+`__go_json_parse_exp`, `__go_json_parse_g_text`,
+`__go_json_render_f`, `__go_json_render_e`,
+`__go_json_format_float`.
+
+Structs (25 wave-1b + 3 wave-2 float = 28): `GoJsonScanner`, `GoJsonBytes`, `GoJsonBytesResult`,
 `GoJsonValidResult`, `GoJsonStringResult`, `GoJsonIntResult`,
 `GoJsonUintResult`, `GoJsonBoolResult`, `GoJsonStringSliceResult`,
 `GoJsonIntSliceResult`, `GoJsonBoolSliceResult`, `GoJsonStringEntry`,
 `GoJsonIntEntry`, `GoJsonBoolEntry`, `GoJsonStringMapResult`,
 `GoJsonIntMapResult`, `GoJsonBoolMapResult`, `GoJsonTag`,
 `GoJsonSpan`, `GoJsonDecodeState`, `GoJsonEncoder`, `GoJsonDecoder`,
-`GoJsonToken`, `GoJsonTokenResult`, `GoJsonPeek`.
+`GoJsonToken`, `GoJsonTokenResult`, `GoJsonPeek`,
+`GoJsonFloatResult`, `GoJsonFloatSliceResult`, `GoJsonFloatDigits`
+(wave 2). The demo adds one demo-only struct,
+`GosEncodingJsonDemoResult` (`json_demo.gsa`).
 
-Consts (113): scan opcodes (12), parse states (3), scanner states
+Consts (117 = 113 wave-1b + 4 wave-2 float type codes): scan opcodes (12), parse states (3), scanner states
 (31), max nesting depth (10000), Decoder token states (9), token
-kinds (5), type codes (12: STRING/INT/UINT/BOOL/BYTES/
+kinds (5), type codes (16: STRING/INT/UINT/BOOL/BYTES/
 STRING_SLICE/INT_SLICE/BOOL_SLICE/STRING_MAP/INT_MAP/BOOL_MAP/
-NUMBER), value codes (6), scan-error contexts (29 + fallthrough),
+NUMBER/FLOAT64/FLOAT32/FLOAT64_SLICE/FLOAT32_SLICE — codes 12/13/14/15
+are the wave-2 float codes), value codes (6), scan-error contexts (29 + fallthrough),
 and the two error target ids (900036/900037).
 
 Not in this file (out of census scope for encoding/json):
 encoding/json/jsontext and encoding/json/v2 (§7.2.2), the
-`encoding` package interfaces (seam (a)), float encode/decode
-(seam (c)), and any / interface{} decode (seam (d)).
+`encoding` package interfaces (seam (a)), and any / interface{}
+decode (seam (d)). Float is NO LONGER out — it landed in wave 2
+(seam (c) CLOSED, see "Wave-2 float extension").
 
 ## Splice position
 
@@ -335,8 +433,8 @@ gostd block 77400–77499.
 
 | code | where | meaning |
 |------|-------|---------|
-| 77425 | 1 live site: `go_encoding_json_refuse_marshal` | Marshal of an unsupported type (any / interface{} / float / chan / func / complex / reflection-style encode). The frontend refuses these at the call site; this helper is the loud backstop. |
-| 77426 | 36 live `panic(77426)` sites | Unmarshal type mismatch / invalid syntax backstop: `decode_skip` (1), `decode_read_scalar` (1), the literal stores (13 — one per store's unreachable-unquote / bad-first-byte branch, incl. the string/int/uint/bool/bytes/number stores), the Unmarshal slice/map loops (18 — the `!= SCAN_BEGIN_ARRAY/OBJECT` and `!= SCAN_ARRAY_VALUE/OBJECT_VALUE/OBJECT_KEY` phase checks), `go_encoding_json_decoder_token` (2 — empty value / bad unquote), `go_encoding_json_refuse_unmarshal` (1). The object-loop recipe in the comment on `decode_new` also cites 77426 four times (comments, not code). |
+| 77425 | 1 live site: `go_encoding_json_refuse_marshal` | Marshal of an unsupported type (any / interface{} / chan / func / complex / reflection-style encode). The frontend refuses these at the call site; this helper is the loud backstop. (Float was removed from this list in wave 2 — float marshal is now a real path, and NaN/Inf marshal returns an error, not a panic.) |
+| 77426 | 43 live `panic(77426)` sites (36 body + 7 wave-2 ext) | Unmarshal type mismatch / invalid syntax backstop: `decode_skip` (1), `decode_read_scalar` (1), the literal stores (13 — one per store's unreachable-unquote / bad-first-byte branch, incl. the string/int/uint/bool/bytes/number stores), the Unmarshal slice/map loops (18 — the `!= SCAN_BEGIN_ARRAY/OBJECT` and `!= SCAN_ARRAY_VALUE/OBJECT_VALUE/OBJECT_KEY` phase checks), `go_encoding_json_decoder_token` (2 — empty value / bad unquote), `go_encoding_json_refuse_unmarshal` (1); wave-2 ext adds 7: `decode_literal_float` (3 — its unreachable / bad-first-byte branches, mirroring the int store) and the float slice loops (4 — 2 in `unmarshal_float_slice`, 2 in `unmarshal_float32_slice`). The object-loop recipe in the comment on `decode_new` also cites 77426 four times (comments, not code). |
 | 900036 | `GO_JSON_SYNTAX_ERROR_ID` const + `go_encoding_json_syntax_error` | json SyntaxError sentinel via `go_errors_new_with_id`. Compare through errors.Is (target id), never by pointer equality. The Offset is NOT carried in the GosError: every result struct carries `err_offset` alongside `err`, and checkValid returns it in `GoJsonValidResult.offset`. Message text is Go's SyntaxError message verbatim. |
 | 900037 | `GO_JSON_TYPE_ERROR_ID` const + `go_encoding_json_type_error` | json UnmarshalTypeError sentinel via `go_errors_new_with_id`. Same errors.Is rule. Type names in the message are constants chosen per entry point (no reflect.Type to render); struct-field errors name the field path from the decode state's error context, exactly like Go's errorContext. |
 
@@ -401,15 +499,18 @@ and `wave1b/` (all six .sla files + the five sibling manifests):
    decoder's lifetime; the frontend rebuilds the decoder if
    a long-lived stream's buffer growth matters. InputOffset()
    stays exact (scanned + scanp).
-3. **Float (c).** Float32 / float64 are OUT of wave 1b
-   (float not landed yet). Any float value or target is a
-   loud refusal: marshal panics 77425, unmarshal panics
-   77426. The number grammar in the scanner still accepts
-   floats (the scanner is syntax, not values), and Token
-   returns a JSON number as its raw literal text so a float
-   literal is observable, just not decoded into a float.
-   When float lands, the float encoder and literalStore
-   float case belong in this file behind the same helpers.
+3. **Float (c) — LANDED in wave 2 (2026-12-01, splice82).** Float32 /
+   float64 are IN: the extension `json_float_ext.gsa` adds the float
+   encoder and the literalStore float case behind the same helpers
+   (see "Wave-2 float extension" for the design: f32 carried as f64
+   holding the exact f32 value; f32 shortest digits via a
+   precision-trial loop because landed `__go_sc_shortest` is f64-only;
+   NaN/Inf marshal is an error, not a panic). The number grammar in
+   the scanner accepts floats (the scanner is syntax, not values),
+   and Token still returns a JSON number as its raw literal text —
+   alongside it, `token_float` now decodes the literal into an f64.
+   The wave-1b "float is a loud refusal (77425 / 77426)" language is
+   superseded.
 4. **Any / interface{} (d).** Decoding into any (Go's
    valueInterface / arrayInterface / objectInterface) is
    OUT (no reflection surface, no any value in SLA).
@@ -442,9 +543,35 @@ and `wave1b/` (all six .sla files + the five sibling manifests):
 - SyntaxError offsets ride in result structs, not in the
   GosError (see the sentinel note above).
 - Decoder.Token returns a JSON number as its raw literal
-  text (`GoJsonToken.num`), not a float64: float is not
-  landed. When float lands, Token should decode the
-  literal into an f64 alongside the raw text.
+  text (`GoJsonToken.num`), not a float64. Wave 2 adds
+  `token_float`, which decodes the literal into an f64
+  (f32 via the f32 shortest-digits path); `decoder_token`
+  itself is unchanged.
+- Slice-element ".N" index context (wave-1b-inherited
+  divergence, QUEUED as a separate fix, NOT fixed in wave 2):
+  real Go renders a slice-element type error as "json: cannot
+  unmarshal number 1e400 into .1 of type float64", offset 11.
+  The corpus slice loops (int AND float, mirroring int) never
+  set err_fields, so the corpus renders "into Go value of type
+  float64" (offset 11 — offsets MATCH; only the message lacks
+  ".1"). Fixing it properly needs a `__go_json_type_error_msg`
+  branch rendering ".N" plus err_fields in EVERY slice loop
+  (int/uint/bool/string/float) — it changes already-landed
+  wave-1b-verified behavior, so it is a separate batch. The
+  json demo asserts the CORPUS behavior (message without ".1",
+  offset 11).
+- `decode_literal_float` from_quoted / empty-item handling
+  (deliberate non-transliteration of the float model): the model
+  returns ABORT for from_quoted=true on any non-null/non-bool item
+  and 0.0 silently for an empty item with !from_quoted. The corpus
+  mirrors the int literal store branch-for-branch instead (empty
+  item saves the ,string error; from_quoted parses the unwrapped
+  content normally). Justification: the model's from_quoted/empty
+  branches are oracle-UNVERIFIED (every oracle op passes
+  from_quoted=false; empty items are unreachable via checkValid),
+  and the ABORT reading would make ,string float fields always
+  fail, contradicting Go (Go unmarshals "1.5" into a float64
+  ,string field). The int store is the reviewed wave-1b precedent.
 - Decoder.UseNumber has no effect in wave 1b: it only
   changes decoding into any, which is out. The flag is
   carried on the decode state (`go_encoding_json_decoder_use_number`
@@ -497,6 +624,105 @@ and `wave1b/` (all six .sla files + the five sibling manifests):
   DisallowUnknownFields errors are saved via
   `go_encoding_json_decode_save_unknown_field`
   ("json: unknown field %q").
+
+## Wave-2 float extension (2026-12-01, splice82)
+
+Seam (c) CLOSED. The extension `json_float_ext.gsa` (986 lines, 26
+public + 18 private fns, 3 structs) plus body edits in
+`json_body.gsa` (4 type codes, 4 `__go_json_append_type_name`
+branches, header/seam updates, 1 tilde reword) add the complete
+float64 / float32 surface mirroring the int paths.
+
+**Float-boundary decision (from evidence, NOT from the brief's
+premise).** The brief's premise "no f64 in SLA" is WRONG for the
+landed corpus: landed strconv HAS `go_strconv_format_float` /
+`go_strconv_parse_float` with full f64 support, and fmt.sla uses
+f64. The float model (`wave2-oracle/json_float/`) is a complete
+transliteration spec. So float is a REAL port, not a refusal:
+- f64 path calls `go_strconv_format_float(v, 'f'/'e', -1, 64)`
+  directly (f64-correct); magnitude thresholds 'f' vs 'e' at 1e-6 /
+  1e21, matching Go's encoding/json floatEncoder.
+- f32 values are carried as f64 holding the exact f32 value
+  (the `parse_float` bit_size=32 pattern). f32 shortest digits go
+  through a precision-trial loop ('g' prec 1..9 + ParseFloat
+  round-trip) because landed `go_strconv_format_float` with prec < 0
+  calls `__go_sc_shortest(v)`, which is f64-only and ignores
+  bit_size — `format_float(v, 'f'/'e', -1, 32)` would print
+  f64-shortest digits (float32(0.1) → "0.10000000149011612").
+  Verified first-hand on the box against splice81.
+- Magnitude thresholds for both bit sizes come from ParseFloat of
+  the exact decimal strings "0.000001" / "1000000000000000000000"
+  (avoids float-literal rounding questions; f32(1e-6) is just below
+  1e-6 — a boundary case in the probe).
+- 'e' cleanup strips the '0' after 'e-' only (mirror Go);
+  negative zero detected via 1.0/v < 0.0 (strconv precedent).
+- NaN/Inf marshal → error "json: unsupported value: NaN/+Inf/-Inf"
+  via `go_errors_new` (detected via strconv-private
+  `__go_sc_is_nan` / `__go_sc_is_inf` — same precedent as the
+  `__go_utf8_*` reach); NOT a panic.
+- Range overflow in the literal store → saved UnmarshalTypeError
+  ("number <lit>") via an is_inf check on the ParseFloat result;
+  syntax failure → the saved strconv error itself (WRAPPED — outer
+  + cause, target ids 900001 syntax / 900002 range — so its
+  error_string rendering is strconv's surface, not asserted in the
+  demo).
+- `token_float` is a wrapper calling `decoder_token` then parsing
+  the number text; a non-NUMBER token → plain "json: token is not
+  a number" error (no Go equivalent — Go's Token returns the token
+  itself; callers needing the raw token use `decoder_token`).
+  Range-error offset = decoder input offset (just past the literal).
+- Slice marshal element error returns EMPTY b + err (the
+  `marshal_number` precedent).
+- Type codes 12/13/14/15 = FLOAT64 / FLOAT32 / FLOAT64_SLICE /
+  FLOAT32_SLICE (matches the model's TYPE_NAME); `number_float64`
+  and `token_float` complete the Number / Token surface.
+- `from_quoted` contract: the corpus float literal store mirrors
+  the int store branch-for-branch (see "Divergences recorded" —
+  deliberate non-transliteration of the model's ABORT reading).
+
+**Body edits (wave-1b body → `json_body.gsa`).** The splice form
+already contained the body at lines 22280–27841 of splice81, differing
+from the wave-1b body by EXACTLY 53 lines, ALL `ptr` → `*GosError`
+(struct fields `err: ptr` 18×, `saved_err: ptr` 1×, fn return/param
+types, 1 header comment line) — verified first-hand by reconstructing
+the section from the wave-1b body (byte-identical, sha `99168189…`).
+The wave-2 body = that section + float consts/branches/header +
+tilde reword (5,604 lines, sha `4cbe8fc6…`). No other body change.
+
+**Oracle (float).** `wave2-oracle/json_float/`: 511 cases, 0
+mismatches (XCHECK re-run twice, final run 2026-12-01 ~14:48 CST).
+Per-op: unmarshal_float 117, marshal_float 84,
+marshal_float_quoted 81, marshal_indent_float 53, number_float64 48,
+unmarshal_float_slice 39, decoder_float 34, token_float 15,
+marshal_float_slice 13, marshal_indent_float_slice 13,
+encoder_float 11, encoder_float_slice 3. Bit sizes: 354×64-bit +
+94×32-bit + 63 f64-by-definition (number_float64 48 + token_float
+15) = 417 f64-path + 94 f32-path. All 103 demo literals decode
+exactly to their intended strings (decode-back script, 0
+mismatches). Demo expectations are oracle-verified Go outputs
+(e.g. f64 1e-6 → "0.000001", 1e21 → "1e+21", 5e-324 → "5e-324",
+1.7976931348623157e308 → "1.7976931348623157e+308"; f32 0.1 →
+"0.1", 0.3333333333333333 → "0.33333334"; unmarshal "1e400" →
+type error offset 5; token "[1e400]" → type error offset 6;
+slice "[1.5, 1e400]" → offset 11).
+
+**Demos.** `json_demo.gsa`: 6 demos, 228 checks —
+marshal_float 78, marshal_float_slice 29, unmarshal_float 42,
+unmarshal_float_slice 34, stream_float 24, number_token_float 21.
+Check idiom: SINGLE comparison form only (never the double
+`!= true` form — see the csv-demo finding in the DONE report).
+103 lit helpers generated by `gen_json_demo_lits.py` from an
+explicit string list (zero byte-transcription risk).
+
+**Splice + check.** splice82 replaces splice81 lines 22280–27841
+with the assembled `json.gsa` (8,157 lines): 261,583 lines, sha
+`995116f2…`. Fresh `gosla check` rc=0 PASS. Single-file check
+stops at the expected R1 seam (`GosBuilder { buf: out.buf }` in
+`encoder_new` — `struct GosBuilder` lives at splice82 line 2757,
+strings section; the nested literal parses fine in the full
+splice). Installed `sa check` (stale 0.1.8, no SA_PLUGIN_DEV=1)
+rc=1 "no installed language frontend owns .gsa files" — expected,
+not a corpus result.
 
 ## Oracle-verification status
 
@@ -557,6 +783,9 @@ and `wave1b/` (all six .sla files + the five sibling manifests):
   prerequisite itself: the `encoding` package interfaces
   are still NOT written (seam (a)), so the hook surface
   is frontend-emitted as documented, not library-checked.
+- Float oracle (wave 2): `wave2-oracle/json_float/` — 511 cases,
+  0 mismatches; full per-op table in "Wave-2 float extension"
+  above. The wave-1b oracle cross-check above is unchanged.
 
 ## Verification
 
@@ -590,6 +819,24 @@ and `wave1b/` (all six .sla files + the five sibling manifests):
   functions. The four functions take (v, is_nil,
   escape_html); every call site passes three.)
 
+- Wave-2 verification (2026-12-01, first-hand): the wave-1b
+  "NOT compiled, NOT tested" line above is superseded for the
+  wave-2 files. Fresh `gosla check` on splice82 (`splice82_json.gsa`,
+  261,583 lines, sha `995116f2…`) rc=0 PASS in the fresh plugin env
+  (`check82_fresh.log`, box run `run82_json.out`). XCHECK re-run
+  twice, final run 511 cases / 0 mismatches. Counts re-verified by
+  grep/wc/sha256sum: body 5,604 lines / 236 fns (140 public + 96
+  private) / 25 structs / 117 consts; ext 986 lines / 44 fns (26
+  public + 18 private) / 3 structs; demo 1,567 lines / 6 demos /
+  228 checks; assembled 8,157 lines / 396 fns / 29 structs / 117
+  consts. Panics: 43 live `panic(77426)` (36 body + 7 ext), 1 live
+  `panic(77425)`. Zero `~` in body/ext/demo; zero `go_errors_is_nil`.
+  Single-file `gosla check` stops at the expected R1 seam
+  (`GosBuilder` nested literal in `encoder_new` — type defined in
+  the strings section of the splice, line 2757); installed `sa check`
+  rc=1 is the stale-0.1.8 no-frontend error (expected, not a corpus
+  result).
+
 ## TODOs left
 
 1. **Arity — RESOLVED, was a false positive.** A manifest
@@ -612,9 +859,9 @@ and `wave1b/` (all six .sla files + the five sibling manifests):
 3. **The `encoding` package interfaces prerequisite**
    (seam (a)) is still unwritten — a later wave, not a
    defect in this file.
-4. **Float (seam (c))** — float encode/decode + Token's
-   f64 form land with float; until then float stays a
-   loud refusal (77425 / 77426).
+4. **Float (seam (c)) — RESOLVED in wave 2 (2026-12-01).** Float
+   encode/decode + Token's f64 form landed (`json_float_ext.gsa`,
+   26 public fns; seam (c) CLOSED). See "Wave-2 float extension".
 5. **Debug-phase checks (unverified shapes, same class
    as the slices manifest's list):** the
    `go_sort_vec(v, __go_json_less_*_entry)` comparator
@@ -641,6 +888,19 @@ and `wave1b/` (all six .sla files + the five sibling manifests):
    as maps' IC-1); `__go_json_decoder_token` calling
    `decoder_decode_string` with a swapped `token_state`
    (the state save/restore around the call).
+6. **Slice-element ".N" index context (QUEUED, separate batch).**
+   Real Go renders slice-element type errors with ".N" ("into .1
+   of type float64"); the corpus renders "into Go value of type
+   float64". Needs a `__go_json_type_error_msg` branch rendering
+   ".N" + err_fields in EVERY slice loop (int/uint/bool/string/
+   float). Changes already-landed wave-1b-verified behavior — do
+   NOT mix into the json landing.
+7. **csv_demo.gsa 72 inverted checks (QUEUED, separate batch).**
+   Found during wave-2 json work: csv_demo.gsa uses the double
+   `X != Y != true` form 72 times (latently inverted — fails on
+   the EXPECTED value; demos never execute, so latent only).
+   Same class as the ascii85 fix (1072fb3e). NOT this package —
+   separate csv-demo fix batch.
 
 ## Resolved during manifesting (was TODO in the first draft)
 

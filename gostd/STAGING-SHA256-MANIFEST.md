@@ -121,6 +121,7 @@ c6688c21972ad8dcbdbaa72a591eabab6bbed74f73f1747e120327e0763e3b04  gostd/encoding
 a7c7947eb296a2c0667792a5b6653af5207eefcf7f881e2299704fe1ebd97e5e  gostd/MANIFEST-encoding_base32.md
 35e32d7fea1aba115c86b60d597ef847b4cf2f5ad22d2d62215c14f27475a880  gostd/encoding_csv.gsa
 4721e75e2369f9e46d722a2a9a147b05a8d2d91610522dee51d3de1d4f8bf91a  gostd/MANIFEST-encoding_csv.md
+60a4895e49750f9a6b35f4879c6e129a52c67bce98ae293b8e501a9cec80ae53  gostd/encoding_json.gsa
 4616690ab58de4053dfc51b93265e31be7c1035ce845d5bca48289e916c72c8a  gostd/MANIFEST-crypto_md5.md
 258faeaed576543a3a611a28d20b316639e55071bb55711472c9b39209a02890  gostd/MANIFEST-crypto_hpke.md
 04fa46117546374f8d72d0775ed020980082873badc66a656f3b0c21a619c8a8  gostd/MANIFEST-crypto_hmac.md
@@ -159,7 +160,7 @@ c5c165da086df557f285035388ed39f11ea83626be630e83df2a0fb2d70bfc14  gostd/sync_ato
 3a73f8c0c042a930a6d25f00b2a21b90bf60abd32bd2b8f8a76cfc3e2fe6932d  gostd/MANIFEST-bufio.md
 2eeab8f37d60cd4fa86f0d0457e19a73de0b27ef37f0fc5293abdf67e17199f2  gostd/MANIFEST-cmp.md
 96bcc136114c6b0fa34996e48de200374186e9dd9bba057b73e526c118146f03  gostd/MANIFEST-context.md
-a78998b00561edff23f3473317ebd10ce19e6cca126a01a8fda7348c9e02559d  gostd/MANIFEST-encoding_json.md
+6ec359b89e829858e608d916929930ad5ccaf55137039a5693b21d218909b04f  gostd/MANIFEST-encoding_json.md
 02ed3b50622a6cdb4804729eabe87dbff841e48836abd05e178fcd8c3b09c633  gostd/MANIFEST-log.md
 06f737957440c0c6d4a0a3681dd73ddfc9681682826ac69567e635a6aedf0d54  gostd/MANIFEST-maps.md
 c31a5d76fb506295b5a507a7451812c57977fbcf38c83dc36279341cb0fede08  gostd/MANIFEST-regexp.md
@@ -227,3 +228,4 @@ Updated 2026-12-01 ~07:50 CST per Muse relay 23214 (encoding/asn1 batch, same te
 Updated 2026-12-01 ~10:21 CST per Muse relay 23214 (encoding/base32 batch, same terms as encoding/asn1; standing rule: push directly on completion, no release wait): added the 2 encoding/base32 files landing with this batch; the other 139 lines unchanged. Total 141 files. Pushed to gosa main in the same commit as the encoding/base32 files.
 Updated 2026-12-01 ~12:5x CST per Muse relay 23214 (encoding/csv batch, same terms as encoding/base32; standing rule: push directly on completion, no release wait): added the 2 encoding/csv files landing with this batch; the other 141 lines unchanged. Total 143 files. Pushed to gosa main in the same commit as the encoding/csv files.
 Updated 2026-12-01 ~12:5x CST per Muse relay 23214 (encoding/ascii85 EOF-check fix, same terms as encoding/csv; standing rule: push directly on completion, no release wait): replaced the encoding_ascii85.gsa entry line (demo EOF check flipped != to == at 7 sites, 1425/1592/1604/1671/1683/1700/1712); the MANIFEST entry unchanged; the other 142 lines unchanged. Total 143 files. Pushed to gosa main in the same commit as the corrected ascii85 file.
+Updated 2026-12-01 ~15:10x CST per Muse relay 23214 (encoding/json batch, same terms as encoding/csv; standing rule: push directly on completion, no release wait): added gostd/encoding_json.gsa and replaced the MANIFEST-encoding_json.md entry with the wave-2 manifest (supersedes wave-1b a78998b0); the wave-1b encoding_json.sla entry is untouched; the other 142 lines unchanged. Total 144 files. Pushed to gosa main in the same commit as the encoding/json files.
