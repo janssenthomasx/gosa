@@ -119,6 +119,8 @@ d364ebf4b1ccc1ad597054b05edf50d7e4901987046373e46b6ea37a9296ce24  gostd/MANIFEST
 6b09fac286bfe61ae0c79981c810b040ab071ee90ad8b21105dae4809af1f921  gostd/MANIFEST-encoding_asn1.md
 c6688c21972ad8dcbdbaa72a591eabab6bbed74f73f1747e120327e0763e3b04  gostd/encoding_base32.gsa
 a7c7947eb296a2c0667792a5b6653af5207eefcf7f881e2299704fe1ebd97e5e  gostd/MANIFEST-encoding_base32.md
+35e32d7fea1aba115c86b60d597ef847b4cf2f5ad22d2d62215c14f27475a880  gostd/encoding_csv.gsa
+4721e75e2369f9e46d722a2a9a147b05a8d2d91610522dee51d3de1d4f8bf91a  gostd/MANIFEST-encoding_csv.md
 4616690ab58de4053dfc51b93265e31be7c1035ce845d5bca48289e916c72c8a  gostd/MANIFEST-crypto_md5.md
 258faeaed576543a3a611a28d20b316639e55071bb55711472c9b39209a02890  gostd/MANIFEST-crypto_hpke.md
 04fa46117546374f8d72d0775ed020980082873badc66a656f3b0c21a619c8a8  gostd/MANIFEST-crypto_hmac.md
@@ -223,3 +225,4 @@ Updated 2026-11-30 ~23:47 CST per Muse relay 23214 (unicode batch, same terms as
 Updated 2026-12-01 ~02:57 CST per Muse relay 23214 (encoding/ascii85 batch, same terms as unicode; standing rule: push directly on completion, no release wait): added the 2 encoding/ascii85 files landing with this batch; the other 135 lines unchanged. Total 137 files. Pushed to gosa main in the same commit as the encoding/ascii85 files.
 Updated 2026-12-01 ~07:50 CST per Muse relay 23214 (encoding/asn1 batch, same terms as encoding/ascii85; standing rule: push directly on completion, no release wait): added the 2 encoding/asn1 files landing with this batch; the other 137 lines unchanged. Total 139 files. Pushed to gosa main in the same commit as the encoding/asn1 files.
 Updated 2026-12-01 ~10:21 CST per Muse relay 23214 (encoding/base32 batch, same terms as encoding/asn1; standing rule: push directly on completion, no release wait): added the 2 encoding/base32 files landing with this batch; the other 139 lines unchanged. Total 141 files. Pushed to gosa main in the same commit as the encoding/base32 files.
+Updated 2026-12-01 ~12:5x CST per Muse relay 23214 (encoding/csv batch, same terms as encoding/base32; standing rule: push directly on completion, no release wait): added the 2 encoding/csv files landing with this batch; the other 141 lines unchanged. Total 143 files. Pushed to gosa main in the same commit as the encoding/csv files.

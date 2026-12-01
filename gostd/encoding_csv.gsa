@@ -1,0 +1,2188 @@
+// encoding/csv — Go 1.27.2 encoding/csv transliteration (task 170, splice 81).
+//
+// Reader is a value struct over an input Vec<u8>: io.Reader is a descriptor
+// in this corpus (binary/base32 precedent), so NewReader takes the whole
+// input. Writer accumulates into a sink Vec<u8> read back with Bytes();
+// the sink never errors (documented admission: Go writes to an io.Writer
+// that can fail; the corpus sink cannot).
+//
+// Errors are plain GosError messages (asn1/base32 precedent): the message
+// is the identity, no new target ids. io.EOF is reused as 900010.
+// FieldPos out-of-range panic becomes an error return. ParseError is
+// ported as a struct with Error()/Unwrap().
+// ReuseRecord aliasing is NOT modeled: Read returns a fresh record each
+// time (values identical; documented deviation).
+//
+// Deviations (full list in MANIFEST-encoding_csv.md):
+//   - Read/ReadAll/Write/WriteAll take the input/output as values.
+//   - io.EOF reused 900010; no other target ids live in this package.
+//   - FieldPos returns an error instead of Go's panic.
+//   - Writer.Flush is a no-op; Writer.Error always returns nil.
+//   - Writer sink never errors (no write-failure surface).
+
+
+struct GosEncodingCsvPosition {
+    line: i64,
+    col: i64,
+}
+
+struct GosEncodingCsvParseError {
+    start_line: i64,
+    line: i64,
+    column: i64,
+    err: *GosError,
+}
+
+struct GosEncodingCsvReader {
+    comma: i64,
+    comment: i64,
+    fields_per_record: i64,
+    lazy_quotes: bool,
+    trim_leading_space: bool,
+    reuse_record: bool,
+    trailing_comma: bool,
+    input: Vec<u8>,
+    pos: i64,
+    num_line: i64,
+    offset: i64,
+    field_positions: Vec<GosEncodingCsvPosition>,
+    last_record: Vec<Vec<u8>>,
+    last_record_valid: bool,
+}
+
+struct GosEncodingCsvWriter {
+    comma: i64,
+    use_crlf: bool,
+    out: Vec<u8>,
+    err: *GosError,
+}
+
+struct GosEncodingCsvReadLineResult {
+    r: GosEncodingCsvReader,
+    line: Vec<u8>,
+    err: *GosError,
+    eof: bool,
+}
+
+struct GosEncodingCsvReadRecordResult {
+    r: GosEncodingCsvReader,
+    record: Vec<Vec<u8>>,
+    record_valid: bool,
+    err: *GosError,
+}
+
+struct GosEncodingCsvReaderReadResult {
+    r: GosEncodingCsvReader,
+    record: Vec<Vec<u8>>,
+    record_valid: bool,
+    err: *GosError,
+}
+
+struct GosEncodingCsvReaderReadAllResult {
+    r: GosEncodingCsvReader,
+    records: Vec<Vec<Vec<u8>>>,
+    records_valid: bool,
+    err: *GosError,
+}
+
+struct GosEncodingCsvReaderFieldPosResult {
+    line: i64,
+    column: i64,
+    err: *GosError,
+}
+
+struct GosEncodingCsvWriterWriteResult {
+    w: GosEncodingCsvWriter,
+    err: *GosError,
+}
+
+struct GosEncodingCsvDemoResult {
+    n: i64,
+}
+
+fn __go_encoding_csv_lit_parse_error_on_line() -> Vec<u8> {
+    let out = Vec::new();
+    out.push(112u8); out.push(97u8); out.push(114u8); out.push(115u8); out.push(101u8); out.push(32u8); out.push(101u8); out.push(114u8);
+    out.push(114u8); out.push(111u8); out.push(114u8); out.push(32u8); out.push(111u8); out.push(110u8); out.push(32u8); out.push(108u8);
+    out.push(105u8); out.push(110u8); out.push(101u8); out.push(32u8);
+    return out;
+}
+
+fn __go_encoding_csv_lit_record_on_line() -> Vec<u8> {
+    let out = Vec::new();
+    out.push(114u8); out.push(101u8); out.push(99u8); out.push(111u8); out.push(114u8); out.push(100u8); out.push(32u8); out.push(111u8);
+    out.push(110u8); out.push(32u8); out.push(108u8); out.push(105u8); out.push(110u8); out.push(101u8); out.push(32u8);
+    return out;
+}
+
+fn __go_encoding_csv_lit_semi_parse_error_on_line() -> Vec<u8> {
+    let out = Vec::new();
+    out.push(59u8); out.push(32u8); out.push(112u8); out.push(97u8); out.push(114u8); out.push(115u8); out.push(101u8); out.push(32u8);
+    out.push(101u8); out.push(114u8); out.push(114u8); out.push(111u8); out.push(114u8); out.push(32u8); out.push(111u8); out.push(110u8);
+    out.push(32u8); out.push(108u8); out.push(105u8); out.push(110u8); out.push(101u8); out.push(32u8);
+    return out;
+}
+
+fn __go_encoding_csv_lit_comma_space_col() -> Vec<u8> {
+    let out = Vec::new();
+    out.push(44u8); out.push(32u8); out.push(99u8); out.push(111u8); out.push(108u8); out.push(117u8); out.push(109u8); out.push(110u8);
+    out.push(32u8);
+    return out;
+}
+
+fn __go_encoding_csv_lit_colon_space() -> Vec<u8> {
+    let out = Vec::new();
+    out.push(58u8); out.push(32u8);
+    return out;
+}
+
+fn __go_encoding_csv_lit_bare_quote() -> Vec<u8> {
+    let out = Vec::new();
+    out.push(98u8); out.push(97u8); out.push(114u8); out.push(101u8); out.push(32u8); out.push(34u8); out.push(32u8); out.push(105u8);
+    out.push(110u8); out.push(32u8); out.push(110u8); out.push(111u8); out.push(110u8); out.push(45u8); out.push(113u8); out.push(117u8);
+    out.push(111u8); out.push(116u8); out.push(101u8); out.push(100u8); out.push(45u8); out.push(102u8); out.push(105u8); out.push(101u8);
+    out.push(108u8); out.push(100u8);
+    return out;
+}
+
+fn __go_encoding_csv_lit_quote() -> Vec<u8> {
+    let out = Vec::new();
+    out.push(101u8); out.push(120u8); out.push(116u8); out.push(114u8); out.push(97u8); out.push(110u8); out.push(101u8); out.push(111u8);
+    out.push(117u8); out.push(115u8); out.push(32u8); out.push(111u8); out.push(114u8); out.push(32u8); out.push(109u8); out.push(105u8);
+    out.push(115u8); out.push(115u8); out.push(105u8); out.push(110u8); out.push(103u8); out.push(32u8); out.push(34u8); out.push(32u8);
+    out.push(105u8); out.push(110u8); out.push(32u8); out.push(113u8); out.push(117u8); out.push(111u8); out.push(116u8); out.push(101u8);
+    out.push(100u8); out.push(45u8); out.push(102u8); out.push(105u8); out.push(101u8); out.push(108u8); out.push(100u8);
+    return out;
+}
+
+fn __go_encoding_csv_lit_field_count() -> Vec<u8> {
+    let out = Vec::new();
+    out.push(119u8); out.push(114u8); out.push(111u8); out.push(110u8); out.push(103u8); out.push(32u8); out.push(110u8); out.push(117u8);
+    out.push(109u8); out.push(98u8); out.push(101u8); out.push(114u8); out.push(32u8); out.push(111u8); out.push(102u8); out.push(32u8);
+    out.push(102u8); out.push(105u8); out.push(101u8); out.push(108u8); out.push(100u8); out.push(115u8);
+    return out;
+}
+
+fn __go_encoding_csv_lit_invalid_delim() -> Vec<u8> {
+    let out = Vec::new();
+    out.push(99u8); out.push(115u8); out.push(118u8); out.push(58u8); out.push(32u8); out.push(105u8); out.push(110u8); out.push(118u8);
+    out.push(97u8); out.push(108u8); out.push(105u8); out.push(100u8); out.push(32u8); out.push(102u8); out.push(105u8); out.push(101u8);
+    out.push(108u8); out.push(100u8); out.push(32u8); out.push(111u8); out.push(114u8); out.push(32u8); out.push(99u8); out.push(111u8);
+    out.push(109u8); out.push(109u8); out.push(101u8); out.push(110u8); out.push(116u8); out.push(32u8); out.push(100u8); out.push(101u8);
+    out.push(108u8); out.push(105u8); out.push(109u8); out.push(105u8); out.push(116u8); out.push(101u8); out.push(114u8);
+    return out;
+}
+
+fn __go_encoding_csv_lit_field_pos_oob() -> Vec<u8> {
+    let out = Vec::new();
+    out.push(111u8); out.push(117u8); out.push(116u8); out.push(32u8); out.push(111u8); out.push(102u8); out.push(32u8); out.push(114u8);
+    out.push(97u8); out.push(110u8); out.push(103u8); out.push(101u8); out.push(32u8); out.push(105u8); out.push(110u8); out.push(100u8);
+    out.push(101u8); out.push(120u8); out.push(32u8); out.push(112u8); out.push(97u8); out.push(115u8); out.push(115u8); out.push(101u8);
+    out.push(100u8); out.push(32u8); out.push(116u8); out.push(111u8); out.push(32u8); out.push(70u8); out.push(105u8); out.push(101u8);
+    out.push(108u8); out.push(100u8); out.push(80u8); out.push(111u8); out.push(115u8);
+    return out;
+}
+
+fn __go_encoding_csv_lit_dot() -> Vec<u8> {
+    let out = Vec::new();
+    out.push(92u8); out.push(46u8);
+    return out;
+}
+
+fn __go_encoding_csv_lit_quote_cr_nl() -> Vec<u8> {
+    let out = Vec::new();
+    out.push(34u8); out.push(13u8); out.push(10u8);
+    return out;
+}
+
+fn __go_encoding_csv_empty_u8() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    return v;
+}
+
+fn __go_encoding_csv_empty_record() -> Vec<Vec<u8>> {
+    let v: Vec<Vec<u8>> = Vec::new();
+    return v;
+}
+
+fn __go_encoding_csv_empty_records() -> Vec<Vec<Vec<u8>>> {
+    let v: Vec<Vec<Vec<u8>>> = Vec::new();
+    return v;
+}
+
+fn __go_encoding_csv_clone_u8(v: &Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = Vec::new();
+    let i = 0;
+    while i < len(v) {
+        out.push(v[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn __go_encoding_csv_clone_record(v: &Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = Vec::new();
+    let i = 0;
+    while i < len(v) {
+        out.push(__go_encoding_csv_clone_u8(&v[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn __go_encoding_csv_append_vec(dst: Vec<u8>, src: &Vec<u8>) -> Vec<u8> {
+    let out = dst;
+    let i = 0;
+    while i < len(src) {
+        out.push(src[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn __go_encoding_csv_slice(v: &Vec<u8>, lo: i64, hi: i64) -> Vec<u8> {
+    let out: Vec<u8> = Vec::new();
+    let i = lo;
+    while i < hi {
+        out.push(v[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn __go_encoding_csv_bytes_equal(a: &Vec<u8>, b: &Vec<u8>) -> bool {
+    if len(a) != len(b) {
+        return false;
+    };
+    let i = 0;
+    while i < len(a) {
+        if a[i] != b[i] {
+            return false;
+        };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn __go_encoding_csv_valid_delim(r: i64) -> bool {
+    if r == 13 || r == 10 {
+        return false;
+    };
+    if r == 34 {
+        return false;
+    };
+    return __go_encoding_csv_rune_len(r) == 1;
+}
+
+fn __go_encoding_csv_length_nl(b: &Vec<u8>) -> i64 {
+    if len(b) > 0 && b[len(b) - 1] == 10u8 {
+        return 1;
+    };
+    return 0;
+}
+
+fn __go_encoding_csv_next_rune(b: &Vec<u8>) -> i64 {
+    if len(b) == 0 {
+        return 65533;
+    };
+    let d = __go_utf8_decode(__go_encoding_csv_clone_u8(b), 0);
+    return d.r;
+}
+
+fn __go_encoding_csv_rune_len(r: i64) -> i64 {
+    let buf: Vec<u8> = Vec::new();
+    __go_utf8_append(buf, r);
+    return len(buf);
+}
+
+fn __go_encoding_csv_first_non_space(b: &Vec<u8>) -> i64 {
+    let i = 0;
+    while i < len(b) {
+        let d = __go_utf8_decode(__go_encoding_csv_clone_u8(b), i);
+        if !go_unicode_is_space(d.r) {
+            return i;
+        };
+        i = i + d.size;
+    }
+    return -1;
+}
+
+
+fn __go_encoding_csv_parse_error_msg(start_line: i64, line: i64, col: i64, inner: &Vec<u8>) -> Vec<u8> {
+    let fc = __go_encoding_csv_lit_field_count();
+    if __go_encoding_csv_bytes_equal(inner, &fc) {
+        let out = __go_encoding_csv_lit_record_on_line();
+        let num = go_strconv_format_int(line, 10);
+        out = __go_encoding_csv_append_vec(out, &num);
+        let tail = __go_encoding_csv_lit_colon_space();
+        out = __go_encoding_csv_append_vec(out, &tail);
+        out = __go_encoding_csv_append_vec(out, inner);
+        return out;
+    };
+    if start_line != line {
+        let out = __go_encoding_csv_lit_record_on_line();
+        let num1 = go_strconv_format_int(start_line, 10);
+        out = __go_encoding_csv_append_vec(out, &num1);
+        let semi = __go_encoding_csv_lit_semi_parse_error_on_line();
+        out = __go_encoding_csv_append_vec(out, &semi);
+        let num2 = go_strconv_format_int(line, 10);
+        out = __go_encoding_csv_append_vec(out, &num2);
+        let coltxt = __go_encoding_csv_lit_comma_space_col();
+        out = __go_encoding_csv_append_vec(out, &coltxt);
+        let num3 = go_strconv_format_int(col, 10);
+        out = __go_encoding_csv_append_vec(out, &num3);
+        let colon = __go_encoding_csv_lit_colon_space();
+        out = __go_encoding_csv_append_vec(out, &colon);
+        out = __go_encoding_csv_append_vec(out, inner);
+        return out;
+    };
+    let out = __go_encoding_csv_lit_parse_error_on_line();
+    let num = go_strconv_format_int(line, 10);
+    out = __go_encoding_csv_append_vec(out, &num);
+    let coltxt = __go_encoding_csv_lit_comma_space_col();
+    out = __go_encoding_csv_append_vec(out, &coltxt);
+    let num2 = go_strconv_format_int(col, 10);
+    out = __go_encoding_csv_append_vec(out, &num2);
+    let colon = __go_encoding_csv_lit_colon_space();
+    out = __go_encoding_csv_append_vec(out, &colon);
+    out = __go_encoding_csv_append_vec(out, inner);
+    return out;
+}
+
+fn __go_encoding_csv_parse_error_new(start_line: i64, line: i64, col: i64, inner: &Vec<u8>) -> *GosError {
+    let msg = __go_encoding_csv_parse_error_msg(start_line, line, col, inner);
+    return go_errors_new(msg);
+}
+
+fn __go_encoding_csv_err_invalid_delim() -> *GosError {
+    let msg = __go_encoding_csv_lit_invalid_delim();
+    return go_errors_new(msg);
+}
+
+fn go_encoding_csv_err_bare_quote() -> *GosError {
+    let msg = __go_encoding_csv_lit_bare_quote();
+    return go_errors_new(msg);
+}
+
+fn go_encoding_csv_err_extraneous_quote() -> *GosError {
+    let msg = __go_encoding_csv_lit_quote();
+    return go_errors_new(msg);
+}
+
+fn go_encoding_csv_err_field_count() -> *GosError {
+    let msg = __go_encoding_csv_lit_field_count();
+    return go_errors_new(msg);
+}
+
+fn go_encoding_csv_parse_error_error(e: &GosEncodingCsvParseError) -> Vec<u8> {
+    let inner = go_errors_error_string(e.err);
+    return __go_encoding_csv_parse_error_msg(e.start_line, e.line, e.column, &inner);
+}
+
+fn go_encoding_csv_parse_error_unwrap(e: &GosEncodingCsvParseError) -> *GosError {
+    return e.err;
+}
+
+fn go_encoding_csv_parse_error_new(start_line: i64, line: i64, column: i64, err: *GosError) -> GosEncodingCsvParseError {
+    return GosEncodingCsvParseError { start_line: start_line, line: line, column: column, err: err };
+}
+
+
+fn go_encoding_csv_new_reader(input: Vec<u8>) -> GosEncodingCsvReader {
+    let fps: Vec<GosEncodingCsvPosition> = Vec::new();
+    let lr: Vec<Vec<u8>> = Vec::new();
+    return GosEncodingCsvReader { comma: 44, comment: 0, fields_per_record: 0, lazy_quotes: false, trim_leading_space: false, reuse_record: false, trailing_comma: false, input: input, pos: 0, num_line: 0, offset: 0, field_positions: fps, last_record: lr, last_record_valid: false };
+}
+
+fn go_encoding_csv_new_reader_opts(input: Vec<u8>, comma: i64, comment: i64, fields_per_record: i64, lazy_quotes: bool, trim_leading_space: bool, reuse_record: bool, trailing_comma: bool) -> GosEncodingCsvReader {
+    let fps: Vec<GosEncodingCsvPosition> = Vec::new();
+    let lr: Vec<Vec<u8>> = Vec::new();
+    return GosEncodingCsvReader { comma: comma, comment: comment, fields_per_record: fields_per_record, lazy_quotes: lazy_quotes, trim_leading_space: trim_leading_space, reuse_record: reuse_record, trailing_comma: trailing_comma, input: input, pos: 0, num_line: 0, offset: 0, field_positions: fps, last_record: lr, last_record_valid: false };
+}
+
+fn go_encoding_csv_reader_set_comma(r: GosEncodingCsvReader, comma: i64) -> GosEncodingCsvReader {
+    r.comma = comma;
+    return r;
+}
+
+fn go_encoding_csv_reader_set_comment(r: GosEncodingCsvReader, comment: i64) -> GosEncodingCsvReader {
+    r.comment = comment;
+    return r;
+}
+
+fn go_encoding_csv_reader_set_fields_per_record(r: GosEncodingCsvReader, fields_per_record: i64) -> GosEncodingCsvReader {
+    r.fields_per_record = fields_per_record;
+    return r;
+}
+
+fn go_encoding_csv_reader_set_lazy_quotes(r: GosEncodingCsvReader, lazy_quotes: bool) -> GosEncodingCsvReader {
+    r.lazy_quotes = lazy_quotes;
+    return r;
+}
+
+fn go_encoding_csv_reader_set_trim_leading_space(r: GosEncodingCsvReader, trim_leading_space: bool) -> GosEncodingCsvReader {
+    r.trim_leading_space = trim_leading_space;
+    return r;
+}
+
+fn go_encoding_csv_reader_set_reuse_record(r: GosEncodingCsvReader, reuse_record: bool) -> GosEncodingCsvReader {
+    r.reuse_record = reuse_record;
+    return r;
+}
+
+fn __go_encoding_csv_read_line(r: GosEncodingCsvReader) -> GosEncodingCsvReadLineResult {
+    if r.pos >= len(r.input) {
+        return GosEncodingCsvReadLineResult { r: r, line: __go_encoding_csv_empty_u8(), err: go_io_eof(), eof: true };
+    };
+    let rest = __go_encoding_csv_slice(&r.input, r.pos, len(r.input));
+    let nl = go_bytes_index_byte(rest, 10u8);
+    let line = __go_encoding_csv_empty_u8();
+    let err = go_errors_nil();
+    let read_size = 0;
+    let eof = false;
+    if nl >= 0 {
+        line = __go_encoding_csv_slice(&rest, 0, nl + 1);
+        read_size = nl + 1;
+    } else {
+        line = __go_encoding_csv_clone_u8(&rest);
+        err = go_io_eof();
+        read_size = len(rest);
+        eof = true;
+    };
+    if read_size > 0 && err != go_errors_nil() {
+        err = go_errors_nil();
+        eof = false;
+        if line[len(line) - 1] == 13u8 {
+            line = __go_encoding_csv_slice(&line, 0, read_size - 1);
+        };
+    };
+    r.num_line = r.num_line + 1;
+    r.offset = r.offset + read_size;
+    r.pos = r.pos + read_size;
+    let n = len(line);
+    if n >= 2 && line[n - 2] == 13u8 && line[n - 1] == 10u8 {
+        line[n - 2] = 10u8;
+        line = __go_encoding_csv_slice(&line, 0, n - 1);
+    };
+    return GosEncodingCsvReadLineResult { r: r, line: line, err: err, eof: eof };
+}
+
+fn __go_encoding_csv_read_record(r: GosEncodingCsvReader, dst_valid: bool) -> GosEncodingCsvReadRecordResult {
+    if r.comma == r.comment || !__go_encoding_csv_valid_delim(r.comma) || (r.comment != 0 && !__go_encoding_csv_valid_delim(r.comment)) {
+        let e = __go_encoding_csv_err_invalid_delim();
+        let empty = __go_encoding_csv_empty_record();
+        return GosEncodingCsvReadRecordResult { r: r, record: empty, record_valid: false, err: e };
+    };
+    let line = __go_encoding_csv_empty_u8();
+    let err_read = go_errors_nil();
+    let err_read_eof = false;
+    while !err_read_eof {
+        let lr = __go_encoding_csv_read_line(r);
+        r = lr.r;
+        line = lr.line;
+        err_read = lr.err;
+        err_read_eof = lr.eof;
+        if r.comment != 0 {
+            let rn = __go_encoding_csv_next_rune(&line);
+            if rn == r.comment {
+                line = __go_encoding_csv_empty_u8();
+                continue;
+            };
+        };
+        if !err_read_eof && len(line) == __go_encoding_csv_length_nl(&line) {
+            line = __go_encoding_csv_empty_u8();
+            continue;
+        };
+        break;
+    }
+    if err_read_eof {
+        let empty = __go_encoding_csv_empty_record();
+        return GosEncodingCsvReadRecordResult { r: r, record: empty, record_valid: false, err: err_read };
+    };
+    let rec_line = r.num_line;
+    let fields: Vec<Vec<u8>> = Vec::new();
+    let field_positions: Vec<GosEncodingCsvPosition> = Vec::new();
+    let pos_line = r.num_line;
+    let pos_col = 1;
+    let comma_len = __go_encoding_csv_rune_len(r.comma);
+    let done = false;
+    let err = go_errors_nil();
+    while !done {
+        if r.trim_leading_space {
+            let ti = __go_encoding_csv_first_non_space(&line);
+            let tii = ti;
+            if tii < 0 {
+                tii = len(line);
+                pos_col = pos_col - __go_encoding_csv_length_nl(&line);
+            };
+            line = __go_encoding_csv_slice(&line, tii, len(line));
+            pos_col = pos_col + tii;
+        };
+        if len(line) == 0 || line[0] != 34u8 {
+            let ci = go_bytes_index_rune(line, r.comma);
+            let field = __go_encoding_csv_empty_u8();
+            if ci >= 0 {
+                field = __go_encoding_csv_slice(&line, 0, ci);
+            } else {
+                field = __go_encoding_csv_slice(&line, 0, len(line) - __go_encoding_csv_length_nl(&line));
+            };
+            if !r.lazy_quotes {
+                let qi = go_bytes_index_byte(field, 34u8);
+                if qi >= 0 {
+                    let col = pos_col + qi;
+                    let inner = __go_encoding_csv_lit_bare_quote();
+                    err = __go_encoding_csv_parse_error_new(rec_line, r.num_line, col, &inner);
+                    done = true;
+                };
+            };
+            if !done {
+                fields.push(field);
+                field_positions.push(GosEncodingCsvPosition { line: pos_line, col: pos_col });
+                if ci >= 0 {
+                    line = __go_encoding_csv_slice(&line, ci + comma_len, len(line));
+                    pos_col = pos_col + ci + comma_len;
+                } else {
+                    done = true;
+                };
+            };
+        } else {
+            let field_pos = GosEncodingCsvPosition { line: pos_line, col: pos_col };
+            line = __go_encoding_csv_slice(&line, 1, len(line));
+            pos_col = pos_col + 1;
+            let cur: Vec<u8> = Vec::new();
+            let next_field = false;
+            while !done && !next_field {
+                let qi = go_bytes_index_byte(line, 34u8);
+                if qi >= 0 {
+                    let chunk = __go_encoding_csv_slice(&line, 0, qi);
+                    cur = __go_encoding_csv_append_vec(cur, &chunk);
+                    line = __go_encoding_csv_slice(&line, qi + 1, len(line));
+                    pos_col = pos_col + qi + 1;
+                    let rn = __go_encoding_csv_next_rune(&line);
+                    if rn == 34 {
+                        cur.push(34u8);
+                        line = __go_encoding_csv_slice(&line, 1, len(line));
+                        pos_col = pos_col + 1;
+                    } else if rn == r.comma {
+                        line = __go_encoding_csv_slice(&line, comma_len, len(line));
+                        pos_col = pos_col + comma_len;
+                        fields.push(__go_encoding_csv_clone_u8(&cur));
+                        field_positions.push(GosEncodingCsvPosition { line: field_pos.line, col: field_pos.col });
+                        next_field = true;
+                    } else if __go_encoding_csv_length_nl(&line) == len(line) {
+                        fields.push(__go_encoding_csv_clone_u8(&cur));
+                        field_positions.push(GosEncodingCsvPosition { line: field_pos.line, col: field_pos.col });
+                        done = true;
+                    } else if r.lazy_quotes {
+                        cur.push(34u8);
+                    } else {
+                        let inner = __go_encoding_csv_lit_quote();
+                        err = __go_encoding_csv_parse_error_new(rec_line, r.num_line, pos_col - 1, &inner);
+                        done = true;
+                    };
+                } else if len(line) > 0 {
+                    let chunk2 = __go_encoding_csv_clone_u8(&line);
+                    cur = __go_encoding_csv_append_vec(cur, &chunk2);
+                    if err_read_eof {
+                        done = true;
+                    } else {
+                        pos_col = pos_col + len(line);
+                        let lr2 = __go_encoding_csv_read_line(r);
+                        r = lr2.r;
+                        line = lr2.line;
+                        err_read = lr2.err;
+                        err_read_eof = lr2.eof;
+                        if len(line) > 0 {
+                            pos_line = pos_line + 1;
+                            pos_col = 1;
+                        };
+                        if err_read_eof {
+                            err_read = go_errors_nil();
+                            err_read_eof = false;
+                        };
+                    };
+                } else {
+                    if !r.lazy_quotes && !err_read_eof {
+                        let inner = __go_encoding_csv_lit_quote();
+                        err = __go_encoding_csv_parse_error_new(rec_line, pos_line, pos_col, &inner);
+                        done = true;
+                    } else {
+                        fields.push(__go_encoding_csv_clone_u8(&cur));
+                        field_positions.push(GosEncodingCsvPosition { line: field_pos.line, col: field_pos.col });
+                        done = true;
+                    };
+                };
+            }
+        };
+    }
+    if err == go_errors_nil() {
+        err = err_read;
+    };
+    r.field_positions = field_positions;
+    if r.fields_per_record > 0 {
+        if len(fields) != r.fields_per_record && err == go_errors_nil() {
+            let inner = __go_encoding_csv_lit_field_count();
+            err = __go_encoding_csv_parse_error_new(rec_line, rec_line, 1, &inner);
+        };
+    } else if r.fields_per_record == 0 {
+        r.fields_per_record = len(fields);
+    };
+    let record_valid = true;
+    if len(fields) == 0 {
+        record_valid = dst_valid;
+    };
+    return GosEncodingCsvReadRecordResult { r: r, record: fields, record_valid: record_valid, err: err };
+}
+
+fn go_encoding_csv_reader_read(r: GosEncodingCsvReader) -> GosEncodingCsvReaderReadResult {
+    if r.reuse_record {
+        let rr = __go_encoding_csv_read_record(r, r.last_record_valid);
+        let r2 = rr.r;
+        let rec = rr.record;
+        let rec_valid = rr.record_valid;
+        let err = rr.err;
+        let stored = __go_encoding_csv_clone_record(&rec);
+        r2.last_record = stored;
+        r2.last_record_valid = rec_valid;
+        return GosEncodingCsvReaderReadResult { r: r2, record: rec, record_valid: rec_valid, err: err };
+    };
+    let rr = __go_encoding_csv_read_record(r, false);
+    let r2 = rr.r;
+    let rec = rr.record;
+    let rec_valid = rr.record_valid;
+    let err = rr.err;
+    return GosEncodingCsvReaderReadResult { r: r2, record: rec, record_valid: rec_valid, err: err };
+}
+
+fn go_encoding_csv_reader_read_all(r: GosEncodingCsvReader) -> GosEncodingCsvReaderReadAllResult {
+    let records: Vec<Vec<Vec<u8>>> = Vec::new();
+    let done = false;
+    while !done {
+        let rr = __go_encoding_csv_read_record(r, false);
+        r = rr.r;
+        let rec = rr.record;
+        let e = rr.err;
+        if e != go_errors_nil() && go_errors_target_id(e) == 900010 {
+            done = true;
+        } else if e != go_errors_nil() {
+            let empty = __go_encoding_csv_empty_records();
+            return GosEncodingCsvReaderReadAllResult { r: r, records: empty, records_valid: false, err: e };
+        } else {
+            records.push(rec);
+        };
+    }
+    let records_valid = true;
+    if len(records) == 0 {
+        records_valid = false;
+    };
+    return GosEncodingCsvReaderReadAllResult { r: r, records: records, records_valid: records_valid, err: go_errors_nil() };
+}
+
+fn go_encoding_csv_reader_field_pos(r: &GosEncodingCsvReader, field: i64) -> GosEncodingCsvReaderFieldPosResult {
+    if field < 0 || field >= len(r.field_positions) {
+        let msg = __go_encoding_csv_lit_field_pos_oob();
+        let e = go_errors_new(msg);
+        return GosEncodingCsvReaderFieldPosResult { line: 0, column: 0, err: e };
+    };
+    let p = r.field_positions[field];
+    return GosEncodingCsvReaderFieldPosResult { line: p.line, column: p.col, err: go_errors_nil() };
+}
+
+fn go_encoding_csv_reader_input_offset(r: &GosEncodingCsvReader) -> i64 {
+    return r.offset;
+}
+
+
+fn go_encoding_csv_new_writer() -> GosEncodingCsvWriter {
+    let out: Vec<u8> = Vec::new();
+    return GosEncodingCsvWriter { comma: 44, use_crlf: false, out: out, err: go_errors_nil() };
+}
+
+fn go_encoding_csv_new_writer_opts(comma: i64, use_crlf: bool) -> GosEncodingCsvWriter {
+    let out: Vec<u8> = Vec::new();
+    return GosEncodingCsvWriter { comma: comma, use_crlf: use_crlf, out: out, err: go_errors_nil() };
+}
+
+fn go_encoding_csv_writer_set_comma(w: GosEncodingCsvWriter, comma: i64) -> GosEncodingCsvWriter {
+    w.comma = comma;
+    return w;
+}
+
+fn go_encoding_csv_writer_set_use_crlf(w: GosEncodingCsvWriter, use_crlf: bool) -> GosEncodingCsvWriter {
+    w.use_crlf = use_crlf;
+    return w;
+}
+
+fn __go_encoding_csv_field_needs_quotes(field: &Vec<u8>, comma: i64) -> bool {
+    if len(field) == 0 {
+        return false;
+    };
+    if len(field) == 2 && field[0] == 92u8 && field[1] == 46u8 {
+        return true;
+    };
+    if comma < 128 {
+        let i = 0;
+        while i < len(field) {
+            let c = field[i];
+            if c == 10u8 || c == 13u8 || c == 34u8 || c == (comma as u8) {
+                return true;
+            };
+            i = i + 1;
+        }
+    } else {
+        let fcopy = __go_encoding_csv_clone_u8(field);
+        if go_bytes_contains_rune(fcopy, comma) {
+            return true;
+        };
+        let fcopy2 = __go_encoding_csv_clone_u8(field);
+        let any_chars = __go_encoding_csv_lit_quote_cr_nl();
+        if go_bytes_contains_any(fcopy2, any_chars) {
+            return true;
+        };
+    };
+    let r1 = __go_encoding_csv_next_rune(field);
+    return go_unicode_is_space(r1);
+}
+
+fn __go_encoding_csv_write_record(w: GosEncodingCsvWriter, record: Vec<Vec<u8>>) -> GosEncodingCsvWriterWriteResult {
+    if !__go_encoding_csv_valid_delim(w.comma) {
+        let e = __go_encoding_csv_err_invalid_delim();
+        return GosEncodingCsvWriterWriteResult { w: w, err: e };
+    };
+    let comma = w.comma;
+    let use_crlf = w.use_crlf;
+    let errv = w.err;
+    let out = w.out;
+    let n = 0;
+    while n < len(record) {
+        let field = record[n];
+        if n > 0 {
+            __go_utf8_append(out, comma);
+        };
+        if !__go_encoding_csv_field_needs_quotes(&field, comma) {
+            out = __go_encoding_csv_append_vec(out, &field);
+        } else {
+            out.push(34u8);
+            let rest = field;
+            while len(rest) > 0 {
+                let special = __go_encoding_csv_lit_quote_cr_nl();
+                let i = go_bytes_index_any(rest, special);
+                let upto = i;
+                if upto < 0 {
+                    upto = len(rest);
+                };
+                let head = __go_encoding_csv_slice(&rest, 0, upto);
+                out = __go_encoding_csv_append_vec(out, &head);
+                rest = __go_encoding_csv_slice(&rest, upto, len(rest));
+                if len(rest) > 0 {
+                    let c = rest[0];
+                    if c == 34u8 {
+                        out.push(34u8);
+                        out.push(34u8);
+                    } else if c == 13u8 {
+                        if !use_crlf {
+                            out.push(13u8);
+                        };
+                    } else if c == 10u8 {
+                        if use_crlf {
+                            out.push(13u8);
+                            out.push(10u8);
+                        } else {
+                            out.push(10u8);
+                        };
+                    };
+                    rest = __go_encoding_csv_slice(&rest, 1, len(rest));
+                };
+            }
+            out.push(34u8);
+        };
+        n = n + 1;
+    }
+    if use_crlf {
+        out.push(13u8);
+        out.push(10u8);
+    } else {
+        out.push(10u8);
+    };
+    let w2 = GosEncodingCsvWriter { comma: comma, use_crlf: use_crlf, out: out, err: errv };
+    return GosEncodingCsvWriterWriteResult { w: w2, err: go_errors_nil() };
+}
+
+fn go_encoding_csv_writer_write(w: GosEncodingCsvWriter, record: Vec<Vec<u8>>) -> GosEncodingCsvWriterWriteResult {
+    return __go_encoding_csv_write_record(w, record);
+}
+
+fn go_encoding_csv_writer_write_all(w: GosEncodingCsvWriter, records: Vec<Vec<Vec<u8>>>) -> GosEncodingCsvWriterWriteResult {
+    let n = 0;
+    while n < len(records) {
+        let rec = records[n];
+        let wr = __go_encoding_csv_write_record(w, rec);
+        w = wr.w;
+        let e = wr.err;
+        if e != go_errors_nil() {
+            return GosEncodingCsvWriterWriteResult { w: w, err: e };
+        };
+        n = n + 1;
+    }
+    return GosEncodingCsvWriterWriteResult { w: w, err: go_errors_nil() };
+}
+
+fn go_encoding_csv_writer_flush(w: GosEncodingCsvWriter) -> GosEncodingCsvWriter {
+    return w;
+}
+
+fn go_encoding_csv_writer_error(w: &GosEncodingCsvWriter) -> *GosError {
+    return w.err;
+}
+
+fn go_encoding_csv_writer_bytes(w: &GosEncodingCsvWriter) -> Vec<u8> {
+    return __go_encoding_csv_clone_u8(&w.out);
+}
+
+fn __go_encoding_csv_demo_fail() -> GosEncodingCsvDemoResult {
+    return GosEncodingCsvDemoResult { n: -1 };
+}
+// encoding/csv demos (package 81). Expected values are the model
+// outputs (first-principles Python, XCHECK 0 mismatches vs real
+// Go 1.27.2 on 122 cases); each demo counts its checks and
+// reports the count in its DemoResult n.
+
+fn __go_encoding_csv_demo_records_equal(a: Vec<Vec<Vec<u8>>>, b: Vec<Vec<Vec<u8>>>) -> bool {
+    if len(a) != len(b) {
+        return false;
+    };
+    let i = 0;
+    while i < len(a) {
+        let ra = a[i];
+        let rb = b[i];
+        if len(ra) != len(rb) {
+            return false;
+        };
+        let j = 0;
+        while j < len(ra) {
+            if go_bytes_equal(ra[j], rb[j]) != true {
+                return false;
+            };
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn __go_encoding_csv_demo_record_equal(a: Vec<Vec<u8>>, b: Vec<Vec<u8>>) -> bool {
+    if len(a) != len(b) {
+        return false;
+    };
+    let i = 0;
+    while i < len(a) {
+        if go_bytes_equal(a[i], b[i]) != true {
+            return false;
+        };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn __go_encoding_csv_demo_rec1(a: Vec<u8>) -> Vec<Vec<u8>> {
+    let r: Vec<Vec<u8>> = Vec::new();
+    r.push(a);
+    return r;
+}
+
+fn __go_encoding_csv_demo_rec2(a: Vec<u8>, b: Vec<u8>) -> Vec<Vec<u8>> {
+    let r: Vec<Vec<u8>> = Vec::new();
+    r.push(a);
+    r.push(b);
+    return r;
+}
+
+fn __go_encoding_csv_demo_rec3(a: Vec<u8>, b: Vec<u8>, c: Vec<u8>) -> Vec<Vec<u8>> {
+    let r: Vec<Vec<u8>> = Vec::new();
+    r.push(a);
+    r.push(b);
+    r.push(c);
+    return r;
+}
+
+
+
+fn __go_encoding_csv_demo_records_empty() -> Vec<Vec<Vec<u8>>> {
+    let r: Vec<Vec<Vec<u8>>> = Vec::new();
+    return r;
+}
+
+fn __go_encoding_csv_demo_records1(a: Vec<Vec<u8>>) -> Vec<Vec<Vec<u8>>> {
+    let r: Vec<Vec<Vec<u8>>> = Vec::new();
+    r.push(a);
+    return r;
+}
+
+fn __go_encoding_csv_demo_records2(a: Vec<Vec<u8>>, b: Vec<Vec<u8>>) -> Vec<Vec<Vec<u8>>> {
+    let r: Vec<Vec<Vec<u8>>> = Vec::new();
+    r.push(a);
+    r.push(b);
+    return r;
+}
+
+
+
+fn __go_encoding_csv_lit_0() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(97u8); v.push(44u8); v.push(98u8); v.push(44u8); v.push(99u8); v.push(10u8);
+    return v;
+}
+fn __go_encoding_csv_lit_1() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(97u8);
+    return v;
+}
+fn __go_encoding_csv_lit_2() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(98u8);
+    return v;
+}
+fn __go_encoding_csv_lit_3() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(99u8);
+    return v;
+}
+fn __go_encoding_csv_lit_4() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(97u8); v.push(44u8); v.push(98u8); v.push(44u8); v.push(99u8);
+    return v;
+}
+fn __go_encoding_csv_lit_5() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(34u8); v.push(97u8); v.push(34u8); v.push(44u8); v.push(34u8); v.push(98u8); v.push(34u8); v.push(44u8);
+    v.push(34u8); v.push(99u8); v.push(34u8); v.push(10u8);
+    return v;
+}
+fn __go_encoding_csv_lit_6() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(34u8); v.push(97u8); v.push(44u8); v.push(98u8); v.push(34u8); v.push(44u8); v.push(34u8); v.push(99u8);
+    v.push(34u8); v.push(34u8); v.push(100u8); v.push(34u8); v.push(44u8); v.push(34u8); v.push(101u8); v.push(10u8);
+    v.push(102u8); v.push(34u8); v.push(10u8);
+    return v;
+}
+fn __go_encoding_csv_lit_7() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(97u8); v.push(44u8); v.push(98u8);
+    return v;
+}
+fn __go_encoding_csv_lit_8() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(99u8); v.push(34u8); v.push(100u8);
+    return v;
+}
+fn __go_encoding_csv_lit_9() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(101u8); v.push(10u8); v.push(102u8);
+    return v;
+}
+fn __go_encoding_csv_lit_10() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(97u8); v.push(44u8); v.push(98u8); v.push(13u8); v.push(10u8); v.push(99u8); v.push(44u8); v.push(100u8);
+    v.push(13u8); v.push(10u8);
+    return v;
+}
+fn __go_encoding_csv_lit_11() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(100u8);
+    return v;
+}
+fn __go_encoding_csv_lit_12() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(97u8); v.push(44u8); v.push(44u8); v.push(99u8); v.push(10u8); v.push(44u8); v.push(44u8); v.push(10u8);
+    return v;
+}
+fn __go_encoding_csv_lit_13() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    return v;
+}
+fn __go_encoding_csv_lit_14() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(97u8); v.push(44u8); v.push(98u8); v.push(44u8); v.push(10u8);
+    return v;
+}
+fn __go_encoding_csv_lit_15() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(10u8);
+    return v;
+}
+fn __go_encoding_csv_lit_16() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(97u8); v.push(44u8); v.push(98u8); v.push(10u8); v.push(10u8); v.push(99u8); v.push(44u8); v.push(100u8);
+    v.push(10u8);
+    return v;
+}
+fn __go_encoding_csv_lit_17() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(97u8); v.push(44u8); v.push(98u8); v.push(10u8); v.push(99u8); v.push(44u8); v.push(100u8);
+    return v;
+}
+fn __go_encoding_csv_lit_18() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(97u8); v.push(44u8); v.push(98u8); v.push(13u8);
+    return v;
+}
+fn __go_encoding_csv_lit_19() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(34u8); v.push(97u8); v.push(34u8); v.push(10u8); v.push(34u8); v.push(98u8); v.push(34u8); v.push(10u8);
+    return v;
+}
+fn __go_encoding_csv_lit_20() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(32u8); v.push(120u8); v.push(44u8); v.push(121u8); v.push(10u8);
+    return v;
+}
+fn __go_encoding_csv_lit_21() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(32u8); v.push(120u8);
+    return v;
+}
+fn __go_encoding_csv_lit_22() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(121u8);
+    return v;
+}
+fn __go_encoding_csv_lit_23() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(97u8); v.push(44u8); v.push(98u8); v.push(10u8);
+    return v;
+}
+fn __go_encoding_csv_lit_24() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(35u8); v.push(32u8); v.push(99u8); v.push(10u8); v.push(97u8); v.push(44u8); v.push(98u8); v.push(10u8);
+    v.push(35u8); v.push(32u8); v.push(100u8); v.push(10u8); v.push(99u8); v.push(44u8); v.push(100u8); v.push(10u8);
+    return v;
+}
+fn __go_encoding_csv_lit_25() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(97u8); v.push(59u8); v.push(98u8); v.push(59u8); v.push(99u8); v.push(10u8);
+    return v;
+}
+fn __go_encoding_csv_lit_26() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(32u8); v.push(32u8); v.push(97u8); v.push(44u8); v.push(32u8); v.push(32u8); v.push(98u8); v.push(32u8);
+    v.push(32u8); v.push(10u8);
+    return v;
+}
+fn __go_encoding_csv_lit_27() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(98u8); v.push(32u8); v.push(32u8);
+    return v;
+}
+fn __go_encoding_csv_lit_28() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(34u8); v.push(97u8); v.push(34u8); v.push(32u8); v.push(34u8); v.push(98u8); v.push(34u8); v.push(10u8);
+    return v;
+}
+fn __go_encoding_csv_lit_29() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(97u8); v.push(34u8); v.push(32u8); v.push(34u8); v.push(98u8);
+    return v;
+}
+fn __go_encoding_csv_lit_30() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(97u8); v.push(44u8); v.push(98u8); v.push(10u8); v.push(99u8); v.push(44u8); v.push(100u8); v.push(10u8);
+    return v;
+}
+fn __go_encoding_csv_lit_31() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(97u8); v.push(34u8); v.push(98u8); v.push(44u8); v.push(99u8); v.push(10u8);
+    return v;
+}
+fn __go_encoding_csv_lit_32() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(112u8); v.push(97u8); v.push(114u8); v.push(115u8); v.push(101u8); v.push(32u8); v.push(101u8); v.push(114u8);
+    v.push(114u8); v.push(111u8); v.push(114u8); v.push(32u8); v.push(111u8); v.push(110u8); v.push(32u8); v.push(108u8);
+    v.push(105u8); v.push(110u8); v.push(101u8); v.push(32u8); v.push(49u8); v.push(44u8); v.push(32u8); v.push(99u8);
+    v.push(111u8); v.push(108u8); v.push(117u8); v.push(109u8); v.push(110u8); v.push(32u8); v.push(50u8); v.push(58u8);
+    v.push(32u8); v.push(98u8); v.push(97u8); v.push(114u8); v.push(101u8); v.push(32u8); v.push(34u8); v.push(32u8);
+    v.push(105u8); v.push(110u8); v.push(32u8); v.push(110u8); v.push(111u8); v.push(110u8); v.push(45u8); v.push(113u8);
+    v.push(117u8); v.push(111u8); v.push(116u8); v.push(101u8); v.push(100u8); v.push(45u8); v.push(102u8); v.push(105u8);
+    v.push(101u8); v.push(108u8); v.push(100u8);
+    return v;
+}
+fn __go_encoding_csv_lit_33() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(34u8); v.push(97u8); v.push(34u8); v.push(98u8); v.push(44u8); v.push(99u8); v.push(10u8);
+    return v;
+}
+fn __go_encoding_csv_lit_34() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(112u8); v.push(97u8); v.push(114u8); v.push(115u8); v.push(101u8); v.push(32u8); v.push(101u8); v.push(114u8);
+    v.push(114u8); v.push(111u8); v.push(114u8); v.push(32u8); v.push(111u8); v.push(110u8); v.push(32u8); v.push(108u8);
+    v.push(105u8); v.push(110u8); v.push(101u8); v.push(32u8); v.push(49u8); v.push(44u8); v.push(32u8); v.push(99u8);
+    v.push(111u8); v.push(108u8); v.push(117u8); v.push(109u8); v.push(110u8); v.push(32u8); v.push(51u8); v.push(58u8);
+    v.push(32u8); v.push(101u8); v.push(120u8); v.push(116u8); v.push(114u8); v.push(97u8); v.push(110u8); v.push(101u8);
+    v.push(111u8); v.push(117u8); v.push(115u8); v.push(32u8); v.push(111u8); v.push(114u8); v.push(32u8); v.push(109u8);
+    v.push(105u8); v.push(115u8); v.push(115u8); v.push(105u8); v.push(110u8); v.push(103u8); v.push(32u8); v.push(34u8);
+    v.push(32u8); v.push(105u8); v.push(110u8); v.push(32u8); v.push(113u8); v.push(117u8); v.push(111u8); v.push(116u8);
+    v.push(101u8); v.push(100u8); v.push(45u8); v.push(102u8); v.push(105u8); v.push(101u8); v.push(108u8); v.push(100u8);
+    return v;
+}
+fn __go_encoding_csv_lit_35() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(34u8); v.push(97u8); v.push(44u8); v.push(98u8); v.push(10u8);
+    return v;
+}
+fn __go_encoding_csv_lit_36() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(112u8); v.push(97u8); v.push(114u8); v.push(115u8); v.push(101u8); v.push(32u8); v.push(101u8); v.push(114u8);
+    v.push(114u8); v.push(111u8); v.push(114u8); v.push(32u8); v.push(111u8); v.push(110u8); v.push(32u8); v.push(108u8);
+    v.push(105u8); v.push(110u8); v.push(101u8); v.push(32u8); v.push(49u8); v.push(44u8); v.push(32u8); v.push(99u8);
+    v.push(111u8); v.push(108u8); v.push(117u8); v.push(109u8); v.push(110u8); v.push(32u8); v.push(54u8); v.push(58u8);
+    v.push(32u8); v.push(101u8); v.push(120u8); v.push(116u8); v.push(114u8); v.push(97u8); v.push(110u8); v.push(101u8);
+    v.push(111u8); v.push(117u8); v.push(115u8); v.push(32u8); v.push(111u8); v.push(114u8); v.push(32u8); v.push(109u8);
+    v.push(105u8); v.push(115u8); v.push(115u8); v.push(105u8); v.push(110u8); v.push(103u8); v.push(32u8); v.push(34u8);
+    v.push(32u8); v.push(105u8); v.push(110u8); v.push(32u8); v.push(113u8); v.push(117u8); v.push(111u8); v.push(116u8);
+    v.push(101u8); v.push(100u8); v.push(45u8); v.push(102u8); v.push(105u8); v.push(101u8); v.push(108u8); v.push(100u8);
+    return v;
+}
+fn __go_encoding_csv_lit_37() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(34u8); v.push(97u8); v.push(44u8); v.push(98u8);
+    return v;
+}
+fn __go_encoding_csv_lit_38() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(112u8); v.push(97u8); v.push(114u8); v.push(115u8); v.push(101u8); v.push(32u8); v.push(101u8); v.push(114u8);
+    v.push(114u8); v.push(111u8); v.push(114u8); v.push(32u8); v.push(111u8); v.push(110u8); v.push(32u8); v.push(108u8);
+    v.push(105u8); v.push(110u8); v.push(101u8); v.push(32u8); v.push(49u8); v.push(44u8); v.push(32u8); v.push(99u8);
+    v.push(111u8); v.push(108u8); v.push(117u8); v.push(109u8); v.push(110u8); v.push(32u8); v.push(53u8); v.push(58u8);
+    v.push(32u8); v.push(101u8); v.push(120u8); v.push(116u8); v.push(114u8); v.push(97u8); v.push(110u8); v.push(101u8);
+    v.push(111u8); v.push(117u8); v.push(115u8); v.push(32u8); v.push(111u8); v.push(114u8); v.push(32u8); v.push(109u8);
+    v.push(105u8); v.push(115u8); v.push(115u8); v.push(105u8); v.push(110u8); v.push(103u8); v.push(32u8); v.push(34u8);
+    v.push(32u8); v.push(105u8); v.push(110u8); v.push(32u8); v.push(113u8); v.push(117u8); v.push(111u8); v.push(116u8);
+    v.push(101u8); v.push(100u8); v.push(45u8); v.push(102u8); v.push(105u8); v.push(101u8); v.push(108u8); v.push(100u8);
+    return v;
+}
+fn __go_encoding_csv_lit_39() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(97u8); v.push(44u8); v.push(98u8); v.push(10u8); v.push(99u8); v.push(10u8);
+    return v;
+}
+fn __go_encoding_csv_lit_40() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(99u8); v.push(115u8); v.push(118u8); v.push(58u8); v.push(32u8); v.push(105u8); v.push(110u8); v.push(118u8);
+    v.push(97u8); v.push(108u8); v.push(105u8); v.push(100u8); v.push(32u8); v.push(102u8); v.push(105u8); v.push(101u8);
+    v.push(108u8); v.push(100u8); v.push(32u8); v.push(111u8); v.push(114u8); v.push(32u8); v.push(99u8); v.push(111u8);
+    v.push(109u8); v.push(109u8); v.push(101u8); v.push(110u8); v.push(116u8); v.push(32u8); v.push(100u8); v.push(101u8);
+    v.push(108u8); v.push(105u8); v.push(109u8); v.push(105u8); v.push(116u8); v.push(101u8); v.push(114u8);
+    return v;
+}
+fn __go_encoding_csv_lit_41() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(111u8); v.push(117u8); v.push(116u8); v.push(32u8); v.push(111u8); v.push(102u8); v.push(32u8); v.push(114u8);
+    v.push(97u8); v.push(110u8); v.push(103u8); v.push(101u8); v.push(32u8); v.push(105u8); v.push(110u8); v.push(100u8);
+    v.push(101u8); v.push(120u8); v.push(32u8); v.push(112u8); v.push(97u8); v.push(115u8); v.push(115u8); v.push(101u8);
+    v.push(100u8); v.push(32u8); v.push(116u8); v.push(111u8); v.push(32u8); v.push(70u8); v.push(105u8); v.push(101u8);
+    v.push(108u8); v.push(100u8); v.push(80u8); v.push(111u8); v.push(115u8);
+    return v;
+}
+fn __go_encoding_csv_lit_42() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(98u8); v.push(97u8); v.push(114u8); v.push(101u8); v.push(32u8); v.push(34u8); v.push(32u8); v.push(105u8);
+    v.push(110u8); v.push(32u8); v.push(110u8); v.push(111u8); v.push(110u8); v.push(45u8); v.push(113u8); v.push(117u8);
+    v.push(111u8); v.push(116u8); v.push(101u8); v.push(100u8); v.push(45u8); v.push(102u8); v.push(105u8); v.push(101u8);
+    v.push(108u8); v.push(100u8);
+    return v;
+}
+fn __go_encoding_csv_lit_43() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(114u8); v.push(101u8); v.push(99u8); v.push(111u8); v.push(114u8); v.push(100u8); v.push(32u8); v.push(111u8);
+    v.push(110u8); v.push(32u8); v.push(108u8); v.push(105u8); v.push(110u8); v.push(101u8); v.push(32u8); v.push(51u8);
+    v.push(58u8); v.push(32u8); v.push(119u8); v.push(114u8); v.push(111u8); v.push(110u8); v.push(103u8); v.push(32u8);
+    v.push(110u8); v.push(117u8); v.push(109u8); v.push(98u8); v.push(101u8); v.push(114u8); v.push(32u8); v.push(111u8);
+    v.push(102u8); v.push(32u8); v.push(102u8); v.push(105u8); v.push(101u8); v.push(108u8); v.push(100u8); v.push(115u8);
+    return v;
+}
+fn __go_encoding_csv_lit_44() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(119u8); v.push(114u8); v.push(111u8); v.push(110u8); v.push(103u8); v.push(32u8); v.push(110u8); v.push(117u8);
+    v.push(109u8); v.push(98u8); v.push(101u8); v.push(114u8); v.push(32u8); v.push(111u8); v.push(102u8); v.push(32u8);
+    v.push(102u8); v.push(105u8); v.push(101u8); v.push(108u8); v.push(100u8); v.push(115u8);
+    return v;
+}
+fn __go_encoding_csv_lit_45() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(114u8); v.push(101u8); v.push(99u8); v.push(111u8); v.push(114u8); v.push(100u8); v.push(32u8); v.push(111u8);
+    v.push(110u8); v.push(32u8); v.push(108u8); v.push(105u8); v.push(110u8); v.push(101u8); v.push(32u8); v.push(50u8);
+    v.push(59u8); v.push(32u8); v.push(112u8); v.push(97u8); v.push(114u8); v.push(115u8); v.push(101u8); v.push(32u8);
+    v.push(101u8); v.push(114u8); v.push(114u8); v.push(111u8); v.push(114u8); v.push(32u8); v.push(111u8); v.push(110u8);
+    v.push(32u8); v.push(108u8); v.push(105u8); v.push(110u8); v.push(101u8); v.push(32u8); v.push(51u8); v.push(44u8);
+    v.push(32u8); v.push(99u8); v.push(111u8); v.push(108u8); v.push(117u8); v.push(109u8); v.push(110u8); v.push(32u8);
+    v.push(52u8); v.push(58u8); v.push(32u8); v.push(101u8); v.push(120u8); v.push(116u8); v.push(114u8); v.push(97u8);
+    v.push(110u8); v.push(101u8); v.push(111u8); v.push(117u8); v.push(115u8); v.push(32u8); v.push(111u8); v.push(114u8);
+    v.push(32u8); v.push(109u8); v.push(105u8); v.push(115u8); v.push(115u8); v.push(105u8); v.push(110u8); v.push(103u8);
+    v.push(32u8); v.push(34u8); v.push(32u8); v.push(105u8); v.push(110u8); v.push(32u8); v.push(113u8); v.push(117u8);
+    v.push(111u8); v.push(116u8); v.push(101u8); v.push(100u8); v.push(45u8); v.push(102u8); v.push(105u8); v.push(101u8);
+    v.push(108u8); v.push(100u8);
+    return v;
+}
+fn __go_encoding_csv_lit_46() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(101u8); v.push(120u8); v.push(116u8); v.push(114u8); v.push(97u8); v.push(110u8); v.push(101u8); v.push(111u8);
+    v.push(117u8); v.push(115u8); v.push(32u8); v.push(111u8); v.push(114u8); v.push(32u8); v.push(109u8); v.push(105u8);
+    v.push(115u8); v.push(115u8); v.push(105u8); v.push(110u8); v.push(103u8); v.push(32u8); v.push(34u8); v.push(32u8);
+    v.push(105u8); v.push(110u8); v.push(32u8); v.push(113u8); v.push(117u8); v.push(111u8); v.push(116u8); v.push(101u8);
+    v.push(100u8); v.push(45u8); v.push(102u8); v.push(105u8); v.push(101u8); v.push(108u8); v.push(100u8);
+    return v;
+}
+fn __go_encoding_csv_lit_47() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(92u8); v.push(46u8);
+    return v;
+}
+fn __go_encoding_csv_lit_48() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(34u8); v.push(92u8); v.push(46u8); v.push(34u8); v.push(10u8);
+    return v;
+}
+fn __go_encoding_csv_lit_49() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(97u8); v.push(44u8); v.push(10u8); v.push(44u8); v.push(98u8); v.push(10u8);
+    return v;
+}
+fn __go_encoding_csv_lit_50() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(97u8); v.push(32u8); v.push(98u8);
+    return v;
+}
+fn __go_encoding_csv_lit_51() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(97u8); v.push(32u8); v.push(98u8); v.push(44u8); v.push(99u8); v.push(10u8);
+    return v;
+}
+fn __go_encoding_csv_lit_52() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(32u8); v.push(97u8);
+    return v;
+}
+fn __go_encoding_csv_lit_53() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(34u8); v.push(32u8); v.push(97u8); v.push(34u8); v.push(10u8);
+    return v;
+}
+fn __go_encoding_csv_lit_54() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(97u8); v.push(13u8); v.push(98u8);
+    return v;
+}
+fn __go_encoding_csv_lit_55() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(34u8); v.push(97u8); v.push(13u8); v.push(98u8); v.push(34u8); v.push(10u8);
+    return v;
+}
+fn __go_encoding_csv_lit_56() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(34u8); v.push(97u8); v.push(98u8); v.push(34u8); v.push(13u8); v.push(10u8);
+    return v;
+}
+fn __go_encoding_csv_lit_57() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(97u8); v.push(44u8); v.push(98u8); v.push(13u8); v.push(10u8);
+    return v;
+}
+fn __go_encoding_csv_lit_58() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(97u8); v.push(10u8); v.push(98u8);
+    return v;
+}
+fn __go_encoding_csv_lit_59() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(34u8); v.push(97u8); v.push(13u8); v.push(10u8); v.push(98u8); v.push(34u8); v.push(13u8); v.push(10u8);
+    return v;
+}
+fn __go_encoding_csv_lit_60() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(99u8); v.push(10u8); v.push(100u8);
+    return v;
+}
+fn __go_encoding_csv_lit_61() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(34u8); v.push(97u8); v.push(98u8); v.push(34u8); v.push(44u8); v.push(34u8); v.push(99u8); v.push(13u8);
+    v.push(10u8); v.push(100u8); v.push(34u8); v.push(13u8); v.push(10u8);
+    return v;
+}
+fn __go_encoding_csv_lit_62() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(97u8); v.push(59u8); v.push(98u8); v.push(10u8);
+    return v;
+}
+fn __go_encoding_csv_lit_63() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(97u8); v.push(59u8); v.push(98u8);
+    return v;
+}
+fn __go_encoding_csv_lit_64() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(34u8); v.push(97u8); v.push(59u8); v.push(98u8); v.push(34u8); v.push(10u8);
+    return v;
+}
+fn __go_encoding_csv_lit_65() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(97u8); v.push(226u8); v.push(130u8); v.push(172u8); v.push(98u8); v.push(10u8);
+    return v;
+}
+fn __go_encoding_csv_lit_66() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(97u8); v.push(226u8); v.push(130u8); v.push(172u8); v.push(98u8);
+    return v;
+}
+fn __go_encoding_csv_lit_67() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(34u8); v.push(97u8); v.push(226u8); v.push(130u8); v.push(172u8); v.push(98u8); v.push(34u8); v.push(10u8);
+    return v;
+}
+fn __go_encoding_csv_lit_68() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(97u8); v.push(34u8); v.push(98u8);
+    return v;
+}
+fn __go_encoding_csv_lit_69() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(34u8); v.push(97u8); v.push(34u8); v.push(34u8); v.push(98u8); v.push(34u8); v.push(10u8);
+    return v;
+}
+fn __go_encoding_csv_lit_70() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(97u8); v.push(59u8); v.push(98u8); v.push(13u8); v.push(10u8);
+    return v;
+}
+fn __go_encoding_csv_lit_71() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(99u8); v.push(44u8); v.push(100u8);
+    return v;
+}
+fn __go_encoding_csv_lit_72() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(101u8); v.push(34u8); v.push(102u8);
+    return v;
+}
+fn __go_encoding_csv_lit_73() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(97u8); v.push(44u8); v.push(98u8); v.push(10u8); v.push(34u8); v.push(99u8); v.push(44u8); v.push(100u8);
+    v.push(34u8); v.push(44u8); v.push(34u8); v.push(101u8); v.push(34u8); v.push(34u8); v.push(102u8); v.push(34u8);
+    v.push(10u8);
+    return v;
+}
+fn __go_encoding_csv_lit_74() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(120u8); v.push(10u8); v.push(121u8);
+    return v;
+}
+fn __go_encoding_csv_lit_75() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(122u8);
+    return v;
+}
+fn __go_encoding_csv_lit_76() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(34u8); v.push(120u8); v.push(10u8); v.push(121u8); v.push(34u8); v.push(44u8); v.push(122u8); v.push(10u8);
+    return v;
+}
+fn __go_encoding_csv_lit_77() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(100u8); v.push(13u8); v.push(101u8);
+    return v;
+}
+fn __go_encoding_csv_lit_78() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(102u8); v.push(10u8); v.push(103u8);
+    return v;
+}
+fn __go_encoding_csv_lit_79() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(34u8); v.push(97u8); v.push(44u8); v.push(98u8); v.push(34u8); v.push(44u8); v.push(99u8); v.push(10u8);
+    v.push(34u8); v.push(100u8); v.push(13u8); v.push(101u8); v.push(34u8); v.push(44u8); v.push(34u8); v.push(102u8);
+    v.push(10u8); v.push(103u8); v.push(34u8); v.push(10u8);
+    return v;
+}
+fn __go_encoding_csv_lit_80() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(34u8); v.push(97u8); v.push(44u8); v.push(98u8); v.push(34u8); v.push(44u8); v.push(34u8); v.push(99u8);
+    v.push(34u8); v.push(34u8); v.push(100u8); v.push(34u8); v.push(10u8);
+    return v;
+}
+
+fn go_encoding_csv_demo_read_basic() -> GosEncodingCsvDemoResult {
+    let r1 = go_encoding_csv_new_reader(__go_encoding_csv_lit_0());
+    let ra2 = go_encoding_csv_reader_read_all(r1);
+    if __go_encoding_csv_demo_records_equal(ra2.records, __go_encoding_csv_demo_records1(__go_encoding_csv_demo_rec3(__go_encoding_csv_lit_1(), __go_encoding_csv_lit_2(), __go_encoding_csv_lit_3()))) != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    if ra2.records_valid != true != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    if ra2.err != go_errors_nil() != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let r3 = go_encoding_csv_new_reader(__go_encoding_csv_lit_4());
+    let ra4 = go_encoding_csv_reader_read_all(r3);
+    if __go_encoding_csv_demo_records_equal(ra4.records, __go_encoding_csv_demo_records1(__go_encoding_csv_demo_rec3(__go_encoding_csv_lit_1(), __go_encoding_csv_lit_2(), __go_encoding_csv_lit_3()))) != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    if ra4.records_valid != true != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    if ra4.err != go_errors_nil() != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let r5 = go_encoding_csv_new_reader(__go_encoding_csv_lit_5());
+    let ra6 = go_encoding_csv_reader_read_all(r5);
+    if __go_encoding_csv_demo_records_equal(ra6.records, __go_encoding_csv_demo_records1(__go_encoding_csv_demo_rec3(__go_encoding_csv_lit_1(), __go_encoding_csv_lit_2(), __go_encoding_csv_lit_3()))) != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    if ra6.records_valid != true != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    if ra6.err != go_errors_nil() != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let r7 = go_encoding_csv_new_reader(__go_encoding_csv_lit_6());
+    let ra8 = go_encoding_csv_reader_read_all(r7);
+    if __go_encoding_csv_demo_records_equal(ra8.records, __go_encoding_csv_demo_records1(__go_encoding_csv_demo_rec3(__go_encoding_csv_lit_7(), __go_encoding_csv_lit_8(), __go_encoding_csv_lit_9()))) != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    if ra8.records_valid != true != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    if ra8.err != go_errors_nil() != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let r9 = go_encoding_csv_new_reader(__go_encoding_csv_lit_10());
+    let ra10 = go_encoding_csv_reader_read_all(r9);
+    if __go_encoding_csv_demo_records_equal(ra10.records, __go_encoding_csv_demo_records2(__go_encoding_csv_demo_rec2(__go_encoding_csv_lit_1(), __go_encoding_csv_lit_2()), __go_encoding_csv_demo_rec2(__go_encoding_csv_lit_3(), __go_encoding_csv_lit_11()))) != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    if ra10.records_valid != true != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    if ra10.err != go_errors_nil() != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let r11 = go_encoding_csv_new_reader(__go_encoding_csv_lit_12());
+    let ra12 = go_encoding_csv_reader_read_all(r11);
+    if __go_encoding_csv_demo_records_equal(ra12.records, __go_encoding_csv_demo_records2(__go_encoding_csv_demo_rec3(__go_encoding_csv_lit_1(), __go_encoding_csv_lit_13(), __go_encoding_csv_lit_3()), __go_encoding_csv_demo_rec3(__go_encoding_csv_lit_13(), __go_encoding_csv_lit_13(), __go_encoding_csv_lit_13()))) != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    if ra12.records_valid != true != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    if ra12.err != go_errors_nil() != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let r13 = go_encoding_csv_new_reader(__go_encoding_csv_lit_14());
+    let ra14 = go_encoding_csv_reader_read_all(r13);
+    if __go_encoding_csv_demo_records_equal(ra14.records, __go_encoding_csv_demo_records1(__go_encoding_csv_demo_rec3(__go_encoding_csv_lit_1(), __go_encoding_csv_lit_2(), __go_encoding_csv_lit_13()))) != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    if ra14.records_valid != true != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    if ra14.err != go_errors_nil() != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let r15 = go_encoding_csv_new_reader(__go_encoding_csv_lit_13());
+    let ra16 = go_encoding_csv_reader_read_all(r15);
+    if ra16.records_valid != false != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    if len(ra16.records) != 0 != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    if ra16.err != go_errors_nil() != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let r17 = go_encoding_csv_new_reader(__go_encoding_csv_lit_15());
+    let ra18 = go_encoding_csv_reader_read_all(r17);
+    if ra18.records_valid != false != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    if len(ra18.records) != 0 != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    if ra18.err != go_errors_nil() != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let r19 = go_encoding_csv_new_reader(__go_encoding_csv_lit_16());
+    let ra20 = go_encoding_csv_reader_read_all(r19);
+    if __go_encoding_csv_demo_records_equal(ra20.records, __go_encoding_csv_demo_records2(__go_encoding_csv_demo_rec2(__go_encoding_csv_lit_1(), __go_encoding_csv_lit_2()), __go_encoding_csv_demo_rec2(__go_encoding_csv_lit_3(), __go_encoding_csv_lit_11()))) != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    if ra20.records_valid != true != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    if ra20.err != go_errors_nil() != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let r21 = go_encoding_csv_new_reader(__go_encoding_csv_lit_17());
+    let ra22 = go_encoding_csv_reader_read_all(r21);
+    if __go_encoding_csv_demo_records_equal(ra22.records, __go_encoding_csv_demo_records2(__go_encoding_csv_demo_rec2(__go_encoding_csv_lit_1(), __go_encoding_csv_lit_2()), __go_encoding_csv_demo_rec2(__go_encoding_csv_lit_3(), __go_encoding_csv_lit_11()))) != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    if ra22.records_valid != true != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    if ra22.err != go_errors_nil() != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let r23 = go_encoding_csv_new_reader(__go_encoding_csv_lit_18());
+    let ra24 = go_encoding_csv_reader_read_all(r23);
+    if __go_encoding_csv_demo_records_equal(ra24.records, __go_encoding_csv_demo_records1(__go_encoding_csv_demo_rec2(__go_encoding_csv_lit_1(), __go_encoding_csv_lit_2()))) != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    if ra24.records_valid != true != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    if ra24.err != go_errors_nil() != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let r25 = go_encoding_csv_new_reader(__go_encoding_csv_lit_19());
+    let ra26 = go_encoding_csv_reader_read_all(r25);
+    if __go_encoding_csv_demo_records_equal(ra26.records, __go_encoding_csv_demo_records2(__go_encoding_csv_demo_rec1(__go_encoding_csv_lit_1()), __go_encoding_csv_demo_rec1(__go_encoding_csv_lit_2()))) != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    if ra26.records_valid != true != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    if ra26.err != go_errors_nil() != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let r27 = go_encoding_csv_new_reader(__go_encoding_csv_lit_20());
+    let ra28 = go_encoding_csv_reader_read_all(r27);
+    if __go_encoding_csv_demo_records_equal(ra28.records, __go_encoding_csv_demo_records1(__go_encoding_csv_demo_rec2(__go_encoding_csv_lit_21(), __go_encoding_csv_lit_22()))) != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    if ra28.records_valid != true != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    if ra28.err != go_errors_nil() != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let r29 = go_encoding_csv_new_reader(__go_encoding_csv_lit_23());
+    let ra30 = go_encoding_csv_reader_read_all(r29);
+    if __go_encoding_csv_demo_records_equal(ra30.records, __go_encoding_csv_demo_records1(__go_encoding_csv_demo_rec2(__go_encoding_csv_lit_1(), __go_encoding_csv_lit_2()))) != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    if ra30.records_valid != true != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    if ra30.err != go_errors_nil() != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    return GosEncodingCsvDemoResult { n: 45 };
+}
+
+fn go_encoding_csv_demo_read_opts() -> GosEncodingCsvDemoResult {
+    let r1 = go_encoding_csv_new_reader_opts(__go_encoding_csv_lit_24(), 44, 35, 0, false, false, false, false);
+    let rr2 = go_encoding_csv_reader_read(r1);
+    let r3 = rr2.r;
+    if __go_encoding_csv_demo_record_equal(rr2.record, __go_encoding_csv_demo_rec2(__go_encoding_csv_lit_1(), __go_encoding_csv_lit_2())) != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    if rr2.err != go_errors_nil() != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    if go_encoding_csv_reader_input_offset(&r3) != 8 != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let fp4 = go_encoding_csv_reader_field_pos(&r3, 0);
+    if fp4.line != 2 || fp4.column != 1 != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let fp5 = go_encoding_csv_reader_field_pos(&r3, 1);
+    if fp5.line != 2 || fp5.column != 3 != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let rr6 = go_encoding_csv_reader_read(r3);
+    let r7 = rr6.r;
+    if __go_encoding_csv_demo_record_equal(rr6.record, __go_encoding_csv_demo_rec2(__go_encoding_csv_lit_3(), __go_encoding_csv_lit_11())) != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    if rr6.err != go_errors_nil() != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    if go_encoding_csv_reader_input_offset(&r7) != 16 != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let fp8 = go_encoding_csv_reader_field_pos(&r7, 0);
+    if fp8.line != 4 || fp8.column != 1 != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let fp9 = go_encoding_csv_reader_field_pos(&r7, 1);
+    if fp9.line != 4 || fp9.column != 3 != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let rr10 = go_encoding_csv_reader_read(r7);
+    let r11 = rr10.r;
+    if rr10.record_valid != false != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    if rr10.err == go_errors_nil() {
+        return __go_encoding_csv_demo_fail();
+    };
+    if go_errors_target_id(rr10.err) != 900010 != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let r12 = go_encoding_csv_new_reader_opts(__go_encoding_csv_lit_25(), 59, 0, 0, false, false, false, false);
+    let ra13 = go_encoding_csv_reader_read_all(r12);
+    if __go_encoding_csv_demo_records_equal(ra13.records, __go_encoding_csv_demo_records1(__go_encoding_csv_demo_rec3(__go_encoding_csv_lit_1(), __go_encoding_csv_lit_2(), __go_encoding_csv_lit_3()))) != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    if ra13.records_valid != true != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    if ra13.err != go_errors_nil() != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let r14 = go_encoding_csv_new_reader_opts(__go_encoding_csv_lit_26(), 44, 0, 0, false, true, false, false);
+    let ra15 = go_encoding_csv_reader_read_all(r14);
+    if __go_encoding_csv_demo_records_equal(ra15.records, __go_encoding_csv_demo_records1(__go_encoding_csv_demo_rec2(__go_encoding_csv_lit_1(), __go_encoding_csv_lit_27()))) != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    if ra15.records_valid != true != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    if ra15.err != go_errors_nil() != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let r16 = go_encoding_csv_new_reader_opts(__go_encoding_csv_lit_28(), 44, 0, 0, true, false, false, false);
+    let ra17 = go_encoding_csv_reader_read_all(r16);
+    if __go_encoding_csv_demo_records_equal(ra17.records, __go_encoding_csv_demo_records1(__go_encoding_csv_demo_rec1(__go_encoding_csv_lit_29()))) != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    if ra17.records_valid != true != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    if ra17.err != go_errors_nil() != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let r18 = go_encoding_csv_new_reader_opts(__go_encoding_csv_lit_30(), 44, 0, 0, false, false, true, false);
+    let rr19 = go_encoding_csv_reader_read(r18);
+    let r20 = rr19.r;
+    if __go_encoding_csv_demo_record_equal(rr19.record, __go_encoding_csv_demo_rec2(__go_encoding_csv_lit_1(), __go_encoding_csv_lit_2())) != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    if rr19.err != go_errors_nil() != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let rr21 = go_encoding_csv_reader_read(r20);
+    let r22 = rr21.r;
+    if __go_encoding_csv_demo_record_equal(rr21.record, __go_encoding_csv_demo_rec2(__go_encoding_csv_lit_3(), __go_encoding_csv_lit_11())) != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    if rr21.err != go_errors_nil() != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let rr23 = go_encoding_csv_reader_read(r22);
+    let r24 = rr23.r;
+    if rr23.record_valid != false != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    if rr23.err == go_errors_nil() {
+        return __go_encoding_csv_demo_fail();
+    };
+    if go_errors_target_id(rr23.err) != 900010 != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let r25 = go_encoding_csv_new_reader_opts(__go_encoding_csv_lit_30(), 44, 0, 2, false, false, false, false);
+    let ra26 = go_encoding_csv_reader_read_all(r25);
+    if __go_encoding_csv_demo_records_equal(ra26.records, __go_encoding_csv_demo_records2(__go_encoding_csv_demo_rec2(__go_encoding_csv_lit_1(), __go_encoding_csv_lit_2()), __go_encoding_csv_demo_rec2(__go_encoding_csv_lit_3(), __go_encoding_csv_lit_11()))) != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    if ra26.records_valid != true != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    if ra26.err != go_errors_nil() != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    return GosEncodingCsvDemoResult { n: 32 };
+}
+
+fn go_encoding_csv_demo_read_errors() -> GosEncodingCsvDemoResult {
+    let r1 = go_encoding_csv_new_reader(__go_encoding_csv_lit_31());
+    let rr2 = go_encoding_csv_reader_read(r1);
+    if rr2.record_valid != false != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    if go_bytes_equal(go_errors_error_string(rr2.err), __go_encoding_csv_lit_32()) != true != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let r3 = go_encoding_csv_new_reader(__go_encoding_csv_lit_33());
+    let rr4 = go_encoding_csv_reader_read(r3);
+    if rr4.record_valid != false != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    if go_bytes_equal(go_errors_error_string(rr4.err), __go_encoding_csv_lit_34()) != true != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let r5 = go_encoding_csv_new_reader(__go_encoding_csv_lit_35());
+    let rr6 = go_encoding_csv_reader_read(r5);
+    if rr6.record_valid != false != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    if go_bytes_equal(go_errors_error_string(rr6.err), __go_encoding_csv_lit_36()) != true != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let r7 = go_encoding_csv_new_reader(__go_encoding_csv_lit_37());
+    let rr8 = go_encoding_csv_reader_read(r7);
+    if rr8.record_valid != false != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    if go_bytes_equal(go_errors_error_string(rr8.err), __go_encoding_csv_lit_38()) != true != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let r9 = go_encoding_csv_new_reader_opts(__go_encoding_csv_lit_39(), 44, 0, 2, false, false, false, false);
+    let rr10 = go_encoding_csv_reader_read(r9);
+    let r11 = rr10.r;
+    if __go_encoding_csv_demo_record_equal(rr10.record, __go_encoding_csv_demo_rec2(__go_encoding_csv_lit_1(), __go_encoding_csv_lit_2())) != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    if rr10.err != go_errors_nil() != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let rr12 = go_encoding_csv_reader_read(r11);
+    let r13 = rr12.r;
+    if __go_encoding_csv_demo_record_equal(rr12.record, __go_encoding_csv_demo_rec1(__go_encoding_csv_lit_3())) != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    if rr12.err != go_errors_nil() != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let rr14 = go_encoding_csv_reader_read(r13);
+    let r15 = rr14.r;
+    if rr14.record_valid != false != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    if rr14.err == go_errors_nil() {
+        return __go_encoding_csv_demo_fail();
+    };
+    if go_errors_target_id(rr14.err) != 900010 != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let r16 = go_encoding_csv_new_reader_opts(__go_encoding_csv_lit_23(), 10, 0, 0, false, false, false, false);
+    let rr17 = go_encoding_csv_reader_read(r16);
+    if rr17.record_valid != false != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    if go_bytes_equal(go_errors_error_string(rr17.err), __go_encoding_csv_lit_40()) != true != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let r18 = go_encoding_csv_new_reader_opts(__go_encoding_csv_lit_23(), 44, 34, 0, false, false, false, false);
+    let rr19 = go_encoding_csv_reader_read(r18);
+    if rr19.record_valid != false != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    if go_bytes_equal(go_errors_error_string(rr19.err), __go_encoding_csv_lit_40()) != true != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let r20 = go_encoding_csv_new_reader(__go_encoding_csv_lit_23());
+    let rr21 = go_encoding_csv_reader_read(r20);
+    let r23 = rr21.r;
+    let fp22 = go_encoding_csv_reader_field_pos(&r23, 2);
+    if fp22.line != 0 != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    if fp22.column != 0 != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    if go_bytes_equal(go_errors_error_string(fp22.err), __go_encoding_csv_lit_41()) != true != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let r24 = go_encoding_csv_new_reader(__go_encoding_csv_lit_23());
+    let rr25 = go_encoding_csv_reader_read(r24);
+    let r27 = rr25.r;
+    let fp26 = go_encoding_csv_reader_field_pos(&r27, -1);
+    if fp26.line != 0 != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    if fp26.column != 0 != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    if go_bytes_equal(go_errors_error_string(fp26.err), __go_encoding_csv_lit_41()) != true != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let pe28 = go_encoding_csv_parse_error_new(1, 1, 2, go_encoding_csv_err_bare_quote());
+    let pm29 = go_encoding_csv_parse_error_error(&pe28);
+    if go_bytes_equal(pm29, __go_encoding_csv_lit_32()) != true != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let uw30 = go_encoding_csv_parse_error_unwrap(&pe28);
+    if go_bytes_equal(go_errors_error_string(uw30), __go_encoding_csv_lit_42()) != true != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let pe31 = go_encoding_csv_parse_error_new(1, 3, 5, go_encoding_csv_err_field_count());
+    let pm32 = go_encoding_csv_parse_error_error(&pe31);
+    if go_bytes_equal(pm32, __go_encoding_csv_lit_43()) != true != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let uw33 = go_encoding_csv_parse_error_unwrap(&pe31);
+    if go_bytes_equal(go_errors_error_string(uw33), __go_encoding_csv_lit_44()) != true != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let pe34 = go_encoding_csv_parse_error_new(2, 3, 4, go_encoding_csv_err_extraneous_quote());
+    let pm35 = go_encoding_csv_parse_error_error(&pe34);
+    if go_bytes_equal(pm35, __go_encoding_csv_lit_45()) != true != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let uw36 = go_encoding_csv_parse_error_unwrap(&pe34);
+    if go_bytes_equal(go_errors_error_string(uw36), __go_encoding_csv_lit_46()) != true != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    return GosEncodingCsvDemoResult { n: 31 };
+}
+
+fn go_encoding_csv_demo_write_basic() -> GosEncodingCsvDemoResult {
+    let w1 = go_encoding_csv_new_writer();
+    let wr2 = go_encoding_csv_writer_write(w1, __go_encoding_csv_demo_rec3(__go_encoding_csv_lit_1(), __go_encoding_csv_lit_2(), __go_encoding_csv_lit_3()));
+    if wr2.err != go_errors_nil() != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let w3 = wr2.w;
+    if go_bytes_equal(go_encoding_csv_writer_bytes(&w3), __go_encoding_csv_lit_0()) != true != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let w4 = go_encoding_csv_new_writer();
+    let wr5 = go_encoding_csv_writer_write(w4, __go_encoding_csv_demo_rec3(__go_encoding_csv_lit_7(), __go_encoding_csv_lit_8(), __go_encoding_csv_lit_9()));
+    if wr5.err != go_errors_nil() != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let w6 = wr5.w;
+    if go_bytes_equal(go_encoding_csv_writer_bytes(&w6), __go_encoding_csv_lit_6()) != true != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let w7 = go_encoding_csv_new_writer();
+    let wr8 = go_encoding_csv_writer_write(w7, __go_encoding_csv_demo_rec1(__go_encoding_csv_lit_47()));
+    if wr8.err != go_errors_nil() != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let w9 = wr8.w;
+    if go_bytes_equal(go_encoding_csv_writer_bytes(&w9), __go_encoding_csv_lit_48()) != true != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let w10 = go_encoding_csv_new_writer();
+    let wr11 = go_encoding_csv_writer_write(w10, __go_encoding_csv_demo_rec1(__go_encoding_csv_lit_13()));
+    if wr11.err != go_errors_nil() != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let w12 = wr11.w;
+    if go_bytes_equal(go_encoding_csv_writer_bytes(&w12), __go_encoding_csv_lit_15()) != true != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let w13 = go_encoding_csv_new_writer();
+    let wr14 = go_encoding_csv_writer_write(w13, __go_encoding_csv_demo_rec2(__go_encoding_csv_lit_1(), __go_encoding_csv_lit_13()));
+    if wr14.err != go_errors_nil() != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let w15 = wr14.w;
+    let wr16 = go_encoding_csv_writer_write(w15, __go_encoding_csv_demo_rec2(__go_encoding_csv_lit_13(), __go_encoding_csv_lit_2()));
+    if wr16.err != go_errors_nil() != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let w17 = wr16.w;
+    if go_bytes_equal(go_encoding_csv_writer_bytes(&w17), __go_encoding_csv_lit_49()) != true != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let w18 = go_encoding_csv_new_writer();
+    let wr19 = go_encoding_csv_writer_write(w18, __go_encoding_csv_demo_rec2(__go_encoding_csv_lit_50(), __go_encoding_csv_lit_3()));
+    if wr19.err != go_errors_nil() != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let w20 = wr19.w;
+    if go_bytes_equal(go_encoding_csv_writer_bytes(&w20), __go_encoding_csv_lit_51()) != true != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let w21 = go_encoding_csv_new_writer();
+    let wr22 = go_encoding_csv_writer_write(w21, __go_encoding_csv_demo_rec1(__go_encoding_csv_lit_52()));
+    if wr22.err != go_errors_nil() != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let w23 = wr22.w;
+    if go_bytes_equal(go_encoding_csv_writer_bytes(&w23), __go_encoding_csv_lit_53()) != true != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let w24 = go_encoding_csv_new_writer();
+    let wr25 = go_encoding_csv_writer_write(w24, __go_encoding_csv_demo_rec1(__go_encoding_csv_lit_54()));
+    if wr25.err != go_errors_nil() != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let w26 = wr25.w;
+    if go_bytes_equal(go_encoding_csv_writer_bytes(&w26), __go_encoding_csv_lit_55()) != true != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let w27 = go_encoding_csv_new_writer_opts(44, true);
+    let wr28 = go_encoding_csv_writer_write(w27, __go_encoding_csv_demo_rec1(__go_encoding_csv_lit_54()));
+    if wr28.err != go_errors_nil() != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let w29 = wr28.w;
+    if go_bytes_equal(go_encoding_csv_writer_bytes(&w29), __go_encoding_csv_lit_56()) != true != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let w30 = go_encoding_csv_new_writer_opts(44, true);
+    let wr31 = go_encoding_csv_writer_write(w30, __go_encoding_csv_demo_rec2(__go_encoding_csv_lit_1(), __go_encoding_csv_lit_2()));
+    if wr31.err != go_errors_nil() != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let w32 = wr31.w;
+    if go_bytes_equal(go_encoding_csv_writer_bytes(&w32), __go_encoding_csv_lit_57()) != true != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let w33 = go_encoding_csv_new_writer_opts(44, true);
+    let wr34 = go_encoding_csv_writer_write(w33, __go_encoding_csv_demo_rec1(__go_encoding_csv_lit_58()));
+    if wr34.err != go_errors_nil() != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let w35 = wr34.w;
+    if go_bytes_equal(go_encoding_csv_writer_bytes(&w35), __go_encoding_csv_lit_59()) != true != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let w36 = go_encoding_csv_new_writer_opts(44, true);
+    let wr37 = go_encoding_csv_writer_write(w36, __go_encoding_csv_demo_rec2(__go_encoding_csv_lit_54(), __go_encoding_csv_lit_60()));
+    if wr37.err != go_errors_nil() != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let w38 = wr37.w;
+    if go_bytes_equal(go_encoding_csv_writer_bytes(&w38), __go_encoding_csv_lit_61()) != true != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    return GosEncodingCsvDemoResult { n: 25 };
+}
+
+fn go_encoding_csv_demo_write_opts() -> GosEncodingCsvDemoResult {
+    let w1 = go_encoding_csv_new_writer_opts(59, false);
+    let wr2 = go_encoding_csv_writer_write(w1, __go_encoding_csv_demo_rec2(__go_encoding_csv_lit_1(), __go_encoding_csv_lit_2()));
+    if wr2.err != go_errors_nil() != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let w3 = wr2.w;
+    if go_bytes_equal(go_encoding_csv_writer_bytes(&w3), __go_encoding_csv_lit_62()) != true != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let w4 = go_encoding_csv_new_writer_opts(59, false);
+    let wr5 = go_encoding_csv_writer_write(w4, __go_encoding_csv_demo_rec1(__go_encoding_csv_lit_63()));
+    if wr5.err != go_errors_nil() != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let w6 = wr5.w;
+    if go_bytes_equal(go_encoding_csv_writer_bytes(&w6), __go_encoding_csv_lit_64()) != true != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let w7 = go_encoding_csv_new_writer_opts(8364, false);
+    let wr8 = go_encoding_csv_writer_write(w7, __go_encoding_csv_demo_rec2(__go_encoding_csv_lit_1(), __go_encoding_csv_lit_2()));
+    if wr8.err != go_errors_nil() != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let w9 = wr8.w;
+    if go_bytes_equal(go_encoding_csv_writer_bytes(&w9), __go_encoding_csv_lit_65()) != true != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let w10 = go_encoding_csv_new_writer_opts(8364, false);
+    let wr11 = go_encoding_csv_writer_write(w10, __go_encoding_csv_demo_rec1(__go_encoding_csv_lit_66()));
+    if wr11.err != go_errors_nil() != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let w12 = wr11.w;
+    if go_bytes_equal(go_encoding_csv_writer_bytes(&w12), __go_encoding_csv_lit_67()) != true != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let w13 = go_encoding_csv_new_writer_opts(8364, false);
+    let wr14 = go_encoding_csv_writer_write(w13, __go_encoding_csv_demo_rec1(__go_encoding_csv_lit_68()));
+    if wr14.err != go_errors_nil() != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let w15 = wr14.w;
+    if go_bytes_equal(go_encoding_csv_writer_bytes(&w15), __go_encoding_csv_lit_69()) != true != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let w16 = go_encoding_csv_new_writer();
+    let wr17 = go_encoding_csv_writer_write_all(w16, __go_encoding_csv_demo_records2(__go_encoding_csv_demo_rec2(__go_encoding_csv_lit_1(), __go_encoding_csv_lit_2()), __go_encoding_csv_demo_rec2(__go_encoding_csv_lit_3(), __go_encoding_csv_lit_11())));
+    if wr17.err != go_errors_nil() != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let w18 = wr17.w;
+    if go_bytes_equal(go_encoding_csv_writer_bytes(&w18), __go_encoding_csv_lit_30()) != true != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let w19 = go_encoding_csv_new_writer();
+    let wr20 = go_encoding_csv_writer_write_all(w19, __go_encoding_csv_demo_records_empty());
+    if wr20.err != go_errors_nil() != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let w21 = wr20.w;
+    if go_bytes_equal(go_encoding_csv_writer_bytes(&w21), __go_encoding_csv_lit_13()) != true != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let w22 = go_encoding_csv_new_writer_opts(10, false);
+    let wr23 = go_encoding_csv_writer_write(w22, __go_encoding_csv_demo_rec1(__go_encoding_csv_lit_1()));
+    if go_bytes_equal(go_errors_error_string(wr23.err), __go_encoding_csv_lit_40()) != true != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let w24 = wr23.w;
+    if go_bytes_equal(go_encoding_csv_writer_bytes(&w24), __go_encoding_csv_lit_13()) != true != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let w25 = go_encoding_csv_new_writer();
+    let wr26 = go_encoding_csv_writer_write(w25, __go_encoding_csv_demo_rec2(__go_encoding_csv_lit_1(), __go_encoding_csv_lit_2()));
+    if wr26.err != go_errors_nil() != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let w27 = wr26.w;
+    let w28 = go_encoding_csv_writer_flush(w27);
+    if go_encoding_csv_writer_error(&w28) != go_errors_nil() != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    if go_bytes_equal(go_encoding_csv_writer_bytes(&w28), __go_encoding_csv_lit_23()) != true != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let w29 = go_encoding_csv_new_writer_opts(59, true);
+    let wr30 = go_encoding_csv_writer_write(w29, __go_encoding_csv_demo_rec2(__go_encoding_csv_lit_1(), __go_encoding_csv_lit_2()));
+    if wr30.err != go_errors_nil() != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let w31 = wr30.w;
+    if go_bytes_equal(go_encoding_csv_writer_bytes(&w31), __go_encoding_csv_lit_70()) != true != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    return GosEncodingCsvDemoResult { n: 21 };
+}
+
+fn go_encoding_csv_demo_roundtrip() -> GosEncodingCsvDemoResult {
+    let w1 = go_encoding_csv_new_writer();
+    let wr2 = go_encoding_csv_writer_write_all(w1, __go_encoding_csv_demo_records2(__go_encoding_csv_demo_rec2(__go_encoding_csv_lit_1(), __go_encoding_csv_lit_2()), __go_encoding_csv_demo_rec2(__go_encoding_csv_lit_71(), __go_encoding_csv_lit_72())));
+    if wr2.err != go_errors_nil() != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let w3 = wr2.w;
+    if go_bytes_equal(go_encoding_csv_writer_bytes(&w3), __go_encoding_csv_lit_73()) != true != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let r4 = go_encoding_csv_new_reader(go_encoding_csv_writer_bytes(&w3));
+    let ra5 = go_encoding_csv_reader_read_all(r4);
+    if __go_encoding_csv_demo_records_equal(ra5.records, __go_encoding_csv_demo_records2(__go_encoding_csv_demo_rec2(__go_encoding_csv_lit_1(), __go_encoding_csv_lit_2()), __go_encoding_csv_demo_rec2(__go_encoding_csv_lit_71(), __go_encoding_csv_lit_72()))) != true != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    if ra5.err != go_errors_nil() != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    if ra5.records_valid != true != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let w6 = go_encoding_csv_new_writer();
+    let wr7 = go_encoding_csv_writer_write_all(w6, __go_encoding_csv_demo_records1(__go_encoding_csv_demo_rec2(__go_encoding_csv_lit_74(), __go_encoding_csv_lit_75())));
+    if wr7.err != go_errors_nil() != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let w8 = wr7.w;
+    if go_bytes_equal(go_encoding_csv_writer_bytes(&w8), __go_encoding_csv_lit_76()) != true != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let r9 = go_encoding_csv_new_reader(go_encoding_csv_writer_bytes(&w8));
+    let ra10 = go_encoding_csv_reader_read_all(r9);
+    if __go_encoding_csv_demo_records_equal(ra10.records, __go_encoding_csv_demo_records1(__go_encoding_csv_demo_rec2(__go_encoding_csv_lit_74(), __go_encoding_csv_lit_75()))) != true != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    if ra10.err != go_errors_nil() != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    if ra10.records_valid != true != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let w11 = go_encoding_csv_new_writer();
+    let wr12 = go_encoding_csv_writer_write_all(w11, __go_encoding_csv_demo_records1(__go_encoding_csv_demo_rec1(__go_encoding_csv_lit_13())));
+    if wr12.err != go_errors_nil() != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let w13 = wr12.w;
+    if go_bytes_equal(go_encoding_csv_writer_bytes(&w13), __go_encoding_csv_lit_15()) != true != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let r14 = go_encoding_csv_new_reader(go_encoding_csv_writer_bytes(&w13));
+    let ra15 = go_encoding_csv_reader_read_all(r14);
+    if __go_encoding_csv_demo_records_equal(ra15.records, __go_encoding_csv_demo_records1(__go_encoding_csv_demo_rec1(__go_encoding_csv_lit_13()))) != true != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    if ra15.err != go_errors_nil() != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    if ra15.records_valid != true != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let w16 = go_encoding_csv_new_writer();
+    let wr17 = go_encoding_csv_writer_write_all(w16, __go_encoding_csv_demo_records2(__go_encoding_csv_demo_rec2(__go_encoding_csv_lit_7(), __go_encoding_csv_lit_3()), __go_encoding_csv_demo_rec2(__go_encoding_csv_lit_77(), __go_encoding_csv_lit_78())));
+    if wr17.err != go_errors_nil() != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let w18 = wr17.w;
+    if go_bytes_equal(go_encoding_csv_writer_bytes(&w18), __go_encoding_csv_lit_79()) != true != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let r19 = go_encoding_csv_new_reader(go_encoding_csv_writer_bytes(&w18));
+    let ra20 = go_encoding_csv_reader_read_all(r19);
+    if __go_encoding_csv_demo_records_equal(ra20.records, __go_encoding_csv_demo_records2(__go_encoding_csv_demo_rec2(__go_encoding_csv_lit_7(), __go_encoding_csv_lit_3()), __go_encoding_csv_demo_rec2(__go_encoding_csv_lit_77(), __go_encoding_csv_lit_78()))) != true != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    if ra20.err != go_errors_nil() != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    if ra20.records_valid != true != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let r21 = go_encoding_csv_new_reader(__go_encoding_csv_lit_80());
+    let ra22 = go_encoding_csv_reader_read_all(r21);
+    if __go_encoding_csv_demo_records_equal(ra22.records, __go_encoding_csv_demo_records1(__go_encoding_csv_demo_rec2(__go_encoding_csv_lit_7(), __go_encoding_csv_lit_8()))) != true != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    if ra22.err != go_errors_nil() != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let recs23 = ra22.records;
+    let w24 = go_encoding_csv_new_writer();
+    let wr25 = go_encoding_csv_writer_write_all(w24, recs23);
+    if wr25.err != go_errors_nil() != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let w26 = wr25.w;
+    if go_bytes_equal(go_encoding_csv_writer_bytes(&w26), __go_encoding_csv_lit_80()) != true != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let r27 = go_encoding_csv_new_reader(go_encoding_csv_writer_bytes(&w26));
+    let ra28 = go_encoding_csv_reader_read_all(r27);
+    if __go_encoding_csv_demo_records_equal(ra28.records, __go_encoding_csv_demo_records1(__go_encoding_csv_demo_rec2(__go_encoding_csv_lit_7(), __go_encoding_csv_lit_8()))) != true != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    if ra28.err != go_errors_nil() != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let r29 = go_encoding_csv_new_reader(__go_encoding_csv_lit_10());
+    let ra30 = go_encoding_csv_reader_read_all(r29);
+    if __go_encoding_csv_demo_records_equal(ra30.records, __go_encoding_csv_demo_records2(__go_encoding_csv_demo_rec2(__go_encoding_csv_lit_1(), __go_encoding_csv_lit_2()), __go_encoding_csv_demo_rec2(__go_encoding_csv_lit_3(), __go_encoding_csv_lit_11()))) != true != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    if ra30.err != go_errors_nil() != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let recs31 = ra30.records;
+    let w32 = go_encoding_csv_new_writer();
+    let wr33 = go_encoding_csv_writer_write_all(w32, recs31);
+    if wr33.err != go_errors_nil() != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let w34 = wr33.w;
+    if go_bytes_equal(go_encoding_csv_writer_bytes(&w34), __go_encoding_csv_lit_30()) != true != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    let r35 = go_encoding_csv_new_reader(go_encoding_csv_writer_bytes(&w34));
+    let ra36 = go_encoding_csv_reader_read_all(r35);
+    if __go_encoding_csv_demo_records_equal(ra36.records, __go_encoding_csv_demo_records2(__go_encoding_csv_demo_rec2(__go_encoding_csv_lit_1(), __go_encoding_csv_lit_2()), __go_encoding_csv_demo_rec2(__go_encoding_csv_lit_3(), __go_encoding_csv_lit_11()))) != true != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    if ra36.err != go_errors_nil() != true {
+        return __go_encoding_csv_demo_fail();
+    };
+    return GosEncodingCsvDemoResult { n: 32 };
+}
