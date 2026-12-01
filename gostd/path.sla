@@ -182,7 +182,7 @@ fn go_path_base(path: Vec<u8>) -> Vec<u8> {
     }
     // LastIndexByte: rescan from the end.
     let last = 0 - 1;
-    let j = len(p) - 1;
+    let j = len(p) as i64 - 1;
     while j >= 0 {
         if p[j] == 47u8 { last = j; break; };
         j = j - 1;
@@ -206,7 +206,7 @@ fn go_path_dir(path: Vec<u8>) -> Vec<u8> {
 
 // path.Ext
 fn go_path_ext(path: Vec<u8>) -> Vec<u8> {
-    let i = len(path) - 1;
+    let i = len(path) as i64 - 1;
     while i >= 0 {
         if path[i] == 47u8 { break; };
         if path[i] == 46u8 {
@@ -254,7 +254,7 @@ fn go_path_join(elems: Vec<Vec<u8>>) -> Vec<u8> {
 // path.Split
 fn go_path_split(path: Vec<u8>) -> GoPathSplit {
     let i = 0 - 1;
-    let j = len(path) - 1;
+    let j = len(path) as i64 - 1;
     while j >= 0 {
         if path[j] == 47u8 { i = j; break; };
         j = j - 1;

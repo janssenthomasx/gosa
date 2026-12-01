@@ -323,7 +323,7 @@ fn go_bytes_join(elems: Vec<Vec<u8>>, sep: Vec<u8>) -> Vec<u8> {
 fn go_bytes_last_index(s: Vec<u8>, sep: Vec<u8>) -> i64 {
     if len(sep) == 0 { return len(s); };
     if len(sep) > len(s) { return 0 - 1; };
-    let i = len(s) - len(sep);
+    let i = len(s) as i64 - len(sep) as i64;
     while i >= 0 {
         if __go_b_match_at(s, i, sep) { return i; };
         i = i - 1;
@@ -356,7 +356,7 @@ fn go_bytes_last_index_any(s: Vec<u8>, chars: Vec<u8>) -> i64 {
 
 // bytes.LastIndexByte(b, c) int
 fn go_bytes_last_index_byte(b: Vec<u8>, c: u8) -> i64 {
-    let i = len(b) - 1;
+    let i = len(b) as i64 - 1;
     while i >= 0 {
         if b[i] == c { return i; };
         i = i - 1;
@@ -1148,7 +1148,7 @@ fn go_bytes_new_reader(b: Vec<u8>) -> GosBytesReader {
 }
 
 fn go_bytes_reader_len(r: &GosBytesReader) -> i64 {
-    let n = len(r.b) - r.i;
+    let n = len(r.b) as i64 - r.i;
     if n < 0 { return 0; };
     return n;
 }

@@ -1055,7 +1055,7 @@ fn __go_bzip2_new_huffman_tree(lengths: &Vec<u64>) -> GosBzip2HuffmanTreeResult 
     let code = (0 as u64);
     let length = (32 as u64);
     let codes: Vec<GosBzip2HuffmanCode> = Vec::new();
-    let j = len(pairs) - 1;
+    let j = len(pairs) as i64 - 1;
     while j >= 0 {
         let p = pairs[j];
         if length > p.length {

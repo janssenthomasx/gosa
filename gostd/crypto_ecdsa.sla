@@ -781,7 +781,7 @@ fn __go_ecdsa_curve_generator(curve: i64) -> GosEcdhPoint {
 // is never called -- callers branch on excess > 0).
 fn __go_ecdsa_shift_bytes_right(bs: &Vec<u8>, shift: i64) -> Vec<u8> {
     let out = __go_dsa_clone_u8(bs);
-    let i = len(out) - 1;
+    let i = len(out) as i64 - 1;
     while i >= 0 {
         let lo = (out[i] as u64) >> (shift as u64);
         let hi = 0u64;

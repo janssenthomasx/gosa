@@ -146,7 +146,7 @@ fn __go_heap_down<T>(v: &Vec<T>, i0: i64, n: i64, less: fn(&T, &T) -> bool) -> b
 // Go heap.Init: heapify in O(n). Idempotent with respect to the
 // heap invariants.
 fn go_heap_init<T>(v: &Vec<T>, less: fn(&T, &T) -> bool) -> void {
-    let n = len(v);
+    let n = len(v) as i64;
     let i = n / 2 - 1;
     while i >= 0 {
         __go_heap_down(v, i, n, less);

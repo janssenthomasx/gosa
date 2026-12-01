@@ -644,7 +644,7 @@ fn __go_cipher_ctr_refill(x: &GosCipherStream) -> void {
 // refill loop): from the last byte up, stop at the first byte
 // that does not wrap to zero.
 fn __go_cipher_ctr_inc(x: &GosCipherStream) -> void {
-    let i = len(x.ctr) - 1;
+    let i = len(x.ctr) as i64 - 1;
     while i >= 0 {
         let b = (x.ctr[i] as i64) + 1;
         x.ctr[i] = (b & 0xff) as u8;

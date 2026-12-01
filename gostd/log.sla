@@ -288,7 +288,7 @@ fn __go_log_itoa_fixed(dst: Vec<u8>, v: i64, wid: i64) -> void {
         rev.push((48 + (n % 10)) as u8);
         n = n / 10;
     }
-    let ndigits = len(rev);
+    let ndigits = len(rev) as i64;
     let pad = wid - ndigits;
     while pad > 0 {
         dst.push(48u8);
@@ -309,7 +309,7 @@ fn __go_log_itoa_fixed(dst: Vec<u8>, v: i64, wid: i64) -> void {
 // malformed tail degrades to the digits that parse
 // rather than inventing a line number.
 fn __go_log_parse_caller(s: Vec<u8>) -> (Vec<u8>, i64) {
-    let n = len(s);
+    let n = len(s) as i64;
     let i = n - 1;
     while i >= 0 {
         if s[i] == 58u8 {

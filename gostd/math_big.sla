@@ -593,7 +593,7 @@ fn __go_math_big_nat_cmp(a: &Vec<u64>, b: &Vec<u64>) -> i64 {
         };
         return -1;
     };
-    let i = len(a) - 1;
+    let i = len(a) as i64 - 1;
     while i >= 0 {
         if a[i] != b[i] {
             if a[i] > b[i] {
@@ -1006,7 +1006,7 @@ fn __go_math_big_nat_div_w(a: &Vec<u64>, y: u64) -> GosMathBigNatDivW {
         i = i + 1;
     }
     let r = 0u64;
-    let ii = len(a) - 1;
+    let ii = len(a) as i64 - 1;
     while ii >= 0 {
         let cur = (r << 32) | a[ii];
         q[ii] = cur / y32;
@@ -1051,9 +1051,10 @@ fn __go_math_big_nat_divmod(a: &Vec<u64>, b: &Vec<u64>) -> GosMathBigNatDivmod {
         qi = qi + 1;
     }
     let vtop = vn[n - 1];
-    let j = m;
+    let j = m as i64;
     while j >= 0 {
-        let num = (un[j + n] << 32) | un[j + n - 1];
+        let jj = j as usize;
+        let num = (un[jj + n] << 32) | un[jj + n - 1];
         let qhat = num / vtop;
         let rhat = num % vtop;
         if qhat >= 4294967296u64 {
@@ -1065,7 +1066,7 @@ fn __go_math_big_nat_divmod(a: &Vec<u64>, b: &Vec<u64>) -> GosMathBigNatDivmod {
             if rhat >= 4294967296u64 {
                 adj = false;
             } else {
-                if qhat * vn[n - 2] > 4294967296u64 * rhat + un[j + n - 2] {
+                if qhat * vn[n - 2] > 4294967296u64 * rhat + un[jj + n - 2] {
                     qhat = qhat - 1u64;
                     rhat = rhat + vtop;
                 } else {
@@ -1077,38 +1078,38 @@ fn __go_math_big_nat_divmod(a: &Vec<u64>, b: &Vec<u64>) -> GosMathBigNatDivmod {
         let borrow = 0i64;
         let wi = 0;
         while wi < len(w) {
-            let d = (un[j + wi] as i64) - (w[wi] as i64) - borrow;
+            let d = (un[jj + wi] as i64) - (w[wi] as i64) - borrow;
             if d < 0 {
-                un[j + wi] = (d + 4294967296i64) as u64;
+                un[jj + wi] = (d + 4294967296i64) as u64;
                 borrow = 1;
             } else {
-                un[j + wi] = d as u64;
+                un[jj + wi] = d as u64;
                 borrow = 0;
             };
             wi = wi + 1;
         }
         if len(w) <= n {
-            let d = (un[j + n] as i64) - borrow;
+            let d = (un[jj + n] as i64) - borrow;
             if d < 0 {
-                un[j + n] = (d + 4294967296i64) as u64;
+                un[jj + n] = (d + 4294967296i64) as u64;
                 borrow = 1;
             } else {
-                un[j + n] = d as u64;
+                un[jj + n] = d as u64;
                 borrow = 0;
             };
         };
-        q[j] = qhat;
+        q[jj] = qhat;
         if borrow != 0 {
-            q[j] = (q[j] - 1u64) & 0xffffffffu64;
+            q[jj] = (q[jj] - 1u64) & 0xffffffffu64;
             let carry = 0u64;
             let ai = 0;
             while ai < n {
-                let t = un[j + ai] + vn[ai] + carry;
-                un[j + ai] = t & 0xffffffffu64;
+                let t = un[jj + ai] + vn[ai] + carry;
+                un[jj + ai] = t & 0xffffffffu64;
                 carry = t >> 32;
                 ai = ai + 1;
             }
-            un[j + n] = (un[j + n] + carry) & 0xffffffffu64;
+            un[jj + n] = (un[jj + n] + carry) & 0xffffffffu64;
         };
         j = j - 1;
     }
@@ -1207,7 +1208,7 @@ fn __go_math_big_nat_exp_nn(x: &Vec<u64>, y: &Vec<u64>, m: &Vec<u64>, has_m: boo
         vv = (vv << 1) & 0xffffffffffffffffu64;
         c = c + 1;
     }
-    let li = len(y) - 2;
+    let li = len(y) as i64 - 2;
     while li >= 0 {
         vv = y[li];
         let c2 = 0;
@@ -1457,7 +1458,7 @@ fn __go_math_big_nat_scan(buf: &Vec<u8>, pos: i64, base: i64, frac_ok: bool) -> 
             z.push(di * pw);
         };
         let rz = __go_math_big_empty_u64();
-        let ri = len(z) - 1;
+        let ri = len(z) as i64 - 1;
         while ri >= 0 {
             rz.push(z[ri]);
             ri = ri - 1;
@@ -1499,7 +1500,7 @@ fn __go_math_big_nat_itoa(neg: bool, x: &Vec<u64>, base: i64) -> GosMathBigBytes
     if neg {
         out.push(45u8);
     };
-    let di = len(digits) - 1;
+    let di = len(digits) as i64 - 1;
     while di >= 0 {
         out.push(digits[di]);
         di = di - 1;
@@ -1540,7 +1541,7 @@ fn __go_math_big_nat_bytes(x: &Vec<u64>) -> Vec<u8> {
         return __go_math_big_empty_u8();
     };
     let out = __go_math_big_empty_u8();
-    let ri = len(x) - 1;
+    let ri = len(x) as i64 - 1;
     while ri >= 0 {
         let d = x[ri];
         out.push((d >> 24) as u8);
@@ -4315,7 +4316,7 @@ fn go_math_big_rat_float_prec(x: &GosMathBigRat) -> GosMathBigRatFloatResult {
         };
     }
     let p5 = 0;
-    let i = len(tab) - 1;
+    let i = len(tab) as i64 - 1;
     while i >= 0 {
         let dm = __go_math_big_nat_divmod(&q, &tab[i]);
         if len(dm.r) == 0 {

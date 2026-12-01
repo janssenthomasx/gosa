@@ -290,7 +290,7 @@ fn go_strconv_format_uint(v: u64, base: i64) -> Vec<u8> {
         rev.push(__go_sc_digit_char(x % b));
         x = x / b;
     }
-    let i = len(rev) - 1;
+    let i = len(rev) as i64 - 1;
     while i >= 0 {
         out.push(rev[i]);
         i = i - 1;
@@ -1109,7 +1109,7 @@ fn __go_sc_shortest(v: f64) -> GoShortest {
             m = m * 10 + ((digits[i] as i64 - 48) as u64);
             i = i + 1;
         }
-        let scale = e + 1 - len(digits);
+        let scale = e + 1 - len(digits) as i64;
         let cand = m as f64;
         if scale >= 0 {
             cand = cand * __go_sc_pow10f(scale);
@@ -1427,7 +1427,7 @@ fn __go_sc_format_x(a: f64, neg: bool, prec: i64) -> Vec<u8> {
     }
     if prec < 0 {
         // trim trailing zero digits
-        let last = len(digs) - 1;
+        let last = len(digs) as i64 - 1;
         while last >= 0 {
             if digs[last] as i64 != 48 { break; };
             last = last - 1;

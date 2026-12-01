@@ -234,7 +234,7 @@ fn go_io_read_at_least(src: Vec<u8>, pos: i64, n: i64, min: i64) -> GoIoBytes {
     if n < min {
         return GoIoBytes { v: Vec::new(), err: go_io_err_short_buffer() };
     };
-    let avail = len(src) - pos;
+    let avail = len(src) as i64 - pos;
     if avail < 0 { avail = 0; };
     let m = n;
     if m > avail { m = avail; };
@@ -294,7 +294,7 @@ fn go_io_limit_reader_read(r: &GosLimitReader, dst: &Vec<u8>, max: i64) -> GoIoR
     if r.n <= 0 {
         return GoIoResult { n: 0, err: go_io_eof() };
     };
-    let avail = len(r.src) - r.pos;
+    let avail = len(r.src) as i64 - r.pos;
     if avail < 0 { avail = 0; };
     let m = max;
     if m > avail { m = avail; };

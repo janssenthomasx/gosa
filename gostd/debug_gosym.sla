@@ -523,7 +523,7 @@ fn __go_gosym_readvarint(data: Vec<u8>, pos: i64) -> GosGosymVarint {
 // ---------- small byte helpers ----------
 
 fn __go_gosym_last_index_byte(s: Vec<u8>, b: u8) -> i64 {
-    let i = len(s) - 1;
+    let i = len(s) as i64 - 1;
     while i >= 0 {
         if s[i] == b {
             return i;

@@ -50,7 +50,7 @@ fn go_utf8_decode_last_rune(p: Vec<u8>) -> GoRune {
     if len(p) == 0 {
         return GoRune { r: 65533, size: 0, ok: false };
     };
-    let end = len(p);
+    let end = len(p) as i64;
     let start = end - 1;
     let limit = end - 4;
     if limit < 0 { limit = 0; };

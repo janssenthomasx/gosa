@@ -1148,7 +1148,7 @@ fn __go_zip_contains_backslash(name: Vec<u8>) -> bool {
 // EOCD signature; a candidate whose comment would
 // run past the block end fails the whole search.
 fn __go_zip_find_signature(b: Vec<u8>) -> i64 {
-    let i = len(b) - GO_ZIP_EOCD_LEN;
+    let i = len(b) as i64 - GO_ZIP_EOCD_LEN;
     while i >= 0 {
         if b[i] == 80u8 && b[i + 1] == 75u8 && b[i + 2] == 5u8 && b[i + 3] == 6u8 {
             let n = __go_zip_le16(b, i + 20) as i64;

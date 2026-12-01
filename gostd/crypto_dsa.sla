@@ -363,7 +363,7 @@ fn __go_dsa_big_cmp(a: &GosDsaBig, b: &GosDsaBig) -> i64 {
     if len(a.limbs) < len(b.limbs) {
         return -1;
     };
-    let i = len(a.limbs) - 1;
+    let i = len(a.limbs) as i64 - 1;
     while i >= 0 {
         if a.limbs[i] > b.limbs[i] {
             return 1;
@@ -405,7 +405,7 @@ fn __go_dsa_big_bit_at(a: &GosDsaBig, i: i64) -> i64 {
 // big.Int.SetBytes (big-endian, leading zeroes tolerated).
 fn __go_dsa_big_from_bytes(bs: &Vec<u8>) -> GosDsaBig {
     let limbs = Vec::new();
-    let i = len(bs) - 1;
+    let i = len(bs) as i64 - 1;
     let cur = 0u64;
     let sh = 0;
     while i >= 0 {
@@ -428,7 +428,7 @@ fn __go_dsa_big_from_bytes(bs: &Vec<u8>) -> GosDsaBig {
 // length/round-trip is exercised by the demos.
 fn __go_dsa_big_to_bytes(a: &GosDsaBig) -> Vec<u8> {
     let out = Vec::new();
-    let i = len(a.limbs) - 1;
+    let i = len(a.limbs) as i64 - 1;
     while i >= 0 {
         let v = a.limbs[i];
         let b = 3;

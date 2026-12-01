@@ -33,28 +33,28 @@ b575434da5e93fdb4cfafc641900b5d2589462cb2308c222a68651a448427b92  gostd/MANIFEST
 65a985866c2c31ca7f4b06e7ca685ab35c22c9665d6d471365abac5cbd4af7e9  gostd/MANIFEST-container_list.md
 5fa2417b77ced454d00136ad3279d0ac02e040df1d2d3856ecf09a1b1dc36c0c  gostd/MANIFEST-container_ring.md
 05cf109e5fbe05b143a351b8b24270a073220dd6836f0871552c34834cdac058  gostd/archive_tar.sla
-57a16e6c7f4f611c53216e68f1543bd4f2b366421af0ce01025d965b1cae762b  gostd/archive_zip.sla
+a5556b0736d9f88865fbf2ff0c9acda6fee536089b7693f09d18a003a3782067  gostd/archive_zip.sla
 f1848b7eaf46e273304b24a2828390b799872c43950a8edcdb3c4c210dc47222  gostd/base64.sla
 1daefc65e38502ae45d687529c9847636ae2fa4496ae1705506fad78f2c23bcb  gostd/bufio.sla
-d82c5cae73795c4304d88adf769db67582fa13969f48db5619e818ea497d014e  gostd/bytes.sla
+b43a4f6a40b6de8cfb925382075992b08a3c1464bfd6c42aee3ef40f5905d9ad  gostd/bytes.sla
 e38f6401bf07592996c2421c1dcf4d7b1334249e07958da843eaf9023d7a29b8  gostd/cmp.sla
-166f8cbe1e290be84237d682d0c310b52c1f13c3039c918baf2ac19986fc8531  gostd/compress_bzip2.sla
+4008534670a2811000a59e6d184b1e4fe2eb6214ce202931dd04b6f960e2ac29  gostd/compress_bzip2.sla
 e4700241942305d18ac18770125fa7bf90f752d96291ef85889d402b5bbed529  gostd/compress_flate.sla
 87057bbeb355e07265bdfa9cccced510f55acd38ecc3e2d783fa3a91fa6d866a  gostd/compress_gzip.sla
 2873ebb60fdbd6fa9a69281817d52d57e00ab8e97497d66f1210089745e5f8ff  gostd/compress_lzw.sla
 1569d72e03c52ba1ff4d9338dfb364e23df560472e6213ef64800441a76c2683  gostd/compress_zlib.sla
-9e356e9f98f5bc1018301c477ef85f2c075ad181b82ae464144d93e44bb8fca8  gostd/container_heap.sla
+9c91a33420e064ee4338b06c4e415b6789cad51afc3a90481438bd8deca1e680  gostd/container_heap.sla
 bb3f7588f45d77c02370b8c222e93cab95f230420e8ca291922db869ce076a9f  gostd/container_list.sla
 aa4ccf8ac5e084dd7c149be2a9aa2ef66e89f194a996096716beae9701c11674  gostd/container_ring.sla
 788a68eefe137af77032716cb304a213cd6ce77b9bf0547cfbd57c2a3856c437  gostd/context.sla
 ca86bb699f1e248717362db52386466e76efbbffc8e1da9f458efe155d301d00  gostd/crc32.sla
 eb4454dfe7dde06fc62c96b05ac12c511849f5ad5038585e9daa7c165817915f  gostd/crypto.sla
 d730d8fe69decc4cce863eca3a07f555f502b2d104a635ef2748ef830501bb8d  gostd/crypto_aes.sla
-27595f8239b840ec4269bb1facd1b4ed9e832864ae9d534e9575a7fb620b34d8  gostd/crypto_cipher.sla
+93f66c8db8580024e8850b804a0cbff615a835228bb02d6a953301adcdb8acfd  gostd/crypto_cipher.sla
 e303815053495b2a05c0b776de303f111013ed92087a4488fe96e321d216a785  gostd/crypto_des.sla
-cbb99acd734e723d58b75b1c9183c7418ef992560418f5a94c9298aae3a5d053  gostd/crypto_dsa.sla
+ba096820b7d8652dc4684d9a8a9fff0b2997a23fa130ff516c4b4d8803b3227c  gostd/crypto_dsa.sla
 af484cc9a4c2c78c6f76704cac043ac8538bef23ebeab8ddf28f77493e4f892a  gostd/crypto_ecdh.sla
-456bee06229c4b62837dcf75034da91904fd08c460249a777ca39f86829302a2  gostd/crypto_ecdsa.sla
+62f2431f8c5022b0f4893589436184d2b1be5441810751276b70675689f2d19e  gostd/crypto_ecdsa.sla
 b4d2956c9114b896ea3d64ca17c12c69d3f0774debe2b83676d8be0002b2532a  gostd/crypto_ed25519.sla
 4e0039de2d56201f8872521346ddefa07f47685f732fa4be4ce1f6eab52db6ed  gostd/crypto_elliptic.sla
 3c0b0a981be3b33e8f952a1d9f3b39914aef3670067c116d0158e247f7408b87  gostd/crypto_hkdf.sla
@@ -85,7 +85,7 @@ bca196f32aa7fc7014554831047a4ec564ed0acadaeda0b7678cab43777f2041  gostd/MANIFEST
 cc9acf3b443b0a4c1e7fa4708eda5847b0639539ca16c0aeff39159f3395921a  gostd/MANIFEST-debug_dwarf.md
 95b2afdf2761769673ba5422c576c05b656c68a5ae052579f0a4938d0160c525  gostd/debug_elf.sla
 2258657b4610ff5a23a9b31cd97dc57ae487649ade81f35264304f1907cd3564  gostd/MANIFEST-debug_elf.md
-ca557756d14c3cdc0b8e36b79e98dc14984eefa38aeff4eee7be9462c8b46424  gostd/debug_gosym.sla
+9e0fa09d976a79d2f42d2d56df3ae92319f8563e420f37abd6cf09940f37e940  gostd/debug_gosym.sla
 5a0b09c14d2a979bc144b97ea0f27b4696dfab220229ef4caecc7d9b9c974691  gostd/MANIFEST-debug_gosym.md
 e1274c0f788f19f022bc317589e0d4555cf5926a226e648150f87c149122f4b2  gostd/debug_macho.sla
 956bdc49f65abef23f03b5616d0bfb25e409e5d87403730a777b40c5b75458aa  gostd/MANIFEST-debug_macho.md
@@ -103,13 +103,13 @@ d7b3a767ba7a7c249e2129d1f8f9f1f6f451d3785fa592929d92f533a90777c0  gostd/MANIFEST
 05294d0589a2e9a1e6d5467fba2141c8cd20cc22c5b7354bdcca28b72527e950  gostd/MANIFEST-encoding_binary.md
 47f1b1bd34cea1b7ad93f0d6909106a2dca5993b61c9feab1ded701ab691bc63  gostd/unicode_utf16.sla
 0dcf1b7f4ffbce9fdc661c75b5212f6aefcd4a7f86aba821b42d05dd6e41636b  gostd/MANIFEST-unicode_utf16.md
-23c051d4705cb93840b94c586c5f4dff939542b3f061fcb34edfd96364bf502b  gostd/math_big.sla
+0a4b1837dcaa27201665f887a4f1a667ab2f5d94982f16da225b4ba6247221b6  gostd/math_big.sla
 f2660fd9537d9b6f769b3a1415bea1f02a5bd806a509e6e922e9aafa85728049  gostd/MANIFEST-math_big.md
 38db99bba652d518a16f05f27b6063de81792590c5ef0a8c9347563037f30f9f  gostd/math_bits.gsa
 fb0949304f197f7d1c6bfbbad0cef5359901989c47e537b21cea542bc388bf87  gostd/MANIFEST-math_bits.md
 96b155f98f77c674292f685222263b375dd4ce09aa07e29d2976dd0ec23c89c4  gostd/math_rand_v2.gsa
 a08d7fc145f598a383ab5268543f326fc27cccbff57fa7867712312625715afe  gostd/MANIFEST-math_rand_v2.md
-5c62bd9ed566edfefae081113a9173e4b2a4ede75e4b82a0a49967b903adc121  gostd/net_url.gsa
+29d5632161ce665f27794a40f62f54dd08da8390ab9299f706b5e5173555a38b  gostd/net_url.gsa
 2c79cf53218ee73493d9df2e38e8159598396802c87c12d310bf327c235243bb  gostd/MANIFEST-net_url.md
 5bb78de8e233be82330270555f78c473b2d7f23b2ab989bae0140f6b8fecc0c2  gostd/unicode.gsa
 570bd55f5dcb131cd924ed8a6e79f7014bd84d2e736e7e63682da5028aa95e73  gostd/MANIFEST-unicode.md
@@ -142,21 +142,21 @@ fe0e8719ccd0940b9a2560e5d10ae84590c4dc88554ff1b4e10c238157a6ece3  gostd/errors.s
 cdf109ed54bf94971831cb7afd85e60244af3ba68121059c66b0046c298d479b  gostd/fnv.sla
 1786bb2aa6c500da1eb7ff839aa6377aa2285a25f6bf94c7d70ffff316fafc23  gostd/hash.sla
 770fc1bf0ea3d0d4f52926bb5bbf4f95fc3c5b710be5c25c0d8ea3d212eaeee6  gostd/hex.sla
-566d5901798a33f6032d6256f693ccbe381b9309f38f36211948fcc8e37db77d  gostd/io.sla
-54d52584c0b8d451fa25c47c2ec9441a10c1898df7e0176e654e8da91b16ad21  gostd/log.sla
+517391ca1cdd2aa114ee5740d7aed60a84f9d5418220a0850e6a00bee84a94aa  gostd/io.sla
+6bbf4c505ca124c4b44069befe23a25f473683f0f46bb991a49d537990ef7b12  gostd/log.sla
 afa892be0abe81d87abf3ccedc5e93312b80e98fb8e8a044c36359358ec37f3c  gostd/maps.sla
 537ff6a7ac57c37871a997dbc9285ecf0b3f3f6d76d4c62c80cd9fe287fa3106  gostd/math.sla
-ea8b1b7325c8e6cb184b12456d78991760aadbfc5dfa85e9b6e2e91f6df2202c  gostd/path.sla
+a7febd5b6c2429b185065601d5ef4d26508a8206b911936e4cec60f7803a3e3a  gostd/path.sla
 019d7190ee7427b29217dc193944acc066c4981eaa3ef9118b14c0ac6020323e  gostd/regexp.sla
 82e7463f500d08380527e2b70b3d1bb419f3113f95e32a3182b6991ed456aa97  gostd/runtime.sla
 b9e989dfdec7618e1154a6ff234c50e61a9e2e63f71f972f0dd0e9bba60b35e9  gostd/slices.sla
 cc292904c2705743455fffdb697b5a4fe79336181720c17c28fdfa0e872bfe78  gostd/sort.sla
-f1fb1dfd929616443c99f9b39e373fc09d37e013db7881b41d449a3c78aaf1ee  gostd/strconv.sla
-3e6f4bb64c50d64d33a85f8eadf19dc3bb61721b4370fe1eae2af8dfaed6e3bc  gostd/strings.sla
+6a33a3a0b0dbcbd8e7e7a8fdad03a855465803709871552b1b527d255ffd3a58  gostd/strconv.sla
+30989694c37c3a153276bf37eace219f827b2f2da98e192bd34a81b79a544364  gostd/strings.sla
 c5ea34568236dcf566621086a40ce74242c6d0290bb94094b78cb0bdb857fb58  gostd/sync.sla
 c5c165da086df557f285035388ed39f11ea83626be630e83df2a0fb2d70bfc14  gostd/sync_atomic.sla
 24f62e5e802cc39668cceb7f26033f8c10b5e44852017bd8f4744a27ec86bb12  gostd/time.sla
-4880975fa181f4683604dea2a95a1a559f0e3947ade46fa8934ae7a9502e12da  gostd/utf8.sla
+866db60140b50097f3d9b5e2a3915839c79ca2fcf1f247dc8e0ad1873fd112f1  gostd/utf8.sla
 3a73f8c0c042a930a6d25f00b2a21b90bf60abd32bd2b8f8a76cfc3e2fe6932d  gostd/MANIFEST-bufio.md
 2eeab8f37d60cd4fa86f0d0457e19a73de0b27ef37f0fc5293abdf67e17199f2  gostd/MANIFEST-cmp.md
 96bcc136114c6b0fa34996e48de200374186e9dd9bba057b73e526c118146f03  gostd/MANIFEST-context.md
@@ -229,3 +229,4 @@ Updated 2026-12-01 ~10:21 CST per Muse relay 23214 (encoding/base32 batch, same 
 Updated 2026-12-01 ~12:5x CST per Muse relay 23214 (encoding/csv batch, same terms as encoding/base32; standing rule: push directly on completion, no release wait): added the 2 encoding/csv files landing with this batch; the other 141 lines unchanged. Total 143 files. Pushed to gosa main in the same commit as the encoding/csv files.
 Updated 2026-12-01 ~12:5x CST per Muse relay 23214 (encoding/ascii85 EOF-check fix, same terms as encoding/csv; standing rule: push directly on completion, no release wait): replaced the encoding_ascii85.gsa entry line (demo EOF check flipped != to == at 7 sites, 1425/1592/1604/1671/1683/1700/1712); the MANIFEST entry unchanged; the other 142 lines unchanged. Total 143 files. Pushed to gosa main in the same commit as the corrected ascii85 file.
 Updated 2026-12-01 ~15:10x CST per Muse relay 23214 (encoding/json batch, same terms as encoding/csv; standing rule: push directly on completion, no release wait): added gostd/encoding_json.gsa and replaced the MANIFEST-encoding_json.md entry with the wave-2 manifest (supersedes wave-1b a78998b0); the wave-1b encoding_json.sla entry is untouched; the other 142 lines unchanged. Total 144 files. Pushed to gosa main in the same commit as the encoding/json files.
+Updated 2026-12-01 ~19:4x CST per Muse relay 23214 (UnsignedZeroComparison i64 fix batch, 16 packages; standing rule: push directly on completion, no release wait): replaced the 16 fixed file entries (math/big, net/url, crypto/dsa, debug/gosym, crypto/ecdsa, crypto/cipher, container/heap, compress/bzip2, archive/zip, strconv, strings, bytes, path, log, io, utf8); MANIFEST entries unchanged; counts unchanged at 144 entries.

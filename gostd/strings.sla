@@ -155,7 +155,7 @@ fn go_strings_index(s: Vec<u8>, substr: Vec<u8>) -> i64 {
 fn go_strings_last_index(s: Vec<u8>, substr: Vec<u8>) -> i64 {
     if len(substr) == 0 { return len(s); };
     if len(substr) > len(s) { return -1; };
-    let i = len(s) - len(substr);
+    let i = len(s) as i64 - len(substr) as i64;
     while i >= 0 {
         if __go_str_match_at(s, i, substr) { return i; };
         i = i - 1;
@@ -732,7 +732,7 @@ fn go_strings_new_reader(s: Vec<u8>) -> GosReader {
 
 // Reader.Len: bytes not yet read.
 fn go_strings_reader_len(r: &GosReader) -> i64 {
-    let n = len(r.b) - r.i;
+    let n = len(r.b) as i64 - r.i;
     if n < 0 { return 0; };
     return n;
 }
