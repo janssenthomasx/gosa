@@ -161,6 +161,8 @@ c5c165da086df557f285035388ed39f11ea83626be630e83df2a0fb2d70bfc14  gostd/sync_ato
 2eeab8f37d60cd4fa86f0d0457e19a73de0b27ef37f0fc5293abdf67e17199f2  gostd/MANIFEST-cmp.md
 96bcc136114c6b0fa34996e48de200374186e9dd9bba057b73e526c118146f03  gostd/MANIFEST-context.md
 6ec359b89e829858e608d916929930ad5ccaf55137039a5693b21d218909b04f  gostd/MANIFEST-encoding_json.md
+a763fe607c961e434449a6168a1d5e79f3745ac9469bf34796d2d6cf891955f8  gostd/encoding_json_jsontext.gsa
+9e5b991555288918860e07b95da0947f4dad89a521de3762e4bed63a534a2417  gostd/MANIFEST-encoding_json_jsontext.md
 02ed3b50622a6cdb4804729eabe87dbff841e48836abd05e178fcd8c3b09c633  gostd/MANIFEST-log.md
 06f737957440c0c6d4a0a3681dd73ddfc9681682826ac69567e635a6aedf0d54  gostd/MANIFEST-maps.md
 c31a5d76fb506295b5a507a7451812c57977fbcf38c83dc36279341cb0fede08  gostd/MANIFEST-regexp.md
@@ -230,3 +232,4 @@ Updated 2026-12-01 ~12:5x CST per Muse relay 23214 (encoding/csv batch, same ter
 Updated 2026-12-01 ~12:5x CST per Muse relay 23214 (encoding/ascii85 EOF-check fix, same terms as encoding/csv; standing rule: push directly on completion, no release wait): replaced the encoding_ascii85.gsa entry line (demo EOF check flipped != to == at 7 sites, 1425/1592/1604/1671/1683/1700/1712); the MANIFEST entry unchanged; the other 142 lines unchanged. Total 143 files. Pushed to gosa main in the same commit as the corrected ascii85 file.
 Updated 2026-12-01 ~15:10x CST per Muse relay 23214 (encoding/json batch, same terms as encoding/csv; standing rule: push directly on completion, no release wait): added gostd/encoding_json.gsa and replaced the MANIFEST-encoding_json.md entry with the wave-2 manifest (supersedes wave-1b a78998b0); the wave-1b encoding_json.sla entry is untouched; the other 142 lines unchanged. Total 144 files. Pushed to gosa main in the same commit as the encoding/json files.
 Updated 2026-12-01 ~19:4x CST per Muse relay 23214 (UnsignedZeroComparison i64 fix batch, 16 packages; standing rule: push directly on completion, no release wait): replaced the 16 fixed file entries (math/big, net/url, crypto/dsa, debug/gosym, crypto/ecdsa, crypto/cipher, container/heap, compress/bzip2, archive/zip, strconv, strings, bytes, path, log, io, utf8); MANIFEST entries unchanged; counts unchanged at 144 entries.
+Updated 2026-12-01 ~19:4x CST per Muse relay 23214 (encoding/json/jsontext batch, same terms as encoding/json; standing rule: push directly on completion, no release wait): added gostd/encoding_json_jsontext.gsa and gostd/MANIFEST-encoding_json_jsontext.md; gosla 82/180.
