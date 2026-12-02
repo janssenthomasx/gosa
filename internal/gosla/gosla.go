@@ -38,6 +38,7 @@ type emitter struct {
 	scopes    []goScope // goroutine/channel lifetime scopes (emit_chan.go)
 	fnBase    int       // scopes index where the current function starts
 	loopDepth int
+	fnRetStr  bool      // current function's single result is string-typed (declared Str)
 }
 
 func (e *emitter) refuse(pos token.Pos, format string, args ...any) *Refusal {
@@ -430,6 +431,10 @@ func (e *emitter) funcDecl(fn *ast.FuncDecl) error {
 	if fn.Body != nil {
 		e.strTargets = e.scanStrTargets(fn.Body)
 	}
+	// I2 (G4): a string result is declared Str, so return expressions
+	// are converted via strExpr in the ReturnStmt case below.
+	prevRetStr := e.fnRetStr
+	e.fnRetStr = results == 1 && e.isString(e.info.TypeOf(fn.Type.Results.List[0].Type))
 	e.line("fn %s(%s) -> %s {", name, strings.Join(params, ", "), ret)
 	e.ind++
 	e.fnBase = len(e.scopes)
@@ -440,6 +445,7 @@ func (e *emitter) funcDecl(fn *ast.FuncDecl) error {
 		}
 	}
 	e.popScopeEmitCleanup()
+	e.fnRetStr = prevRetStr
 	if isMain {
 		e.line("return 0;")
 	}

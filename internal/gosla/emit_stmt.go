@@ -152,7 +152,18 @@ func (e *emitter) stmt(s ast.Stmt) error {
 		if len(st.Results) > 1 {
 			return e.refuse(s.Pos(), "multiple return values not yet supported")
 		}
-		v, err := e.expr(st.Results[0])
+		// I2 (G4): a string result is declared Str, so a string-typed
+		// return expression is converted via strExpr (literal -> struct
+		// literal at the site; native-String local -> STR_PTR/STR_LEN
+		// wrap; already-Str values pass through, including the
+		// field-by-field copy for Vec<Str> elements).
+		var v string
+		var err error
+		if e.fnRetStr && e.isString(e.info.TypeOf(st.Results[0])) {
+			v, err = e.strExpr(st.Results[0])
+		} else {
+			v, err = e.expr(st.Results[0])
+		}
 		if err != nil {
 			return err
 		}

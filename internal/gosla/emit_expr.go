@@ -399,9 +399,29 @@ func (e *emitter) call(c *ast.CallExpr) (string, error) {
 	case "append", "make", "delete":
 		return "", e.refuse(c.Pos(), "%s is only supported in statement position", id.Name)
 	}
+	// Call arguments: when the callee is a named function whose i-th
+	// parameter is string-typed (declared Str), convert the argument
+	// via strExpr so the Str parameter receives a Str value (G4).
+	// Builtins (len/int/string/...) resolve to *types.Builtin, not
+	// *types.Func, and are left alone — string(x) is I3's target.
+	// Variadic callees are not converted (no variadic Str support).
+	var strParams []bool
+	if fn, ok := e.info.Uses[id].(*types.Func); ok {
+		if sig, ok := fn.Type().(*types.Signature); ok && !sig.Variadic() {
+			for i := 0; i < sig.Params().Len(); i++ {
+				strParams = append(strParams, e.isString(sig.Params().At(i).Type()))
+			}
+		}
+	}
 	var args []string
-	for _, a := range c.Args {
-		v, err := e.expr(a)
+	for i, a := range c.Args {
+		var v string
+		var err error
+		if i < len(strParams) && strParams[i] {
+			v, err = e.strExpr(a)
+		} else {
+			v, err = e.expr(a)
+		}
 		if err != nil {
 			return "", err
 		}
