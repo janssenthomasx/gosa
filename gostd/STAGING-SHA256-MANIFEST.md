@@ -36,7 +36,7 @@ b575434da5e93fdb4cfafc641900b5d2589462cb2308c222a68651a448427b92  gostd/MANIFEST
 a5556b0736d9f88865fbf2ff0c9acda6fee536089b7693f09d18a003a3782067  gostd/archive_zip.sla
 f1848b7eaf46e273304b24a2828390b799872c43950a8edcdb3c4c210dc47222  gostd/base64.sla
 1daefc65e38502ae45d687529c9847636ae2fa4496ae1705506fad78f2c23bcb  gostd/bufio.sla
-b43a4f6a40b6de8cfb925382075992b08a3c1464bfd6c42aee3ef40f5905d9ad  gostd/bytes.sla
+dfe90ec5695c3353995c85ea89e478a02aac74dc6f12e1c753a4c9e14df6e05f  gostd/bytes.sla
 e38f6401bf07592996c2421c1dcf4d7b1334249e07958da843eaf9023d7a29b8  gostd/cmp.sla
 4008534670a2811000a59e6d184b1e4fe2eb6214ce202931dd04b6f960e2ac29  gostd/compress_bzip2.sla
 e4700241942305d18ac18770125fa7bf90f752d96291ef85889d402b5bbed529  gostd/compress_flate.sla
@@ -152,7 +152,7 @@ a7febd5b6c2429b185065601d5ef4d26508a8206b911936e4cec60f7803a3e3a  gostd/path.sla
 b9e989dfdec7618e1154a6ff234c50e61a9e2e63f71f972f0dd0e9bba60b35e9  gostd/slices.sla
 cc292904c2705743455fffdb697b5a4fe79336181720c17c28fdfa0e872bfe78  gostd/sort.sla
 b337ae901a5cc3dcd72fb2303db3715a0300d990ac799b6f79350e4beca2d529  gostd/strconv.sla
-30989694c37c3a153276bf37eace219f827b2f2da98e192bd34a81b79a544364  gostd/strings.sla
+8515f69b88f2bd03dec7bed41bdacf4f54d8dcdedf3629e4f6d2c5903ea874e7  gostd/strings.sla
 c5ea34568236dcf566621086a40ce74242c6d0290bb94094b78cb0bdb857fb58  gostd/sync.sla
 c5c165da086df557f285035388ed39f11ea83626be630e83df2a0fb2d70bfc14  gostd/sync_atomic.sla
 24f62e5e802cc39668cceb7f26033f8c10b5e44852017bd8f4744a27ec86bb12  gostd/time.sla
@@ -161,7 +161,7 @@ c5c165da086df557f285035388ed39f11ea83626be630e83df2a0fb2d70bfc14  gostd/sync_ato
 2eeab8f37d60cd4fa86f0d0457e19a73de0b27ef37f0fc5293abdf67e17199f2  gostd/MANIFEST-cmp.md
 96bcc136114c6b0fa34996e48de200374186e9dd9bba057b73e526c118146f03  gostd/MANIFEST-context.md
 6ec359b89e829858e608d916929930ad5ccaf55137039a5693b21d218909b04f  gostd/MANIFEST-encoding_json.md
-a763fe607c961e434449a6168a1d5e79f3745ac9469bf34796d2d6cf891955f8  gostd/encoding_json_jsontext.gsa
+a07824cd07130a2e9d24eb6bfa2a2be9446b785c8903e5c184fc7f89dc46e220  gostd/encoding_json_jsontext.gsa
 9e5b991555288918860e07b95da0947f4dad89a521de3762e4bed63a534a2417  gostd/MANIFEST-encoding_json_jsontext.md
 1aaf8b2e1015a5efadb1eaf657b27089877c9ba3e56c269fb64c05682258438f  gostd/net_netip.gsa
 05c6f2305faa00576b47938577d97ce70582ce97ba6827a8b9a47fa645ca2b4b  gostd/MANIFEST-net_netip.md
@@ -243,3 +243,4 @@ Updated 2026-12-03 ~01:0x CST per Muse relay 23214 (net/netip batch, same terms 
 Updated 2026-12-03 ~04:2x CST per Muse relay 23214 (math/rand batch, same terms as net/netip; standing rule: push directly on completion, no release wait): added gostd/math_rand.gsa and gostd/MANIFEST-math_rand.md; gosla 84/180.
 Updated 2026-12-03 ~04:3x CST per Muse ruling 28899 (math/rand MANIFEST record fix, same terms as net/netip; standing rule: push directly on completion, no release wait): replaced the MANIFEST-math_rand.md entry line (systematic re-run PASSED rc=0, pid 3178115, GATE GREEN — was recorded as RESULT PENDING); the .gsa entry unchanged; counts unchanged at 150 entries. Pushed to gosa main in the same commit as the corrected MANIFEST.
 Updated 2026-12-03 ~05:5x CST per Muse ruling 29045 (strconv fidelity fix batch, same terms as net/netip; standing rule: push directly on completion, no release wait): replaced the gostd/strconv.sla entry line (FormatInt(-123) void-append no-op fixed to functional return+rebind; ParseUint rejects leading + and _ when base!=0; Unquote rune-count tracked in-loop per compiler-defect workaround; probe 167/167 vs Go 1.27.2); counts unchanged at 150 entries. Pushed to gosa main in the same commit as the corrected strconv file.
+Updated 2026-12-03 ~07:0x CST per Muse relay 29221 (splice86 fix batch, same terms as net/netip; standing rule: push directly on completion, no release wait): replaced the gostd/strings.sla, gostd/bytes.sla and gostd/encoding_json_jsontext.gsa entry lines (4 __go_utf8_append rebinds: strings.sla:615, bytes.sla:571, jsontext 3144/3147 — segment-3 void->Vec<u8> change broke if-branch typing at splice scale, splice86 check rc=1 TypeMismatch); MANIFEST entries unchanged; counts unchanged at 150 entries. Pushed to gosa main in the same commit as the corrected files.

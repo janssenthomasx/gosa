@@ -568,7 +568,7 @@ fn __go_b_map_runes(s: Vec<u8>, upper: bool) -> Vec<u8> {
             } else {
                 m = __go_b_to_lower_rune(d.r);
             };
-            __go_utf8_append(out, m);
+            out = __go_utf8_append(out, m);
         } else {
             out.push(s[i]);
         };
