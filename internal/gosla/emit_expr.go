@@ -158,6 +158,26 @@ func (e *emitter) indexExpr(ex *ast.IndexExpr) (string, error) {
 	return fmt.Sprintf("%s[%s]", xv, iv), nil
 }
 
+// simpleStrBase reports whether x is a side-effect-free string base
+// (identifier, literal, parenthesised, field, or index over such bases)
+// whose strExpr text may be emitted twice — e.g. once as the slice
+// operand and once inside str_len for an implicit high bound. Anything
+// else (calls, concat, nested slices, ...) must not be evaluated twice,
+// so a no-bound slice over it stays a positioned refusal.
+func simpleStrBase(x ast.Expr) bool {
+	switch ex := x.(type) {
+	case *ast.Ident, *ast.BasicLit:
+		return true
+	case *ast.ParenExpr:
+		return simpleStrBase(ex.X)
+	case *ast.SelectorExpr:
+		return simpleStrBase(ex.X)
+	case *ast.IndexExpr:
+		return simpleStrBase(ex.X) && simpleStrBase(ex.Index)
+	}
+	return false
+}
+
 func (e *emitter) sliceExpr(ex *ast.SliceExpr) (string, error) {
 	xt := e.info.TypeOf(ex.X)
 	if xt == nil || !e.isString(xt) {
@@ -166,25 +186,46 @@ func (e *emitter) sliceExpr(ex *ast.SliceExpr) (string, error) {
 	if ex.Max != nil {
 		return "", e.refuse(ex.Pos(), "3-index string slice not yet supported")
 	}
-	if ex.Low == nil || ex.High == nil {
-		// s[:hi] / s[lo:] need an implicit bound (0 / len); the Str
-		// surface takes both bounds explicitly, so refuse loudly
-		// rather than guessing.
-		return "", e.refuse(ex.Pos(), "string slice without explicit bounds not yet supported")
+	if ex.High == nil {
+		// An implicit high bound re-emits the base inside str_len, so
+		// the base text is evaluated twice: only side-effect-free
+		// bases may take the implicit bound. Anything else stays a
+		// positioned refusal rather than a double evaluation.
+		if !simpleStrBase(ex.X) {
+			return "", e.refuse(ex.Pos(), "string slice without explicit high bound on non-trivial base not yet supported")
+		}
 	}
 	s, err := e.strExpr(ex.X)
 	if err != nil {
 		return "", err
 	}
-	lv, err := e.expr(ex.Low)
-	if err != nil {
-		return "", err
+	lv := "0 as u64"
+	if ex.Low != nil {
+		l, err := e.expr(ex.Low)
+		if err != nil {
+			return "", err
+		}
+		lv = fmt.Sprintf("%s as u64", l)
 	}
-	hv, err := e.expr(ex.High)
-	if err != nil {
-		return "", err
+	// Implicit high bound is str_len of the base (str_slice takes
+	// byte offsets; str_len returns u64 already, no cast needed).
+	// str_len is a passthrough (s.len); the base text is emitted a
+	// second time here, which simpleStrBase above guarantees is pure.
+	hv := ""
+	if ex.High != nil {
+		h, err := e.expr(ex.High)
+		if err != nil {
+			return "", err
+		}
+		hv = fmt.Sprintf("%s as u64", h)
+	} else {
+		hs, err := e.strExpr(ex.X)
+		if err != nil {
+			return "", err
+		}
+		hv = fmt.Sprintf("str_len(%s)", hs)
 	}
-	return fmt.Sprintf("str_slice(%s, %s as u64, %s as u64)", s, lv, hv), nil
+	return fmt.Sprintf("str_slice(%s, %s, %s)", s, lv, hv), nil
 }
 
 func (e *emitter) compositeLit(ex *ast.CompositeLit) (string, error) {
