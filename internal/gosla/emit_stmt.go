@@ -63,10 +63,15 @@ func (e *emitter) emitMakeSlice(name string, c *ast.CallExpr, define bool) error
 	// A []string Vec is annotated Vec<Str> at declaration (see
 	// bindVec): the annotation pins the element type before any push
 	// or indexed use, so the codegen can resolve indexed field access
-	// on Str elements.
+	// on Str elements. A []byte Vec is annotated Vec<u8> the same way:
+	// without it the zero fill pushes a bare 0 (an i64 literal) and
+	// the Vec infers Vec<i64>, so a later str_from_bytes_v reads
+	// 8-byte elements as bytes (I3d probe: "h\0" instead of "hi").
 	if e.isString(st.Elem()) {
 		e.useStr = true
 		e.bindVec(name, "Str", define)
+	} else if b, ok := st.Elem().Underlying().(*types.Basic); ok && b.Kind() == types.Uint8 {
+		e.bindVec(name, "u8", define)
 	} else {
 		e.bind(name, "Vec::new()", define)
 	}
@@ -280,10 +285,15 @@ func (e *emitter) emitSliceLit(name string, ex *ast.CompositeLit, define bool) e
 	e.useVec = true
 	elemStr := e.isString(st.Elem())
 	// A []string Vec is annotated Vec<Str> at declaration (see
-	// bindVec).
+	// bindVec). A []byte Vec is annotated Vec<u8> the same way:
+	// without it the push of an i64 literal (104) infers Vec<i64>,
+	// and a later str_from_bytes_v reads 8-byte elements as bytes
+	// (I3d probe: "h\0" instead of "hi").
 	if elemStr {
 		e.useStr = true
 		e.bindVec(name, "Str", define)
+	} else if b, ok := st.Elem().Underlying().(*types.Basic); ok && b.Kind() == types.Uint8 {
+		e.bindVec(name, "u8", define)
 	} else {
 		e.bind(name, "Vec::new()", define)
 	}

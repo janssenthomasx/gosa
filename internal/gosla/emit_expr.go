@@ -399,18 +399,21 @@ func (e *emitter) call(c *ast.CallExpr) (string, error) {
 	case "append", "make", "delete":
 		return "", e.refuse(c.Pos(), "%s is only supported in statement position", id.Name)
 	case "string":
-		// I3 (Muse 28027): string(x) conversions refuse LOUDLY at emit
-		// for now (they currently mis-emit as a verbatim `string(...)`
-		// call that only fails at `sa check`). The conversion itself is
-		// built in the SLA layer next (str_from_rune via
-		// sa_string_from_code_point, string([]byte) via the new
-		// sa_string_from_bytes export). Only the predeclared type
-		// conversion refuses here: string(x) resolves to a
-		// *types.TypeName, not a *types.Builtin (census bug note) — a
-		// user-defined function named `string` falls through to the
-		// generic call path below.
+		// I3d (Muse 28027): string(x) conversions convert via the SLA
+		// layer (I3c str.sla): []byte -> str_from_bytes_v, rune / <=32-bit
+		// integer -> str_from_rune, string-typed -> strExpr identity.
+		// Only the predeclared type conversion converts here: string(x)
+		// resolves to a *types.TypeName, not a *types.Builtin (census
+		// bug note) — a user-defined function named `string` falls
+		// through to the generic call path below. Unconvertible forms
+		// ([]rune, 64-bit integers, misc named types) refuse loudly at
+		// emit with a positioned message, never a verbatim `string(...)`
+		// call (AGENTS.md rule 4).
 		if _, isConv := e.info.Uses[id].(*types.TypeName); isConv {
-			return "", e.refuse(c.Pos(), "string(x) conversion not yet supported (I3: str_from_rune / str_from_bytes)")
+			if len(c.Args) != 1 {
+				return "", e.refuse(c.Pos(), "string needs 1 arg")
+			}
+			return e.stringConv(c.Args[0], c.Pos())
 		}
 	}
 	// Call arguments: when the callee is a named function whose i-th
@@ -442,6 +445,92 @@ func (e *emitter) call(c *ast.CallExpr) (string, error) {
 		args = append(args, v)
 	}
 	return fmt.Sprintf("%s(%s)", id.Name, strings.Join(args, ", ")), nil
+}
+
+// stringConv emits a string(x) conversion via the I3c SLA layer
+// (sla_std/str.sla). Classification is by the argument's UNDERLYING type,
+// so named types work: fmt.buffer ([]byte), json.Number / jsontext.Pointer
+// (string). Sets useStr for the converting forms.
+func (e *emitter) stringConv(x ast.Expr, pos token.Pos) (string, error) {
+	at := e.info.TypeOf(x)
+	if at == nil {
+		return "", e.refuse(pos, "string conversion of unknown type")
+	}
+	switch u := at.Underlying().(type) {
+	case *types.Slice:
+		if b, ok := u.Elem().Underlying().(*types.Basic); ok && b.Kind() == types.Uint8 {
+			v, err := e.expr(x)
+			if err != nil {
+				return "", err
+			}
+			e.useStr = true
+			return fmt.Sprintf("str_from_bytes_v(%s)", v), nil
+		}
+		return "", e.refuse(pos, "string(%s) conversion not yet supported (I3: only []byte)", at)
+	case *types.Basic:
+		if u.Kind() == types.String || u.Kind() == types.UntypedString {
+			// Identity: string(s) where s is already a string
+			// (incl. named string types: json.Number, jsontext.Pointer).
+			return e.strExpr(x)
+		}
+		if u.Info()&types.IsInteger != 0 {
+			switch u.Kind() {
+			case types.Int32, types.Int8, types.Int16, types.Uint8, types.Uint16, types.Uint32, types.UntypedRune, types.UntypedInt:
+				// Untyped constants: verify the value fits i32 before
+				// emitting `as i32` — a wider value would wrap silently
+				// (Go yields U+FFFD for out-of-range code points).
+				if u.Kind() == types.UntypedInt || u.Kind() == types.UntypedRune {
+					if err := e.checkRuneConst(x, pos); err != nil {
+						return "", err
+					}
+				}
+				v, err := e.expr(x)
+				if err != nil {
+					return "", err
+				}
+				e.useStr = true
+				return fmt.Sprintf("str_from_rune(%s as i32)", v), nil
+			default:
+				return "", e.refuse(pos, "string(%s) conversion not yet supported (I3: 64-bit integer)", at)
+			}
+		}
+		return "", e.refuse(pos, "string(%s) conversion not yet supported (I3)", at)
+	default:
+		return "", e.refuse(pos, "string(%s) conversion not yet supported (I3)", at)
+	}
+}
+
+// checkRuneConst verifies an untyped rune/int constant fits in i32, so
+// `as i32` in the emitted code cannot wrap it silently. CHAR literals fold
+// to a code point in e.expr (always in range); INT literals are checked
+// from their text; named constants resolve via *types.Const. Anything else
+// (a computed constant expression) refuses loudly.
+func (e *emitter) checkRuneConst(x ast.Expr, pos token.Pos) error {
+	switch ex := x.(type) {
+	case *ast.BasicLit:
+		if ex.Kind == token.CHAR {
+			return nil
+		}
+		if ex.Kind != token.INT {
+			return e.refuse(pos, "string() of non-integer constant not yet supported (I3)")
+		}
+		n, err := strconv.ParseInt(ex.Value, 0, 64)
+		if err != nil || n > 2147483647 || n < -2147483648 {
+			return e.refuse(pos, "string() integer constant out of i32 range (I3)")
+		}
+		return nil
+	case *ast.Ident:
+		if c, ok := e.info.Uses[ex].(*types.Const); ok {
+			n, err := strconv.ParseInt(c.Val().String(), 10, 64)
+			if err != nil || n > 2147483647 || n < -2147483648 {
+				return e.refuse(pos, "string() integer constant out of i32 range (I3)")
+			}
+			return nil
+		}
+		return e.refuse(pos, "string() of non-literal constant not yet supported (I3)")
+	default:
+		return e.refuse(pos, "string() of computed constant expression not yet supported (I3)")
+	}
 }
 
 // fmtPrintf lowers fmt.Printf with a string-literal format to a single

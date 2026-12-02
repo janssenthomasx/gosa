@@ -229,11 +229,11 @@ func (e *emitter) yieldsStrScan(x ast.Expr, strNames map[string]bool) bool {
 	case *ast.SliceExpr:
 		return true
 	case *ast.CallExpr:
-		// Builtin conversions do not yield Str (string(x) is not
-		// supported by the Str surface); user functions return Str.
+		// Builtin conversions do not yield Str; user functions return Str.
+		// string(x) DOES yield Str now (I3d converts it via str_from_*).
 		if id, ok := ex.Fun.(*ast.Ident); ok {
 			switch id.Name {
-			case "len", "string", "byte", "rune", "int", "int8", "int16", "int32",
+			case "len", "byte", "rune", "int", "int8", "int16", "int32",
 				"int64", "uint", "uint8", "uint16", "uint32", "uint64", "append",
 				"make", "delete", "cap", "copy", "panic", "print", "println":
 				return false
