@@ -5,6 +5,7 @@ import (
 	"go/ast"
 	"go/token"
 	"go/types"
+	"strings"
 )
 
 // isMakeOrAppend reports whether x is a make()/append() call needing
@@ -752,6 +753,9 @@ func (e *emitter) switchStmt(st *ast.SwitchStmt) error {
 	if st.Tag == nil {
 		return e.refuse(st.Pos(), "tagless switch not yet supported")
 	}
+	if e.switchNeedsStr(st) {
+		return e.switchString(st)
+	}
 	tag, err := e.expr(st.Tag)
 	if err != nil {
 		return err
@@ -800,6 +804,166 @@ func (e *emitter) switchStmt(st *ast.SwitchStmt) error {
 	e.ind--
 	e.line("};")
 	return nil
+}
+
+// switchNeedsStr reports whether a string switch needs the Str chain
+// (I5): the tag yields Str, or any case pattern yields Str. A native
+// tag with native patterns keeps the existing SLA switch (p_switch).
+func (e *emitter) switchNeedsStr(st *ast.SwitchStmt) bool {
+	if e.isString(e.info.TypeOf(st.Tag)) && e.yieldsStr(st.Tag) {
+		return true
+	}
+	for _, cs := range st.Body.List {
+		cc := cs.(*ast.CaseClause)
+		for _, cv := range cc.List {
+			if e.isString(e.info.TypeOf(cv)) && e.yieldsStr(cv) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// switchString emits `switch s` over a string as an if/else chain with
+// str_equal (G6, I5). SLA switch cannot compare Str structs by value --
+// probed first-hand (i5_switch_probe.sla): a Str scrutinee with Str
+// struct-literal patterns compiles and runs but NEVER matches (both
+// pick("b") and pick("z") fell to default), so the tag and every case
+// pattern go through strExpr to Str and compare with str_equal. Multiple
+// patterns in one case join with ||. A `break` that would target the
+// switch cannot survive the lowering (it would break an enclosing loop
+// or fail to compile), so it refuses loudly; direct breaks are already
+// truncated by caseBody, nested ones are caught by hasSwitchBreak.
+func (e *emitter) switchString(st *ast.SwitchStmt) error {
+	type switchCase struct {
+		pats []ast.Expr
+		body []ast.Stmt
+	}
+	var cases []switchCase
+	var defBody []ast.Stmt
+	hasDefault := false
+	for _, cs := range st.Body.List {
+		cc := cs.(*ast.CaseClause)
+		if cc.List == nil {
+			hasDefault = true
+			defBody = cc.Body
+			continue
+		}
+		if hasSwitchBreak(cc.Body) {
+			return e.refuse(st.Pos(), "switch on string with break not yet supported (I5)")
+		}
+		for _, p := range cc.List {
+			if !e.isString(e.info.TypeOf(p)) {
+				return e.refuse(st.Pos(), "switch on string with non-string case not yet supported (I5)")
+			}
+		}
+		cases = append(cases, switchCase{pats: cc.List, body: cc.Body})
+	}
+	if hasDefault && hasSwitchBreak(defBody) {
+		return e.refuse(st.Pos(), "switch on string with break not yet supported (I5)")
+	}
+	if len(cases) == 0 {
+		// Only a default: the tag is still evaluated once (Go
+		// semantics), then the default body always runs.
+		tagv, err := e.strExpr(st.Tag)
+		if err != nil {
+			return err
+		}
+		e.useStr = true
+		e.line("%s;", tagv)
+		return e.caseBody(defBody)
+	}
+	tagv, err := e.strExpr(st.Tag)
+	if err != nil {
+		return err
+	}
+	e.useStr = true
+	tv := e.tmp()
+	e.line("let %s = %s;", tv, tagv)
+	for i, c := range cases {
+		var conds []string
+		for _, p := range c.pats {
+			pv, err := e.strExpr(p)
+			if err != nil {
+				return err
+			}
+			conds = append(conds, fmt.Sprintf("str_equal(%s, %s)", tv, pv))
+		}
+		cond := strings.Join(conds, " || ")
+		if i == 0 {
+			e.line("if %s {", cond)
+		} else {
+			e.line("} else if %s {", cond)
+		}
+		e.ind++
+		if err := e.caseBody(c.body); err != nil {
+			return err
+		}
+		e.ind--
+	}
+	if hasDefault {
+		e.line("} else {")
+		e.ind++
+		if err := e.caseBody(defBody); err != nil {
+			return err
+		}
+		e.ind--
+	}
+	e.line("};")
+	return nil
+}
+
+// hasSwitchBreak reports whether a case body contains an unlabelled break
+// that would target the enclosing switch (not enclosed in a for/range/
+// select/switch/funcLit). Such a break cannot survive the if/else-chain
+// lowering of switchString.
+func hasSwitchBreak(body []ast.Stmt) bool {
+	for _, s := range body {
+		if stmtHasSwitchBreak(s, false) {
+			return true
+		}
+	}
+	return false
+}
+
+func stmtHasSwitchBreak(s ast.Stmt, enclosed bool) bool {
+	switch n := s.(type) {
+	case *ast.BranchStmt:
+		return n.Tok == token.BREAK && n.Label == nil && !enclosed
+	case *ast.BlockStmt:
+		for _, x := range n.List {
+			if stmtHasSwitchBreak(x, enclosed) {
+				return true
+			}
+		}
+	case *ast.IfStmt:
+		for _, x := range n.Body.List {
+			if stmtHasSwitchBreak(x, enclosed) {
+				return true
+			}
+		}
+		if n.Else != nil {
+			switch els := n.Else.(type) {
+			case *ast.BlockStmt:
+				for _, x := range els.List {
+					if stmtHasSwitchBreak(x, enclosed) {
+						return true
+					}
+				}
+			case *ast.IfStmt:
+				if stmtHasSwitchBreak(els, enclosed) {
+					return true
+				}
+			}
+		}
+	case *ast.ForStmt, *ast.RangeStmt:
+		return false // breaks inside target the loop, not the switch
+	case *ast.SwitchStmt, *ast.SelectStmt:
+		return false // breaks inside target the inner switch/select
+	case *ast.LabeledStmt:
+		return stmtHasSwitchBreak(n.Stmt, enclosed)
+	}
+	return false
 }
 
 // caseBody emits a case's statements; a break truncates the rest (Go semantics:
