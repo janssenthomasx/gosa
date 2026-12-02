@@ -258,15 +258,24 @@ func (e *emitter) yieldsStrScan(x ast.Expr, strNames map[string]bool) bool {
 // c1). Sets useStr.
 //
 // EXCEPTION — Vec elements: a Vec<Str> stores pointers to heap Str
-// structs, and the lowering passes a variable-index element's pointer
-// straight to a by-value callee, which frees it and dangles the element
-// (constant indices happen to be copied first; variable ones are not —
-// probe I/G/P + gp6.sa evidence: tmp_252 passed raw to str_equal, freed
-// there, double-free on the next use). So a Vec element is copied field
-// by field into a fresh Str literal: the callee frees only the copy.
-// (Root cause is a lowering bug — variable-index Vec elements are not
-// copied for by-value struct args — flagged to Muse for the plugin layer;
-// this copy keeps the Str batch self-contained.)
+// structs, and the lowering used to pass a variable-index element's
+// pointer straight to a by-value callee, which freed it and dangled
+// the element (constant indices happen to be copied first; variable
+// ones were not — probe I/G/P + gp6.sa evidence: tmp_252 passed raw
+// to str_equal, freed there, double-free on the next use). That
+// lowering bug is FIXED at the plugin layer by D22
+// (DEF-VECSTR-INDEX-COPY, sa_plugin_sla 4c4f58be): codegen now copies
+// a direct index-expression argument at the by-value call boundary —
+// verified by the D22 re-run (probes G/I/P green, cross-p6 8/20 =
+// Go oracle; WAVE2-STR-D22-RERUN-170.md). The field-by-field copy
+// here is nevertheless RETAINED: strExpr is position-blind, and the
+// same copy also protects return expressions (a move out of the Vec
+// element, which no call-boundary fix covers) and aliased flows, so
+// dropping it wholesale would remove protection from those positions.
+// As-is the copy is redundant-but-harmless for direct call args
+// (D22 copies the copy). Known shape outside D22 coverage: the
+// let-bound alias form (probe W8) still double-frees; the emitter
+// never emits it.
 func (e *emitter) strExpr(x ast.Expr) (string, error) {
 	e.useStr = true
 	if e.yieldsStr(x) {
