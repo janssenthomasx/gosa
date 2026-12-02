@@ -54,14 +54,25 @@ struct GoRune {
 }
 
 // ---------- shared byte helpers ----------
+// FIX 2026-12-03 (segment 3, Muse 29045): the void Vec-append
+// helpers below used to take their destination by value and
+// push into it with no return. At runtime that is a no-op:
+// the caller's Vec never sees the bytes (probe2: len stays 1),
+// which is why FormatInt(-123) returned just "-" and why
+// FormatFloat/Quote/Unquote lost their rendered bytes. Every
+// helper here now RETURNS the Vec and every call site rebinds
+// (probe3: return+rebind works, including a loop inside the
+// helper). The 16 `.clone()`-as-append-target sites are gone
+// as part of the same change (clone() is an independent copy,
+// so appends into it were discarded too).
 
-fn __go_sc_append(dst: Vec<u8>, src: Vec<u8>) -> void {
+fn __go_sc_append(dst: Vec<u8>, src: Vec<u8>) -> Vec<u8> {
     let i = 0;
     while i < len(src) {
         dst.push(src[i]);
         i = i + 1;
     }
-    return;
+    return dst;
 }
 
 fn __go_sc_lit(s: Vec<u8>, b: u8) -> Vec<u8> {
@@ -129,11 +140,11 @@ fn __go_sc_num_error(fn_name: Vec<u8>, s: Vec<u8>, kind: i64) -> ptr {
     };
     let cause = go_errors_new_with_id(cause_text, tid);
     let msg = __go_sc_lit_prefix();
-    __go_sc_append(msg, fn_name);
-    __go_sc_append(msg, __go_sc_lit_parsing());
-    __go_sc_append(msg, go_strconv_quote(s));
-    __go_sc_append(msg, __go_sc_lit_colon_space());
-    __go_sc_append(msg, cause_text);
+    msg = __go_sc_append(msg, fn_name);
+    msg = __go_sc_append(msg, __go_sc_lit_parsing());
+    msg = __go_sc_append(msg, go_strconv_quote(s));
+    msg = __go_sc_append(msg, __go_sc_lit_colon_space());
+    msg = __go_sc_append(msg, cause_text);
     let outer = go_errors_new_wrap(msg, cause);
     go_errors_set_target(outer, tid);
     return outer;
@@ -227,7 +238,7 @@ fn __go_utf8_decode(b: Vec<u8>, i: i64) -> GoRune {
 // Append the UTF-8 encoding of rune r to out. Runes
 // outside the valid range encode as U+FFFD (Go's
 // utf8.EncodeRune behaviour for invalid runes).
-fn __go_utf8_append(out: Vec<u8>, r: i64) -> void {
+fn __go_utf8_append(out: Vec<u8>, r: i64) -> Vec<u8> {
     let v = r;
     if v < 0 { v = 65533; };
     if v > 1114111 { v = 65533; };
@@ -236,24 +247,24 @@ fn __go_utf8_append(out: Vec<u8>, r: i64) -> void {
     };
     if v < 128 {
         out.push(v as u8);
-        return;
+        return out;
     };
     if v < 2048 {
         out.push((192 | (v >> 6)) as u8);
         out.push((128 | (v & 63)) as u8);
-        return;
+        return out;
     };
     if v < 65536 {
         out.push((224 | (v >> 12)) as u8);
         out.push((128 | ((v >> 6) & 63)) as u8);
         out.push((128 | (v & 63)) as u8);
-        return;
+        return out;
     };
     out.push((240 | (v >> 18)) as u8);
     out.push((128 | ((v >> 12) & 63)) as u8);
     out.push((128 | ((v >> 6) & 63)) as u8);
     out.push((128 | (v & 63)) as u8);
-    return;
+    return out;
 }
 
 fn __go_utf8_rune_count(b: Vec<u8>) -> i64 {
@@ -304,19 +315,19 @@ fn go_strconv_format_int(v: i64, base: i64) -> Vec<u8> {
     let mag = 0u64 - (v as u64);
     let out = Vec::new();
     out.push(45u8);
-    __go_sc_append(out.clone(), go_strconv_format_uint(mag, base));
+    out = __go_sc_append(out, go_strconv_format_uint(mag, base));
     return out;
 }
 
 // strconv.AppendUint(dst []byte, i uint64, base int)
 fn go_strconv_append_uint(dst: Vec<u8>, v: u64, base: i64) -> Vec<u8> {
-    __go_sc_append(dst, go_strconv_format_uint(v, base));
+    dst = __go_sc_append(dst, go_strconv_format_uint(v, base));
     return dst;
 }
 
 // strconv.AppendInt(dst []byte, i int64, base int)
 fn go_strconv_append_int(dst: Vec<u8>, v: i64, base: i64) -> Vec<u8> {
-    __go_sc_append(dst, go_strconv_format_int(v, base));
+    dst = __go_sc_append(dst, go_strconv_format_int(v, base));
     return dst;
 }
 
@@ -344,12 +355,20 @@ fn __go_sc_digit_val(c: i64) -> i64 {
 // an underscore must sit between digits, or right
 // after a 0x/0o/0b prefix, and the string may neither
 // start nor end with one (start = after the prefix).
-fn __go_sc_underscore_ok(s: Vec<u8>, lo: i64, hi: i64) -> bool {
+fn __go_sc_underscore_ok(s: Vec<u8>, lo: i64, hi: i64, is_float: bool) -> bool {
     let i = lo;
     let prev_digit = false;
-    if lo > 0 {
-        // a base prefix counts as a digit-side anchor
-        prev_digit = true;
+    if lo >= 2 {
+        // a 0x/0o/0b base prefix right before lo counts
+        // as a digit-side anchor (so "0x_1" is legal);
+        // a bare sign does NOT anchor (Go rejects
+        // "-_1" and "+_1" as syntax errors).
+        if s[lo - 2] as i64 == 48 {
+            let pc = s[lo - 1] as i64;
+            if pc == 120 || pc == 88 || pc == 111 || pc == 79 || pc == 98 || pc == 66 {
+                prev_digit = true;
+            };
+        };
     };
     while i < hi {
         let c = s[i] as i64;
@@ -358,10 +377,34 @@ fn __go_sc_underscore_ok(s: Vec<u8>, lo: i64, hi: i64) -> bool {
             if i + 1 >= hi { return false; };
             let nx = __go_sc_digit_val(s[i + 1] as i64);
             if nx < 0 { return false; };
+            if is_float {
+                // decimal floats: the char after '_'
+                // must be a decimal digit -- 'e' is not
+                // one, so Go rejects "1.5_e3" (and
+                // "1e_5" via prev_digit). Hex floats
+                // never reach this checker (the hex path
+                // has its own scanner, no underscore_ok).
+                if nx > 9 { return false; };
+            };
             prev_digit = false;
         } else {
-            if __go_sc_digit_val(c) < 0 { return false; };
-            prev_digit = true;
+            if is_float {
+                // ParseFloat passes the whole literal:
+                // '.', 'e'/'E', '+'/'-' are separators
+                // (a digit must follow an underscore, and
+                // an underscore must follow a digit).
+                // 'e' is a separator here, NOT a hex digit:
+                // Go rejects "1e_5" (underscore after e).
+                if c == 46 || c == 101 || c == 69 || c == 43 || c == 45 {
+                    prev_digit = false;
+                } else {
+                    if __go_sc_digit_val(c) < 0 { return false; };
+                    prev_digit = true;
+                };
+            } else {
+                if __go_sc_digit_val(c) < 0 { return false; };
+                prev_digit = true;
+            };
         };
         i = i + 1;
     }
@@ -373,7 +416,7 @@ fn __go_sc_underscore_ok(s: Vec<u8>, lo: i64, hi: i64) -> bool {
 // scan runs over s[dlo..dhi]. base is already resolved
 // (2..36). Returns (value, kind): kind 0 ok, 1 syntax,
 // 2 range (value is then the clamped bitsize max).
-fn __go_sc_parse_uint_digits(s: Vec<u8>, dlo: i64, dhi: i64, base: i64, bit_size: i64) -> GoConvU64 {
+fn __go_sc_parse_uint_digits(s: Vec<u8>, dlo: i64, dhi: i64, base: i64, bit_size: i64, allow_us: bool) -> GoConvU64 {
     if dlo >= dhi {
         return GoConvU64 { v: 0, err: __go_sc_num_error(__go_sc_fn_parse_uint(), s, 0) };
     };
@@ -390,7 +433,13 @@ fn __go_sc_parse_uint_digits(s: Vec<u8>, dlo: i64, dhi: i64, base: i64, bit_size
     while i < dhi {
         let c = s[i] as i64;
         if c == 95 {
-            // underscores were validated by the caller
+            // underscores are only legal when the base
+            // was inferred (base 0): the caller validated
+            // placement with underscore_ok. An explicit
+            // base rejects every underscore (Go).
+            if !allow_us {
+                return GoConvU64 { v: 0, err: __go_sc_num_error(__go_sc_fn_parse_uint(), s, 0) };
+            };
             i = i + 1;
             continue;
         };
@@ -495,15 +544,21 @@ fn go_strconv_parse_uint(s: Vec<u8>, base: i64, bit_size: i64) -> GoConvU64 {
     if s[0] as i64 == 45 {
         return GoConvU64 { v: 0, err: __go_sc_num_error(__go_sc_fn_parse_uint(), s, 0) };
     };
+    // Go rejects ANY sign prefix for ParseUint
+    // ("a sign prefix is not permitted"); ParseInt
+    // and Atoi keep accepting '+' (Go accepts it).
+    if s[0] as i64 == 43 {
+        return GoConvU64 { v: 0, err: __go_sc_num_error(__go_sc_fn_parse_uint(), s, 0) };
+    };
     let pre = __go_sc_scan_prefix(s, base, false);
     let dlo = ((pre.v >> 8) & 255) as i64;
     let b = ((pre.v >> 32) & 255) as i64;
     if base == 0 {
-        if !__go_sc_underscore_ok(s, dlo, len(s)) {
+        if !__go_sc_underscore_ok(s, dlo, len(s), false) {
             return GoConvU64 { v: 0, err: __go_sc_num_error(__go_sc_fn_parse_uint(), s, 0) };
         };
     };
-    let r = __go_sc_parse_uint_digits(s, dlo, len(s), b, bs);
+    let r = __go_sc_parse_uint_digits(s, dlo, len(s), b, bs, base == 0);
     if r.err != go_errors_nil() {
         // re-stamp with the ParseUint fn name (the digit
         // scanner already used it) and clamp semantics
@@ -529,11 +584,11 @@ fn go_strconv_parse_int(s: Vec<u8>, base: i64, bit_size: i64) -> GoConvI64 {
     let dlo = ((pre.v >> 8) & 255) as i64;
     let b = ((pre.v >> 32) & 255) as i64;
     if base == 0 {
-        if !__go_sc_underscore_ok(s, dlo, len(s)) {
+        if !__go_sc_underscore_ok(s, dlo, len(s), false) {
             return GoConvI64 { v: 0, err: __go_sc_num_error(__go_sc_fn_parse_int(), s, 0) };
         };
     };
-    let ur = __go_sc_parse_uint_digits(s, dlo, len(s), b, 64);
+    let ur = __go_sc_parse_uint_digits(s, dlo, len(s), b, 64, base == 0);
     if ur.err != go_errors_nil() {
         // distinguish syntax from range by target id
         if go_errors_target_id(ur.err) == 900001 {
@@ -653,7 +708,7 @@ fn go_strconv_parse_bool(s: Vec<u8>) -> GoConvBool {
 
 // strconv.AppendBool(dst []byte, b bool) []byte
 fn go_strconv_append_bool(dst: Vec<u8>, v: bool) -> Vec<u8> {
-    __go_sc_append(dst, go_strconv_format_bool(v));
+    dst = __go_sc_append(dst, go_strconv_format_bool(v));
     return dst;
 }
 
@@ -665,27 +720,27 @@ fn __go_sc_hex_lower(d: i64) -> u8 {
 }
 
 // Append \xHH for one byte.
-fn __go_sc_append_hex_escape(out: Vec<u8>, b: i64) -> void {
+fn __go_sc_append_hex_escape(out: Vec<u8>, b: i64) -> Vec<u8> {
     out.push(92u8);
     out.push(120u8);
     out.push(__go_sc_hex_lower((b >> 4) & 15));
     out.push(__go_sc_hex_lower(b & 15));
-    return;
+    return out;
 }
 
 // Append \uXXXX (exactly 4 digits).
-fn __go_sc_append_u_escape(out: Vec<u8>, r: i64) -> void {
+fn __go_sc_append_u_escape(out: Vec<u8>, r: i64) -> Vec<u8> {
     out.push(92u8);
     out.push(117u8);
     out.push(__go_sc_hex_lower((r >> 12) & 15));
     out.push(__go_sc_hex_lower((r >> 8) & 15));
     out.push(__go_sc_hex_lower((r >> 4) & 15));
     out.push(__go_sc_hex_lower(r & 15));
-    return;
+    return out;
 }
 
 // Append \UXXXXXXXX (exactly 8 digits).
-fn __go_sc_append_big_u_escape(out: Vec<u8>, r: i64) -> void {
+fn __go_sc_append_big_u_escape(out: Vec<u8>, r: i64) -> Vec<u8> {
     out.push(92u8);
     out.push(85u8);
     out.push(__go_sc_hex_lower((r >> 28) & 15));
@@ -696,7 +751,7 @@ fn __go_sc_append_big_u_escape(out: Vec<u8>, r: i64) -> void {
     out.push(__go_sc_hex_lower((r >> 8) & 15));
     out.push(__go_sc_hex_lower((r >> 4) & 15));
     out.push(__go_sc_hex_lower(r & 15));
-    return;
+    return out;
 }
 
 // Go's strconv.IsPrint, approximated: ASCII printable
@@ -717,8 +772,7 @@ fn __go_sc_is_print(r: i64) -> bool {
 
 // Append the escaped form of the rune at b[i]
 // (already decoded as d) inside a quoted string.
-// Returns nothing; appends to out.
-fn __go_sc_append_quoted_rune(out: Vec<u8>, d: GoRune, ascii_only: bool) -> void {
+fn __go_sc_append_quoted_rune(out: Vec<u8>, d: GoRune, ascii_only: bool) -> Vec<u8> {
     let r = d.r;
     if !d.ok {
         // invalid byte: \xHH of the raw byte is emitted
@@ -726,44 +780,44 @@ fn __go_sc_append_quoted_rune(out: Vec<u8>, d: GoRune, ascii_only: bool) -> void
         // the byte value in r when < 256 only for the
         // ASCII case; decode marks r=65533, so the
         // caller handles invalid bytes separately)
-        __go_sc_append_u_escape(out, 65533);
-        return;
+        out = __go_sc_append_u_escape(out, 65533);
+        return out;
     };
-    if r == 34 { out.push(92u8); out.push(34u8); return; };
-    if r == 92 { out.push(92u8); out.push(92u8); return; };
-    if r == 7 { out.push(92u8); out.push(97u8); return; };
-    if r == 8 { out.push(92u8); out.push(98u8); return; };
-    if r == 12 { out.push(92u8); out.push(102u8); return; };
-    if r == 10 { out.push(92u8); out.push(110u8); return; };
-    if r == 13 { out.push(92u8); out.push(114u8); return; };
-    if r == 9 { out.push(92u8); out.push(116u8); return; };
-    if r == 11 { out.push(92u8); out.push(118u8); return; };
+    if r == 34 { out.push(92u8); out.push(34u8); return out; };
+    if r == 92 { out.push(92u8); out.push(92u8); return out; };
+    if r == 7 { out.push(92u8); out.push(97u8); return out; };
+    if r == 8 { out.push(92u8); out.push(98u8); return out; };
+    if r == 12 { out.push(92u8); out.push(102u8); return out; };
+    if r == 10 { out.push(92u8); out.push(110u8); return out; };
+    if r == 13 { out.push(92u8); out.push(114u8); return out; };
+    if r == 9 { out.push(92u8); out.push(116u8); return out; };
+    if r == 11 { out.push(92u8); out.push(118u8); return out; };
     if __go_sc_is_print(r) {
         if ascii_only {
             if r > 126 {
                 if r < 65536 {
-                    __go_sc_append_u_escape(out, r);
+                    out = __go_sc_append_u_escape(out, r);
                 } else {
-                    __go_sc_append_big_u_escape(out, r);
+                    out = __go_sc_append_big_u_escape(out, r);
                 };
-                return;
+                return out;
             };
         };
-        __go_utf8_append(out, r);
-        return;
+        out = __go_utf8_append(out, r);
+        return out;
     };
     if r < 256 {
         if r < 128 {
-            __go_sc_append_hex_escape(out, r);
-            return;
+            out = __go_sc_append_hex_escape(out, r);
+            return out;
         };
     };
     if r < 65536 {
-        __go_sc_append_u_escape(out, r);
-        return;
+        out = __go_sc_append_u_escape(out, r);
+        return out;
     };
-    __go_sc_append_big_u_escape(out, r);
-    return;
+    out = __go_sc_append_big_u_escape(out, r);
+    return out;
 }
 
 fn __go_sc_quote_impl(s: Vec<u8>, ascii_only: bool) -> Vec<u8> {
@@ -773,11 +827,11 @@ fn __go_sc_quote_impl(s: Vec<u8>, ascii_only: bool) -> Vec<u8> {
     while i < len(s) {
         let d = __go_utf8_decode(s, i);
         if !d.ok {
-            __go_sc_append_hex_escape(out, s[i] as i64);
+            out = __go_sc_append_hex_escape(out, s[i] as i64);
             i = i + 1;
             continue;
         };
-        __go_sc_append_quoted_rune(out, d, ascii_only);
+        out = __go_sc_append_quoted_rune(out, d, ascii_only);
         i = i + d.size;
     }
     out.push(34u8);
@@ -796,12 +850,12 @@ fn go_strconv_quote_to_ascii(s: Vec<u8>) -> Vec<u8> {
 
 // AppendQuote / AppendQuoteToASCII
 fn go_strconv_append_quote(dst: Vec<u8>, s: Vec<u8>) -> Vec<u8> {
-    __go_sc_append(dst, go_strconv_quote(s));
+    dst = __go_sc_append(dst, go_strconv_quote(s));
     return dst;
 }
 
 fn go_strconv_append_quote_to_ascii(dst: Vec<u8>, s: Vec<u8>) -> Vec<u8> {
-    __go_sc_append(dst, go_strconv_quote_to_ascii(s));
+    dst = __go_sc_append(dst, go_strconv_quote_to_ascii(s));
     return dst;
 }
 
@@ -817,7 +871,7 @@ fn go_strconv_quote_rune(r: i64) -> Vec<u8> {
         out.push(39u8);
         return out;
     };
-    __go_sc_append_quoted_rune(out, d, false);
+    out = __go_sc_append_quoted_rune(out, d, false);
     out.push(39u8);
     return out;
 }
@@ -831,72 +885,81 @@ fn __go_sc_unquote_err() -> ptr {
 // Parse the escape after a backslash at s[i]
 // (s[i] == '\\'). Appends the decoded bytes to out
 // and returns the index just past the escape, or -1
-// on a syntax error.
-fn __go_sc_unquote_escape(s: Vec<u8>, i: i64, out: Vec<u8>) -> i64 {
+// on a syntax error. The output Vec rides along in
+// the returned step: pushes onto a by-value Vec
+// parameter never reach the caller otherwise
+// (same family as the void-append helpers, FIX
+// 2026-12-03 segment 3).
+struct GoUnquoteStep {
+    ni: i64,
+    out: Vec<u8>,
+}
+
+fn __go_sc_unquote_escape(s: Vec<u8>, i: i64, out: Vec<u8>) -> GoUnquoteStep {
     let j = i + 1;
-    if j >= len(s) { return -1; };
+    if j >= len(s) { return GoUnquoteStep { ni: -1, out: out }; };
     let c = s[j] as i64;
-    if c == 97 { out.push(7u8); return j + 1; };
-    if c == 98 { out.push(8u8); return j + 1; };
-    if c == 102 { out.push(12u8); return j + 1; };
-    if c == 110 { out.push(10u8); return j + 1; };
-    if c == 114 { out.push(13u8); return j + 1; };
-    if c == 116 { out.push(9u8); return j + 1; };
-    if c == 118 { out.push(11u8); return j + 1; };
-    if c == 92 { out.push(92u8); return j + 1; };
-    if c == 39 { out.push(39u8); return j + 1; };
-    if c == 34 { out.push(34u8); return j + 1; };
+    if c == 97 { out.push(7u8); return GoUnquoteStep { ni: j + 1, out: out }; };
+    if c == 98 { out.push(8u8); return GoUnquoteStep { ni: j + 1, out: out }; };
+    if c == 102 { out.push(12u8); return GoUnquoteStep { ni: j + 1, out: out }; };
+    if c == 110 { out.push(10u8); return GoUnquoteStep { ni: j + 1, out: out }; };
+    if c == 114 { out.push(13u8); return GoUnquoteStep { ni: j + 1, out: out }; };
+    if c == 116 { out.push(9u8); return GoUnquoteStep { ni: j + 1, out: out }; };
+    if c == 118 { out.push(11u8); return GoUnquoteStep { ni: j + 1, out: out }; };
+    if c == 92 { out.push(92u8); return GoUnquoteStep { ni: j + 1, out: out }; };
+    if c == 39 { out.push(39u8); return GoUnquoteStep { ni: j + 1, out: out }; };
+    if c == 34 { out.push(34u8); return GoUnquoteStep { ni: j + 1, out: out }; };
     if c == 120 {
         // \xHH
-        if j + 2 >= len(s) { return -1; };
+        if j + 2 >= len(s) { return GoUnquoteStep { ni: -1, out: out }; };
         let h1 = __go_sc_digit_val(s[j + 1] as i64);
         let h2 = __go_sc_digit_val(s[j + 2] as i64);
-        if h1 < 0 { return -1; };
-        if h2 < 0 { return -1; };
-        if h1 > 15 { return -1; };
-        if h2 > 15 { return -1; };
+        if h1 < 0 { return GoUnquoteStep { ni: -1, out: out }; };
+        if h2 < 0 { return GoUnquoteStep { ni: -1, out: out }; };
+        if h1 > 15 { return GoUnquoteStep { ni: -1, out: out }; };
+        if h2 > 15 { return GoUnquoteStep { ni: -1, out: out }; };
         out.push(((h1 << 4) | h2) as u8);
-        return j + 3;
+        return GoUnquoteStep { ni: j + 3, out: out };
     };
     if c == 117 || c == 85 {
         // \uXXXX / \UXXXXXXXX
         let ndig = 4;
         if c == 85 { ndig = 8; };
-        if j + ndig >= len(s) { return -1; };
+        if j + ndig >= len(s) { return GoUnquoteStep { ni: -1, out: out }; };
         let v = 0;
         let k = 0;
         while k < ndig {
             let h = __go_sc_digit_val(s[j + 1 + k] as i64);
-            if h < 0 { return -1; };
-            if h > 15 { return -1; };
+            if h < 0 { return GoUnquoteStep { ni: -1, out: out }; };
+            if h > 15 { return GoUnquoteStep { ni: -1, out: out }; };
             v = (v << 4) | h;
             k = k + 1;
         }
-        if v > 1114111 { return -1; };
+        if v > 1114111 { return GoUnquoteStep { ni: -1, out: out }; };
         if v >= 55296 {
-            if v <= 57343 { return -1; };
+            if v <= 57343 { return GoUnquoteStep { ni: -1, out: out }; };
         };
-        __go_utf8_append(out, v);
-        return j + 1 + ndig;
+        out = __go_utf8_append(out, v);
+        return GoUnquoteStep { ni: j + 1 + ndig, out: out };
     };
     if c >= 48 {
         if c <= 55 {
             // \ooo: exactly three octal digits, value
             // must fit in a byte
-            if j + 2 >= len(s) { return -1; };
+            if j + 2 >= len(s) { return GoUnquoteStep { ni: -1, out: out }; };
             let o1 = __go_sc_digit_val(s[j + 1] as i64);
             let o2 = __go_sc_digit_val(s[j + 2] as i64);
-            if o1 < 0 { return -1; };
-            if o2 < 0 { return -1; };
-            if o1 > 7 { return -1; };
-            if o2 > 7 { return -1; };
+            if o1 < 0 { return GoUnquoteStep { ni: -1, out: out }; };
+            if o2 < 0 { return GoUnquoteStep { ni: -1, out: out }; };
+            if o1 > 7 { return GoUnquoteStep { ni: -1, out: out }; };
+            if o2 > 7 { return GoUnquoteStep { ni: -1, out: out }; };
             let v = ((c - 48) << 6) | (o1 << 3) | o2;
-            if v > 255 { return -1; };
+            if v > 255 { return GoUnquoteStep { ni: -1, out: out }; };
             out.push(v as u8);
-            return j + 3;
+            return GoUnquoteStep { ni: j + 3, out: out };
         };
     };
-    return -1;
+    return GoUnquoteStep { ni: -1, out: out };
 }
 
 // strconv.Unquote(s string) (string, error): s must
@@ -924,20 +987,31 @@ fn go_strconv_unquote(s: Vec<u8>) -> GoConvBytes {
         let out = Vec::new();
         let i = 1;
         let end = len(s) - 1;
+        // WORKAROUND (compiler defect, minim_uq T16 vs
+        // T12/T15): passing the to-be-returned Vec `out`
+        // by value to __go_utf8_rune_count corrupted it
+        // (right len, wrong bytes) + double-free at exit,
+        // even when the q == 39 branch never executes.
+        // Track the rune count in the loop instead; never
+        // pass `out` by value without rebinding it.
+        let rune_count = 0;
         while i < end {
             let c = s[i] as i64;
             if c == 10 { return bad; };
             if c == q { return bad; };
             if c == 92 {
-                let ni = __go_sc_unquote_escape(s, i, out);
-                if ni < 0 { return bad; };
-                i = ni;
+                let st = __go_sc_unquote_escape(s, i, out);
+                if st.ni < 0 { return bad; };
+                out = st.out;
+                i = st.ni;
+                rune_count = rune_count + 1;
                 continue;
             };
             let d = __go_utf8_decode(s, i);
             if !d.ok {
                 out.push(s[i]);
                 i = i + 1;
+                rune_count = rune_count + 1;
                 continue;
             };
             let k = 0;
@@ -946,10 +1020,11 @@ fn go_strconv_unquote(s: Vec<u8>) -> GoConvBytes {
                 k = k + 1;
             }
             i = i + d.size;
+            rune_count = rune_count + 1;
         }
         if q == 39 {
             // a char literal holds exactly one rune
-            if __go_utf8_rune_count(out) != 1 { return bad; };
+            if rune_count != 1 { return bad; };
         };
         return GoConvBytes { v: out, err: go_errors_nil() };
     };
@@ -1143,7 +1218,7 @@ fn __go_sc_shortest(v: f64) -> GoShortest {
 // Render digits (0.D x 10^exp form) in 'e' style
 // with prec digits after the point; prec < 0 means
 // "all of them, trailing zeros trimmed".
-fn __go_sc_render_e(out: Vec<u8>, neg: bool, digits: Vec<u8>, exp: i64, prec: i64) -> void {
+fn __go_sc_render_e(out: Vec<u8>, neg: bool, digits: Vec<u8>, exp: i64, prec: i64) -> Vec<u8> {
     if neg { out.push(45u8); };
     let digs = digits;
     if prec >= 0 {
@@ -1173,14 +1248,14 @@ fn __go_sc_render_e(out: Vec<u8>, neg: bool, digits: Vec<u8>, exp: i64, prec: i6
         out.push(43u8);
     };
     if e < 10 { out.push(48u8); };
-    __go_sc_append(out.clone(), go_strconv_format_int(e, 10));
-    return;
+    out = __go_sc_append(out, go_strconv_format_int(e, 10));
+    return out;
 }
 
 // Render in 'f' style with prec digits after the
 // point; prec < 0 renders the shortest digits with
 // no trailing-zero padding.
-fn __go_sc_render_f(out: Vec<u8>, neg: bool, digits: Vec<u8>, exp: i64, prec: i64) -> void {
+fn __go_sc_render_f(out: Vec<u8>, neg: bool, digits: Vec<u8>, exp: i64, prec: i64) -> Vec<u8> {
     if neg { out.push(45u8); };
     // integer part: digits with index < exp
     if exp <= 0 {
@@ -1218,7 +1293,7 @@ fn __go_sc_render_f(out: Vec<u8>, neg: bool, digits: Vec<u8>, exp: i64, prec: i6
             i = i + 1;
         }
     };
-    return;
+    return out;
 }
 
 // Generate rounded digits for a fixed significant
@@ -1259,7 +1334,10 @@ fn go_strconv_format_float(v: f64, fmt_c: i64, prec: i64, bit_size: i64) -> Vec<
             if neg { out.push(45u8); };
             out.push(48u8);
             let pn = prec;
-            if pn < 0 { pn = 6; };
+            // prec < 0 means shortest: zero renders
+            // with no fraction digits ("0e+00", not
+            // "0.000000e+00").
+            if pn < 0 { pn = 0; };
             if pn > 0 {
                 out.push(46u8);
                 let i = 0;
@@ -1274,20 +1352,35 @@ fn go_strconv_format_float(v: f64, fmt_c: i64, prec: i64, bit_size: i64) -> Vec<
             out.push(48u8);
             return out;
         };
-        if fmt_c == 98 || fmt_c == 120 {
-            // 'b' / 'x': Go prints 0p-1022 / 0x0p-1022
+        if fmt_c == 98 {
+            // 'b': Go prints 0p-1074 for zero
             if neg { out.push(45u8); };
-            if fmt_c == 120 { out.push(48u8); out.push(120u8); };
             out.push(48u8);
             out.push(112u8); out.push(45u8);
-            __go_sc_append(out.clone(), go_strconv_format_int(1022, 10));
+            out = __go_sc_append(out, go_strconv_format_int(1074, 10));
+            return out;
+        };
+        if fmt_c == 120 {
+            // 'x': Go prints 0x0p+00 for zero (prec < 0),
+            // 0x0.00p+00 for prec 2, etc.
+            if neg { out.push(45u8); };
+            out.push(48u8); out.push(120u8);
+            out.push(48u8);
+            if prec > 0 {
+                out.push(46u8);
+                let zi = 0;
+                while zi < prec { out.push(48u8); zi = zi + 1; }
+            };
+            out.push(112u8); out.push(43u8); out.push(48u8); out.push(48u8);
             return out;
         };
         // 'f'
         if neg { out.push(45u8); };
         out.push(48u8);
         let pn = prec;
-        if pn < 0 { pn = 6; };
+        // prec < 0 means shortest: zero renders as
+        // plain "0" (not "0.000000").
+        if pn < 0 { pn = 0; };
         if pn > 0 {
             out.push(46u8);
             let i = 0;
@@ -1304,18 +1397,18 @@ fn go_strconv_format_float(v: f64, fmt_c: i64, prec: i64, bit_size: i64) -> Vec<
         // 'e'
         if prec < 0 {
             let sh = __go_sc_shortest(v);
-            __go_sc_render_e(out.clone(), sh.neg, sh.digits, sh.exp, -1);
+            out = __go_sc_render_e(out, sh.neg, sh.digits, sh.exp, -1);
             return out;
         };
         let de = __go_sc_digits_at(a, prec + 1);
-        __go_sc_render_e(out.clone(), neg, de.digits, de.exp, prec);
+        out = __go_sc_render_e(out, neg, de.digits, de.exp, prec);
         return out;
     };
     if fmt_c == 102 {
         // 'f'
         if prec < 0 {
             let sh = __go_sc_shortest(v);
-            __go_sc_render_f(out.clone(), sh.neg, sh.digits, sh.exp, -1);
+            out = __go_sc_render_f(out, sh.neg, sh.digits, sh.exp, -1);
             return out;
         };
         // digits needed: integer digits + prec
@@ -1335,7 +1428,7 @@ fn go_strconv_format_float(v: f64, fmt_c: i64, prec: i64, bit_size: i64) -> Vec<
             return out;
         };
         let de = __go_sc_digits_at(a, sig);
-        __go_sc_render_f(out.clone(), neg, de.digits, de.exp, prec);
+        out = __go_sc_render_f(out, neg, de.digits, de.exp, prec);
         return out;
     };
     // 'g' (and any other verb falls back to 'g',
@@ -1347,9 +1440,9 @@ fn go_strconv_format_float(v: f64, fmt_c: i64, prec: i64, bit_size: i64) -> Vec<
         // shortest: %e form for exp < -4 or >= 21
         let e = sh.exp - 1;
         if e < -4 || e >= 21 {
-            __go_sc_render_e(out.clone(), sh.neg, sh.digits, sh.exp, -1);
+            out = __go_sc_render_e(out, sh.neg, sh.digits, sh.exp, -1);
         } else {
-            __go_sc_render_f(out.clone(), sh.neg, sh.digits, sh.exp, -1);
+            out = __go_sc_render_f(out, sh.neg, sh.digits, sh.exp, -1);
         };
         return out;
     };
@@ -1369,9 +1462,9 @@ fn go_strconv_format_float(v: f64, fmt_c: i64, prec: i64, bit_size: i64) -> Vec<
     }
     let e = de.exp - 1;
     if e < -4 || e >= eprec {
-        __go_sc_render_e(out.clone(), neg, trimmed, de.exp, -1);
+        out = __go_sc_render_e(out, neg, trimmed, de.exp, -1);
     } else {
-        __go_sc_render_f(out.clone(), neg, trimmed, de.exp, -1);
+        out = __go_sc_render_f(out, neg, trimmed, de.exp, -1);
     };
     return out;
 }
@@ -1386,15 +1479,15 @@ fn __go_sc_format_b(a: f64, neg: bool) -> Vec<u8> {
     while x >= 2.0 { x = x / 2.0; e = e + 1; }
     while x < 1.0 { x = x * 2.0; e = e - 1; }
     let mant = (x * 4503599627370496.0) as u64;
-    __go_sc_append(out.clone(), go_strconv_format_uint(mant, 10));
+    out = __go_sc_append(out, go_strconv_format_uint(mant, 10));
     out.push(112u8);
     let be = e - 52;
     if be < 0 {
         out.push(45u8);
-        __go_sc_append(out.clone(), go_strconv_format_int(0 - be, 10));
+        out = __go_sc_append(out, go_strconv_format_int(0 - be, 10));
     } else {
         out.push(43u8);
-        __go_sc_append(out.clone(), go_strconv_format_int(be, 10));
+        out = __go_sc_append(out, go_strconv_format_int(be, 10));
     };
     return out;
 }
@@ -1453,17 +1546,19 @@ fn __go_sc_format_x(a: f64, neg: bool, prec: i64) -> Vec<u8> {
     out.push(112u8);
     if e < 0 {
         out.push(45u8);
-        __go_sc_append(out.clone(), go_strconv_format_int(0 - e, 10));
+        if e > -10 { out.push(48u8); };
+        out = __go_sc_append(out, go_strconv_format_int(0 - e, 10));
     } else {
         out.push(43u8);
-        __go_sc_append(out.clone(), go_strconv_format_int(e, 10));
+        if e < 10 { out.push(48u8); };
+        out = __go_sc_append(out, go_strconv_format_int(e, 10));
     };
     return out;
 }
 
 // strconv.AppendFloat(dst, f, fmt, prec, bitSize)
 fn go_strconv_append_float(dst: Vec<u8>, v: f64, fmt_c: i64, prec: i64, bit_size: i64) -> Vec<u8> {
-    __go_sc_append(dst, go_strconv_format_float(v, fmt_c, prec, bit_size));
+    dst = __go_sc_append(dst, go_strconv_format_float(v, fmt_c, prec, bit_size));
     return dst;
 }
 
@@ -1664,7 +1759,7 @@ fn go_strconv_parse_float(s: Vec<u8>, bit_size: i64) -> GoConvF64 {
     };
     if j != len(s) { return syn; };
     // underscore placement (Go literal rules)
-    if !__go_sc_underscore_ok(s, i, len(s)) {
+    if !__go_sc_underscore_ok(s, i, len(s), true) {
         // the exponent's digits also pass through the
         // same checker shape; a misplaced underscore
         // anywhere is a syntax error
@@ -1673,7 +1768,11 @@ fn go_strconv_parse_float(s: Vec<u8>, bit_size: i64) -> GoConvF64 {
     let e10 = exp_part - frac_digits + dropped;
     let sc = __go_sc_scale10(mant, e10);
     let v = sc.v;
-    if neg { v = 0.0 - v; };
+    // -0.0: 0.0 - 0.0 is +0.0, so build the negative
+    // zero explicitly (Go preserves the sign).
+    if neg {
+        if v == 0.0 { v = (0.0 - 1.0) * 0.0; } else { v = 0.0 - v; };
+    };
     if sc.range_err {
         return GoConvF64 { v: v, err: __go_sc_num_error(__go_sc_fn_parse_float(), s, 1) };
     };
@@ -1771,11 +1870,15 @@ fn __go_sc_parse_hex_float(s: Vec<u8>, i0: i64, neg: bool) -> GoConvF64 {
         }
         if v == 0.0 {
             if mant != 0 {
-                return GoConvF64 { v: 0.0, err: __go_sc_num_error(__go_sc_fn_parse_float(), s, 1) };
+                let zv = 0.0;
+                if neg { zv = (0.0 - 1.0) * 0.0; };
+                return GoConvF64 { v: zv, err: __go_sc_num_error(__go_sc_fn_parse_float(), s, 1) };
             };
         };
     };
-    if neg { v = 0.0 - v; };
+    if neg {
+        if v == 0.0 { v = (0.0 - 1.0) * 0.0; } else { v = 0.0 - v; };
+    };
     return GoConvF64 { v: v, err: go_errors_nil() };
 }
 
@@ -2267,5 +2370,260 @@ fn go_strconv_demo_num_error() -> bool {
     if r7.err == go_errors_nil() { return false; };
     if !__go_sc_demo_check_id(r7.err, 900001) { return false; };
     if !__go_sc_demo_check_msg(r7.err, __go_sc_demo_exp_parseuint_syn()) { return false; };
+    return true;
+}
+
+// ---------- demo: segment-3 fix regressions (Muse 29045) ----------
+// FIX 2026-12-03: ParseUint rejects leading '+' and '_' with an
+// explicit base; FormatInt(-123) returns "-123" (was "-");
+// FormatFloat zero branch + 'x' exponent padding; Quote/Unquote
+// and Append* verified end to end (void-append helpers now
+// return the Vec and call sites rebind).
+
+fn __go_sc_demo_s_plus80() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(43u8);
+    v.push(56u8);
+    v.push(48u8);
+    return v;
+}
+
+fn __go_sc_demo_s_8_0() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(56u8);
+    v.push(95u8);
+    v.push(48u8);
+    return v;
+}
+
+fn __go_sc_demo_s_1_2_3() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(49u8);
+    v.push(95u8);
+    v.push(50u8);
+    v.push(95u8);
+    v.push(51u8);
+    return v;
+}
+
+fn __go_sc_demo_s_minus_1() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(45u8);
+    v.push(95u8);
+    v.push(49u8);
+    return v;
+}
+
+fn __go_sc_demo_s_plus123() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(43u8);
+    v.push(49u8);
+    v.push(50u8);
+    v.push(51u8);
+    return v;
+}
+
+fn __go_sc_demo_s_1_2() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(49u8);
+    v.push(95u8);
+    v.push(50u8);
+    return v;
+}
+
+fn __go_sc_demo_s_m123() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(45u8);
+    v.push(49u8);
+    v.push(50u8);
+    v.push(51u8);
+    return v;
+}
+
+fn __go_sc_demo_s_m7b() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(45u8);
+    v.push(55u8);
+    v.push(98u8);
+    return v;
+}
+
+fn __go_sc_demo_s_min() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(45u8);
+    v.push(57u8);
+    v.push(50u8);
+    v.push(50u8);
+    v.push(51u8);
+    v.push(51u8);
+    v.push(55u8);
+    v.push(50u8);
+    v.push(48u8);
+    v.push(51u8);
+    v.push(54u8);
+    v.push(56u8);
+    v.push(53u8);
+    v.push(52u8);
+    v.push(55u8);
+    v.push(55u8);
+    v.push(53u8);
+    v.push(56u8);
+    v.push(48u8);
+    v.push(56u8);
+    return v;
+}
+
+fn __go_sc_demo_s_0p1074() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(48u8);
+    v.push(112u8);
+    v.push(45u8);
+    v.push(49u8);
+    v.push(48u8);
+    v.push(55u8);
+    v.push(52u8);
+    return v;
+}
+
+fn __go_sc_demo_s_0x0p00() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(48u8);
+    v.push(120u8);
+    v.push(48u8);
+    v.push(112u8);
+    v.push(43u8);
+    v.push(48u8);
+    v.push(48u8);
+    return v;
+}
+
+fn __go_sc_demo_s_0e00() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(48u8);
+    v.push(101u8);
+    v.push(43u8);
+    v.push(48u8);
+    v.push(48u8);
+    return v;
+}
+
+fn __go_sc_demo_s_0() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(48u8);
+    return v;
+}
+
+fn __go_sc_demo_s_1_8p00() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(48u8);
+    v.push(120u8);
+    v.push(49u8);
+    v.push(46u8);
+    v.push(56u8);
+    v.push(112u8);
+    v.push(43u8);
+    v.push(48u8);
+    v.push(48u8);
+    return v;
+}
+
+fn __go_sc_demo_s_aqb() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(97u8);
+    v.push(34u8);
+    v.push(98u8);
+    return v;
+}
+
+fn __go_sc_demo_s_x41q() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(34u8);
+    v.push(92u8);
+    v.push(120u8);
+    v.push(52u8);
+    v.push(49u8);
+    v.push(34u8);
+    return v;
+}
+
+fn __go_sc_demo_s_A() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(65u8);
+    return v;
+}
+
+fn __go_sc_demo_s_pre() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(112u8);
+    v.push(114u8);
+    v.push(101u8);
+    v.push(58u8);
+    return v;
+}
+
+fn __go_sc_demo_s_pre_m123() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(112u8);
+    v.push(114u8);
+    v.push(101u8);
+    v.push(58u8);
+    v.push(45u8);
+    v.push(49u8);
+    v.push(50u8);
+    v.push(51u8);
+    return v;
+}
+
+fn go_strconv_demo_fix3() -> bool {
+    // ParseUint rejects leading +
+    let r1 = go_strconv_parse_uint(__go_sc_demo_s_plus80(), 10, 64);
+    if r1.err == go_errors_nil() { return false; };
+    if go_errors_target_id(r1.err) != 900001 { return false; };
+    // ParseUint rejects _ with explicit base 10
+    let r2 = go_strconv_parse_uint(__go_sc_demo_s_8_0(), 10, 64);
+    if r2.err == go_errors_nil() { return false; };
+    if go_errors_target_id(r2.err) != 900001 { return false; };
+    // ParseUint accepts _ when base inferred (base 0)
+    let r3 = go_strconv_parse_uint(__go_sc_demo_s_1_2_3(), 0, 64);
+    if r3.err != go_errors_nil() { return false; };
+    if r3.v != 123u64 { return false; };
+    // ParseUint rejects -_1 (sign does not anchor _)
+    let r4 = go_strconv_parse_uint(__go_sc_demo_s_minus_1(), 0, 64);
+    if r4.err == go_errors_nil() { return false; };
+    if go_errors_target_id(r4.err) != 900001 { return false; };
+    // ParseInt still accepts leading +
+    let r5 = go_strconv_parse_int(__go_sc_demo_s_plus80(), 10, 64);
+    if r5.err != go_errors_nil() { return false; };
+    if r5.v != 80 { return false; };
+    // Atoi still accepts leading +, rejects _
+    let r6 = go_strconv_atoi(__go_sc_demo_s_plus123());
+    if r6.err != go_errors_nil() { return false; };
+    if r6.v != 123 { return false; };
+    let r7 = go_strconv_atoi(__go_sc_demo_s_1_2());
+    if r7.err == go_errors_nil() { return false; };
+    if go_errors_target_id(r7.err) != 900001 { return false; };
+    // FormatInt(-123, 10) == -123 (was just "-")
+    if !go_bytes_equal(go_strconv_format_int(-123, 10), __go_sc_demo_s_m123()) { return false; };
+    if !go_bytes_equal(go_strconv_format_int(-123, 16), __go_sc_demo_s_m7b()) { return false; };
+    if !go_bytes_equal(go_strconv_format_int((-9223372036854775807 - 1), 10), __go_sc_demo_s_min()) { return false; };
+    // FormatFloat zero branch (b/x/e/f, prec -1)
+    if !go_bytes_equal(go_strconv_format_float(0.0, 98, -1, 64), __go_sc_demo_s_0p1074()) { return false; };
+    if !go_bytes_equal(go_strconv_format_float(0.0, 120, -1, 64), __go_sc_demo_s_0x0p00()) { return false; };
+    if !go_bytes_equal(go_strconv_format_float(0.0, 101, -1, 64), __go_sc_demo_s_0e00()) { return false; };
+    if !go_bytes_equal(go_strconv_format_float(0.0, 102, -1, 64), __go_sc_demo_s_0()) { return false; };
+    // FormatFloat x exponent zero-padded to 2 digits
+    if !go_bytes_equal(go_strconv_format_float(1.5, 120, -1, 64), __go_sc_demo_s_1_8p00()) { return false; };
+    // Quote/Unquote round trip + hex escape
+    let q1 = go_strconv_quote(__go_sc_demo_s_aqb());
+    let u1 = go_strconv_unquote(q1);
+    if u1.err != go_errors_nil() { return false; };
+    if !go_bytes_equal(u1.v, __go_sc_demo_s_aqb()) { return false; };
+    let u2 = go_strconv_unquote(__go_sc_demo_s_x41q());
+    if u2.err != go_errors_nil() { return false; };
+    if !go_bytes_equal(u2.v, __go_sc_demo_s_A()) { return false; };
+    // AppendInt lands in the caller's dst (void-append fix)
+    let d = __go_sc_demo_s_pre();
+    d = go_strconv_append_int(d, -123, 10);
+    if !go_bytes_equal(d, __go_sc_demo_s_pre_m123()) { return false; };
     return true;
 }

@@ -151,7 +151,7 @@ a7febd5b6c2429b185065601d5ef4d26508a8206b911936e4cec60f7803a3e3a  gostd/path.sla
 82e7463f500d08380527e2b70b3d1bb419f3113f95e32a3182b6991ed456aa97  gostd/runtime.sla
 b9e989dfdec7618e1154a6ff234c50e61a9e2e63f71f972f0dd0e9bba60b35e9  gostd/slices.sla
 cc292904c2705743455fffdb697b5a4fe79336181720c17c28fdfa0e872bfe78  gostd/sort.sla
-6a33a3a0b0dbcbd8e7e7a8fdad03a855465803709871552b1b527d255ffd3a58  gostd/strconv.sla
+b337ae901a5cc3dcd72fb2303db3715a0300d990ac799b6f79350e4beca2d529  gostd/strconv.sla
 30989694c37c3a153276bf37eace219f827b2f2da98e192bd34a81b79a544364  gostd/strings.sla
 c5ea34568236dcf566621086a40ce74242c6d0290bb94094b78cb0bdb857fb58  gostd/sync.sla
 c5c165da086df557f285035388ed39f11ea83626be630e83df2a0fb2d70bfc14  gostd/sync_atomic.sla
@@ -242,3 +242,4 @@ Updated 2026-12-02 ~12:43x CST per Muse ruling 27842 (encoding/csv EOF chained-!
 Updated 2026-12-03 ~01:0x CST per Muse relay 23214 (net/netip batch, same terms as encoding/json/jsontext; standing rule: push directly on completion, no release wait): added gostd/net_netip.gsa and gostd/MANIFEST-net_netip.md; gosla 83/180.
 Updated 2026-12-03 ~04:2x CST per Muse relay 23214 (math/rand batch, same terms as net/netip; standing rule: push directly on completion, no release wait): added gostd/math_rand.gsa and gostd/MANIFEST-math_rand.md; gosla 84/180.
 Updated 2026-12-03 ~04:3x CST per Muse ruling 28899 (math/rand MANIFEST record fix, same terms as net/netip; standing rule: push directly on completion, no release wait): replaced the MANIFEST-math_rand.md entry line (systematic re-run PASSED rc=0, pid 3178115, GATE GREEN — was recorded as RESULT PENDING); the .gsa entry unchanged; counts unchanged at 150 entries. Pushed to gosa main in the same commit as the corrected MANIFEST.
+Updated 2026-12-03 ~05:5x CST per Muse ruling 29045 (strconv fidelity fix batch, same terms as net/netip; standing rule: push directly on completion, no release wait): replaced the gostd/strconv.sla entry line (FormatInt(-123) void-append no-op fixed to functional return+rebind; ParseUint rejects leading + and _ when base!=0; Unquote rune-count tracked in-loop per compiler-defect workaround; probe 167/167 vs Go 1.27.2); counts unchanged at 150 entries. Pushed to gosa main in the same commit as the corrected strconv file.
