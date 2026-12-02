@@ -574,6 +574,127 @@ func (e *emitter) ifStmt(st *ast.IfStmt) error {
 	return nil
 }
 
+// countdownCounter reports whether st is a countdown loop whose counter
+// must be emitted as i64, and returns the counter name.
+//
+// A Go `for i := <init>; i >= 0; i--` (post also `i -= 1` / `i = i - 1`)
+// lowers to `let i = <init>; while (i >= 0)`, but SLA infers the
+// counter's type from <init>: when <init> derives from len() — directly
+// (`len(rev) - 1`, `len(s) - len(t)`) or through a len-derived local
+// (`n := len(x); i := n - 1`) — the counter infers usize, and `i >= 0`
+// trips UnsignedZeroComparison (checker 202c762b): an unsigned value can
+// never be negative, so the comparison is always true and the loop wraps
+// to usize::MAX at 0 instead of exiting. In Go the counter is a signed
+// int that reaches -1 and exits. Emitting the counter with an explicit
+// i64 annotation restores the Go type (DM 26701: countdown counters are
+// i64; the annotation form is proven check-clean and runtime-correct,
+// including the empty-input edge where usize 0-1 wraps to -1).
+//
+// The annotation is applied only when the counter's Go type is a signed
+// integer. An unsigned Go counter is left alone so the checker flags the
+// genuine defect in the Go source instead of silently changing it.
+//
+// Scope: only a three-part for with a `:=` init is handled. A counter
+// declared outside the loop (`i := len(x) - 1; for i >= 0 { ... }`) is
+// not rewritten here — the checker still flags it if it is usize, and
+// that shape is a separate follow-up.
+func (e *emitter) countdownCounter(st *ast.ForStmt) (string, bool) {
+	// Init: single `name := <rhs>`.
+	as, ok := st.Init.(*ast.AssignStmt)
+	if !ok || as.Tok != token.DEFINE || len(as.Lhs) != 1 || len(as.Rhs) != 1 {
+		return "", false
+	}
+	id, ok := as.Lhs[0].(*ast.Ident)
+	if !ok || id.Name == "_" {
+		return "", false
+	}
+	// The counter's Go type must be a signed integer (Go int -> SLA i64).
+	if !e.isSignedIntCounter(id, as.Rhs[0]) {
+		return "", false
+	}
+	// Cond: `name >= 0`.
+	be, ok := st.Cond.(*ast.BinaryExpr)
+	if !ok || be.Op != token.GEQ {
+		return "", false
+	}
+	xid, ok := be.X.(*ast.Ident)
+	if !ok || xid.Name != id.Name {
+		return "", false
+	}
+	lit, ok := be.Y.(*ast.BasicLit)
+	if !ok || lit.Kind != token.INT || lit.Value != "0" {
+		return "", false
+	}
+	// Post: `name--`, `name -= 1`, or `name = name - 1`.
+	if !isCountdownPost(st.Post, id.Name) {
+		return "", false
+	}
+	return id.Name, true
+}
+
+// isSignedIntCounter reports whether the counter's Go type is a signed
+// integer. The declared variable's type is authoritative (an untyped
+// constant init such as `k := 7` declares int); the RHS type is the
+// fallback when the declaration is not resolved.
+func (e *emitter) isSignedIntCounter(id *ast.Ident, rhs ast.Expr) bool {
+	if obj := e.info.Defs[id]; obj != nil {
+		if v, ok := obj.(*types.Var); ok {
+			return isSignedInt(v.Type())
+		}
+	}
+	return isSignedInt(e.info.TypeOf(rhs))
+}
+
+// isSignedInt reports whether t is a signed Go integer type.
+func isSignedInt(t types.Type) bool {
+	if t == nil {
+		return false
+	}
+	b, ok := t.Underlying().(*types.Basic)
+	if !ok {
+		return false
+	}
+	switch b.Kind() {
+	case types.Int, types.Int8, types.Int16, types.Int32, types.Int64:
+		return true
+	}
+	return false
+}
+
+// isCountdownPost reports whether post decrements name by one.
+func isCountdownPost(post ast.Stmt, name string) bool {
+	switch p := post.(type) {
+	case *ast.IncDecStmt:
+		xid, ok := p.X.(*ast.Ident)
+		return ok && p.Tok == token.DEC && xid.Name == name
+	case *ast.AssignStmt:
+		if len(p.Lhs) != 1 || len(p.Rhs) != 1 {
+			return false
+		}
+		lid, ok := p.Lhs[0].(*ast.Ident)
+		if !ok || lid.Name != name {
+			return false
+		}
+		if p.Tok == token.SUB_ASSIGN {
+			lit, ok := p.Rhs[0].(*ast.BasicLit)
+			return ok && lit.Kind == token.INT && lit.Value == "1"
+		}
+		if p.Tok == token.ASSIGN {
+			be, ok := p.Rhs[0].(*ast.BinaryExpr)
+			if !ok || be.Op != token.SUB {
+				return false
+			}
+			xid, ok := be.X.(*ast.Ident)
+			if !ok || xid.Name != name {
+				return false
+			}
+			lit, ok := be.Y.(*ast.BasicLit)
+			return ok && lit.Kind == token.INT && lit.Value == "1"
+		}
+	}
+	return false
+}
+
 func (e *emitter) forStmt(st *ast.ForStmt) error {
 	// The init declaration is scoped to the for statement in Go, but it
 	// is emitted outside the while block; without a wrapping block, two
@@ -590,7 +711,17 @@ func (e *emitter) forStmt(st *ast.ForStmt) error {
 
 func (e *emitter) forStmtBody(st *ast.ForStmt) error {
 	if st.Init != nil {
-		if err := e.stmt(st.Init); err != nil {
+		if name, ok := e.countdownCounter(st); ok {
+			// Countdown loop (UZC, Muse 28493): the counter is a
+			// signed Go int, so it is emitted as i64. See
+			// countdownCounter for why the annotation is needed.
+			as := st.Init.(*ast.AssignStmt)
+			rhs, err := e.expr(as.Rhs[0])
+			if err != nil {
+				return err
+			}
+			e.line("let %s: i64 = %s;", name, rhs)
+		} else if err := e.stmt(st.Init); err != nil {
 			return err
 		}
 	}
