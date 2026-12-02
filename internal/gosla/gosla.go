@@ -255,9 +255,31 @@ func (e *emitter) yieldsStrScan(x ast.Expr, strNames map[string]bool) bool {
 // the literal site (F1: never build a Str via a helper param); other
 // native-String values are wrapped via STR_PTR/STR_LEN (locals are fine,
 // c1). Sets useStr.
+//
+// EXCEPTION — Vec elements: a Vec<Str> stores pointers to heap Str
+// structs, and the lowering passes a variable-index element's pointer
+// straight to a by-value callee, which frees it and dangles the element
+// (constant indices happen to be copied first; variable ones are not —
+// probe I/G/P + gp6.sa evidence: tmp_252 passed raw to str_equal, freed
+// there, double-free on the next use). So a Vec element is copied field
+// by field into a fresh Str literal: the callee frees only the copy.
+// (Root cause is a lowering bug — variable-index Vec elements are not
+// copied for by-value struct args — flagged to Muse for the plugin layer;
+// this copy keeps the Str batch self-contained.)
 func (e *emitter) strExpr(x ast.Expr) (string, error) {
 	e.useStr = true
 	if e.yieldsStr(x) {
+		if ix, ok := x.(*ast.IndexExpr); ok {
+			if bt := e.info.TypeOf(ix.X); bt != nil {
+				if _, isSlice := bt.Underlying().(*types.Slice); isSlice {
+					xv, err := e.expr(x)
+					if err != nil {
+						return "", err
+					}
+					return fmt.Sprintf("Str { ptr: %s.ptr, len: %s.len }", xv, xv), nil
+				}
+			}
+		}
 		return e.expr(x)
 	}
 	if lit, ok := x.(*ast.BasicLit); ok && lit.Kind == token.STRING {
@@ -272,10 +294,12 @@ func (e *emitter) strExpr(x ast.Expr) (string, error) {
 
 // lenText emits len(x) for any type. String values that hold Str use
 // str_len (u64 -> i64); native Strings and all other types use native len.
+// The Str path goes through strExpr (not e.expr) so a Vec element is
+// copied before the call — str_len frees its by-value argument.
 func (e *emitter) lenText(x ast.Expr) (string, error) {
 	if e.isString(e.info.TypeOf(x)) && e.yieldsStr(x) {
 		e.useStr = true
-		v, err := e.expr(x)
+		v, err := e.strExpr(x)
 		if err != nil {
 			return "", err
 		}

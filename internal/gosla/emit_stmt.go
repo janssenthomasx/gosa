@@ -33,22 +33,48 @@ func (e *emitter) bind(name, value string, define bool) {
 	}
 }
 
+// bindVec emits a Vec::new() binding. For a []string Vec the declaration
+// is annotated `let name: Vec<Str> = Vec::new();`: the annotation pins
+// the element type at declaration, because the codegen cannot resolve an
+// indexed field access (e.g. the Str copy form's seen[k].ptr) when the
+// element type is only inferred from a later push (probes W12/W13: an
+// unannotated Vec<Str> whose first push comes after the first indexed
+// use fails codegen with a detail-free CodegenError; the annotated form
+// builds and runs). Re-assignment (define=false) needs no annotation —
+// the type is already established.
+func (e *emitter) bindVec(name, elemTy string, define bool) {
+	if define {
+		e.line("let %s: Vec<%s> = Vec::new();", name, elemTy)
+	} else {
+		e.line("%s = Vec::new();", name)
+	}
+}
+
 // emitMakeSlice emits `Vec::new()` + zero fill for make([]T, n).
 func (e *emitter) emitMakeSlice(name string, c *ast.CallExpr, define bool) error {
 	if len(c.Args) < 1 || len(c.Args) > 2 {
 		return e.refuse(c.Pos(), "make with %d args not yet supported", len(c.Args))
 	}
 	e.useVec = true
-	e.bind(name, "Vec::new()", define)
+	st, ok := e.info.TypeOf(c.Args[0]).Underlying().(*types.Slice)
+	if !ok {
+		return e.refuse(c.Pos(), "make: unsupported slice type")
+	}
+	// A []string Vec is annotated Vec<Str> at declaration (see
+	// bindVec): the annotation pins the element type before any push
+	// or indexed use, so the codegen can resolve indexed field access
+	// on Str elements.
+	if e.isString(st.Elem()) {
+		e.useStr = true
+		e.bindVec(name, "Str", define)
+	} else {
+		e.bind(name, "Vec::new()", define)
+	}
 	if len(c.Args) == 2 {
 		// The fill value is the element type's zero value, not a
 		// hardcoded 0: make([]bool, n) must push false, make([]string, n)
 		// must push "". An element type with no renderable zero value is
 		// a located refusal, never a silent 0.
-		st, ok := e.info.TypeOf(c.Args[0]).Underlying().(*types.Slice)
-		if !ok {
-			return e.refuse(c.Pos(), "make: unsupported slice type")
-		}
 		zv, ok := e.zeroValue(st.Elem())
 		if !ok {
 			return e.refuse(c.Pos(), "make: zero value for element type %s not yet supported", st.Elem())
@@ -227,6 +253,48 @@ func (e *emitter) zeroValue(t types.Type) (string, bool) {
 	return "", false
 }
 
+// emitSliceLit emits `name = Vec::new()` + one push per element for a
+// []T{...} literal in binding position. String elements are converted
+// to Str (Vec<Str>). A slice literal anywhere else is a positioned
+// refusal (compositeLit only handles structs/arrays as expressions).
+func (e *emitter) emitSliceLit(name string, ex *ast.CompositeLit, define bool) error {
+	t := e.info.TypeOf(ex)
+	if t == nil {
+		return e.refuse(ex.Pos(), "slice literal of unknown type")
+	}
+	st, ok := t.Underlying().(*types.Slice)
+	if !ok {
+		return e.refuse(ex.Pos(), "slice literal of non-slice type")
+	}
+	e.useVec = true
+	elemStr := e.isString(st.Elem())
+	// A []string Vec is annotated Vec<Str> at declaration (see
+	// bindVec).
+	if elemStr {
+		e.useStr = true
+		e.bindVec(name, "Str", define)
+	} else {
+		e.bind(name, "Vec::new()", define)
+	}
+	for _, elt := range ex.Elts {
+		if _, isKV := elt.(*ast.KeyValueExpr); isKV {
+			return e.refuse(ex.Pos(), "indexed slice literal elements not yet supported")
+		}
+		var v string
+		var err error
+		if elemStr {
+			v, err = e.strExpr(elt)
+		} else {
+			v, err = e.expr(elt)
+		}
+		if err != nil {
+			return err
+		}
+		e.line("%s.push(%s);", name, v)
+	}
+	return nil
+}
+
 func (e *emitter) bindValue(name string, val ast.Expr, define bool) error {
 	if c := asCall(val); c != nil {
 		switch builtinName(c) {
@@ -234,6 +302,14 @@ func (e *emitter) bindValue(name string, val ast.Expr, define bool) error {
 			return e.bindMake(name, c, define)
 		case "append":
 			return e.refuse(val.Pos(), "append outside an assignment not yet supported")
+		}
+	}
+	// []T{...} literal in binding position: Vec::new() + pushes.
+	if cl, ok := val.(*ast.CompositeLit); ok {
+		if ct := e.info.TypeOf(cl); ct != nil {
+			if _, isSlice := ct.Underlying().(*types.Slice); isSlice {
+				return e.emitSliceLit(name, cl, define)
+			}
 		}
 	}
 	// String bindings: a Str-target name, or a name already holding Str,

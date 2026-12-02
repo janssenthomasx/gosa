@@ -16,6 +16,18 @@ func (e *emitter) expr(x ast.Expr) (string, error) {
 		switch ex.Kind {
 		case token.INT, token.STRING:
 			return ex.Value, nil
+		case token.CHAR:
+			// Rune literal: fold to its code point (Go rune literal).
+			// ' ' -> 32, 'a' -> 97, '\n' -> 10.
+			s, err := strconv.Unquote(ex.Value)
+			if err != nil {
+				return "", e.refuse(x.Pos(), "rune literal does not unquote")
+			}
+			r := []rune(s)
+			if len(r) != 1 {
+				return "", e.refuse(x.Pos(), "rune literal must hold one rune")
+			}
+			return fmt.Sprintf("%d", r[0]), nil
 		default:
 			return "", e.refuse(x.Pos(), "unsupported literal %s", ex.Kind)
 		}
@@ -61,6 +73,23 @@ func (e *emitter) expr(x ast.Expr) (string, error) {
 			}
 			return fmt.Sprintf("str_concat(%s, %s)", l, r), nil
 		}
+		// string equality: str_equal on the Str surface (str.sla p6
+		// additions, landed sa_plugin_sla f0cb3859). Named str_equal,
+		// not str_eq, to avoid the lowering's builtin str_eq call form.
+		if (ex.Op == token.EQL || ex.Op == token.NEQ) && (e.isString(e.info.TypeOf(ex.X)) || e.isString(e.info.TypeOf(ex.Y))) {
+			l, err := e.strExpr(ex.X)
+			if err != nil {
+				return "", err
+			}
+			r, err := e.strExpr(ex.Y)
+			if err != nil {
+				return "", err
+			}
+			if ex.Op == token.EQL {
+				return fmt.Sprintf("str_equal(%s, %s)", l, r), nil
+			}
+			return fmt.Sprintf("(!str_equal(%s, %s))", l, r), nil
+		}
 		l, err := e.expr(ex.X)
 		if err != nil {
 			return "", err
@@ -79,6 +108,8 @@ func (e *emitter) expr(x ast.Expr) (string, error) {
 		}
 	case *ast.IndexExpr:
 		return e.indexExpr(ex)
+	case *ast.SliceExpr:
+		return e.sliceExpr(ex)
 	case *ast.SelectorExpr:
 		xv, err := e.expr(ex.X)
 		if err != nil {
@@ -125,6 +156,35 @@ func (e *emitter) indexExpr(ex *ast.IndexExpr) (string, error) {
 		}
 	}
 	return fmt.Sprintf("%s[%s]", xv, iv), nil
+}
+
+func (e *emitter) sliceExpr(ex *ast.SliceExpr) (string, error) {
+	xt := e.info.TypeOf(ex.X)
+	if xt == nil || !e.isString(xt) {
+		return "", e.refuse(ex.Pos(), "slice expression on %s not yet supported (only string slicing)", xt)
+	}
+	if ex.Max != nil {
+		return "", e.refuse(ex.Pos(), "3-index string slice not yet supported")
+	}
+	if ex.Low == nil || ex.High == nil {
+		// s[:hi] / s[lo:] need an implicit bound (0 / len); the Str
+		// surface takes both bounds explicitly, so refuse loudly
+		// rather than guessing.
+		return "", e.refuse(ex.Pos(), "string slice without explicit bounds not yet supported")
+	}
+	s, err := e.strExpr(ex.X)
+	if err != nil {
+		return "", err
+	}
+	lv, err := e.expr(ex.Low)
+	if err != nil {
+		return "", err
+	}
+	hv, err := e.expr(ex.High)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("str_slice(%s, %s as u64, %s as u64)", s, lv, hv), nil
 }
 
 func (e *emitter) compositeLit(ex *ast.CompositeLit) (string, error) {
@@ -235,8 +295,10 @@ func (e *emitter) call(c *ast.CallExpr) (string, error) {
 			at := e.info.TypeOf(arg)
 			if e.isString(at) && e.yieldsStr(arg) {
 				// Str value: print via the Str surface (println of a
-				// struct would print its fields).
-				v, err := e.expr(arg)
+				// struct would print its fields). Goes through strExpr
+				// so a Vec element is copied before the call —
+				// str_println frees its by-value argument.
+				v, err := e.strExpr(arg)
 				if err != nil {
 					return "", err
 				}
