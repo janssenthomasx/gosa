@@ -398,6 +398,20 @@ func (e *emitter) call(c *ast.CallExpr) (string, error) {
 		return fmt.Sprintf("(%s as i64)", v), nil
 	case "append", "make", "delete":
 		return "", e.refuse(c.Pos(), "%s is only supported in statement position", id.Name)
+	case "string":
+		// I3 (Muse 28027): string(x) conversions refuse LOUDLY at emit
+		// for now (they currently mis-emit as a verbatim `string(...)`
+		// call that only fails at `sa check`). The conversion itself is
+		// built in the SLA layer next (str_from_rune via
+		// sa_string_from_code_point, string([]byte) via the new
+		// sa_string_from_bytes export). Only the predeclared type
+		// conversion refuses here: string(x) resolves to a
+		// *types.TypeName, not a *types.Builtin (census bug note) — a
+		// user-defined function named `string` falls through to the
+		// generic call path below.
+		if _, isConv := e.info.Uses[id].(*types.TypeName); isConv {
+			return "", e.refuse(c.Pos(), "string(x) conversion not yet supported (I3: str_from_rune / str_from_bytes)")
+		}
 	}
 	// Call arguments: when the callee is a named function whose i-th
 	// parameter is string-typed (declared Str), convert the argument
