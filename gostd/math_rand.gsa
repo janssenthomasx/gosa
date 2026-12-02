@@ -1,0 +1,2129 @@
+// math/rand v1 (Go 1.27.2) - corpus, segment 2 of the resumed package
+// line (task 170 gosla), package 85.
+// Ports: rngSource (lagged-Fibonacci 607-entry vector, bit-for-bit) as
+// GosMathRandSource (kind 0); Source/Source64 (concrete struct, no dyn
+// dispatch); Rand (all integer methods + Float64/Float32 bit patterns +
+// Perm/Shuffle/Read); top-level fns as explicit-state wrappers threading
+// GosMathRandGlobal (deterministic once seeded via go_math_rand_seed).
+// Reuses the landed go_math_bits helpers (add64 for the wrapping vec add,
+// leading_zeros64 for the float bit construction). The v2 PCG/ChaCha8
+// algorithms are DIFFERENT and do not match v1 outputs; v1's source is
+// rngSource (rng.go seedrand/Seed/Int63/Uint64) - ported here faithfully.
+// NOT ported: NormFloat64, ExpFloat64, Zipf (all need f64 arithmetic:
+// math.Log/math.Exp + ziggurat float64 tables; SLA has no f64 - a
+// soft-float library is a future line, not a corpus defect); the
+// runtimeSource default global (runtime fastrand, non-deterministic).
+// The corpus global models the GODEBUG=randseednop=0 + Seed path
+// (verified deterministic on the box: top-level draws equal
+// New(NewSource(seed)) draws). lockedSource is mutex-only; the corpus
+// uses the rngSource directly (single-threaded SLA).
+// Determinism: every oracle case uses explicit seeds. Model/mimic/XCHECK:
+// 196 cases, 2,459 values, 0 mismatches.
+// Target ids: 900456 INVALID_N (Int63n/Int31n/Intn n<=0), 900457
+// SHUFFLE_NEG (Shuffle n<0 - unreachable via the Vec<u64> signature;
+// Perm n<0). Panics: none live (next panic id stays 77657).
+// Deviations: (1) Top-level fns take an explicit GosMathRandGlobal state
+// (Go's global is auto-seeded/non-deterministic; SLA has no mutable
+// globals). (2) Shuffle takes a Vec<u64> and returns the shuffled
+// Vec<u64>: Go takes a swap closure (i, j int) which SLA cannot express;
+// the index sequence is Go v1 Fisher-Yates (Int63n for i > 2^31-2,
+// int31n Lemire otherwise) bit-for-bit. (3) Out-of-range N / negative
+// Perm return error 900456/900457 instead of Go panic (900419 precedent).
+// (4) Float64/Float32 are returned as u64 bit patterns (SLA has no
+// f64/f32); the construction is Go's exact formula (float64(Int63) /
+// 2^63 and float32(Float64), with the resample-if-1.0 loops; thresholds
+// m >= 2^63-512 / m >= 2^63-2^38 verified empirically against IEEE).
+// (5) Perm is Go v1's inside-out form (m[i] = m[j]; m[j] = i with
+// j = Intn(i+1)), NOT v2's swap form. (6) Read takes a length and
+// returns Vec<u8> + n + err (nil); the readVal/readPos leftover-byte
+// state threads through the Rand. (7) go_math_rand_new_global is a
+// corpus-side constructor for the explicit global (Go creates its
+// global implicitly).
+
+const GO_MATH_RAND_ERR_INVALID_N: i64 = 900456;
+const GO_MATH_RAND_ERR_SHUFFLE_NEG: i64 = 900457;
+
+struct GosMathRandSource {
+    kind: i64,
+    tap: i64,
+    feed: i64,
+    vec: Vec<i64>,
+}
+
+struct GosMathRand {
+    kind: i64,
+    tap: i64,
+    feed: i64,
+    vec: Vec<i64>,
+    read_val: i64,
+    read_pos: i64,
+}
+
+struct GosMathRandGlobal {
+    rand: GosMathRand,
+}
+
+struct GosMathRandSourceU64Result {
+    source: GosMathRandSource,
+    value: u64,
+}
+
+struct GosMathRandSourceI64Result {
+    source: GosMathRandSource,
+    value: i64,
+}
+
+struct GosMathRandU64Result {
+    rand: GosMathRand,
+    value: u64,
+}
+
+struct GosMathRandI64Result {
+    rand: GosMathRand,
+    value: i64,
+}
+
+struct GosMathRandF64Result {
+    rand: GosMathRand,
+    value: u64,
+}
+
+struct GosMathRandF32Result {
+    rand: GosMathRand,
+    value: u64,
+}
+
+struct GosMathRandI64NResult {
+    rand: GosMathRand,
+    value: i64,
+    err: *GosError,
+}
+
+struct GosMathRandPermResult {
+    rand: GosMathRand,
+    value: Vec<i64>,
+    err: *GosError,
+}
+
+struct GosMathRandShuffleResult {
+    rand: GosMathRand,
+    value: Vec<u64>,
+}
+
+struct GosMathRandReadResult {
+    rand: GosMathRand,
+    value: Vec<u8>,
+    n: i64,
+    err: *GosError,
+}
+
+struct GosMathRandGlobalU64Result {
+    global: GosMathRandGlobal,
+    value: u64,
+}
+
+struct GosMathRandGlobalI64Result {
+    global: GosMathRandGlobal,
+    value: i64,
+}
+
+struct GosMathRandGlobalF64Result {
+    global: GosMathRandGlobal,
+    value: u64,
+}
+
+struct GosMathRandGlobalF32Result {
+    global: GosMathRandGlobal,
+    value: u64,
+}
+
+struct GosMathRandGlobalI64NResult {
+    global: GosMathRandGlobal,
+    value: i64,
+    err: *GosError,
+}
+
+struct GosMathRandGlobalPermResult {
+    global: GosMathRandGlobal,
+    value: Vec<i64>,
+    err: *GosError,
+}
+
+struct GosMathRandGlobalShuffleResult {
+    global: GosMathRandGlobal,
+    value: Vec<u64>,
+}
+
+struct GosMathRandGlobalReadResult {
+    global: GosMathRandGlobal,
+    value: Vec<u8>,
+    n: i64,
+    err: *GosError,
+}
+
+struct GosMathRandDemoResult {
+    n: i64,
+    s: Vec<i64>,
+    err: *GosError,
+}
+
+// ---------- error message literals ----------
+
+
+fn __go_math_rand_lit_int63n() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(105u8); v.push(110u8); v.push(118u8); v.push(97u8); v.push(108u8); v.push(105u8); v.push(100u8); v.push(32u8);
+    v.push(97u8); v.push(114u8); v.push(103u8); v.push(117u8); v.push(109u8); v.push(101u8); v.push(110u8); v.push(116u8);
+    v.push(32u8); v.push(116u8); v.push(111u8); v.push(32u8); v.push(73u8); v.push(110u8); v.push(116u8); v.push(54u8);
+    v.push(51u8); v.push(110u8);
+    return v;
+}
+
+fn __go_math_rand_lit_int31n() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(105u8); v.push(110u8); v.push(118u8); v.push(97u8); v.push(108u8); v.push(105u8); v.push(100u8); v.push(32u8);
+    v.push(97u8); v.push(114u8); v.push(103u8); v.push(117u8); v.push(109u8); v.push(101u8); v.push(110u8); v.push(116u8);
+    v.push(32u8); v.push(116u8); v.push(111u8); v.push(32u8); v.push(73u8); v.push(110u8); v.push(116u8); v.push(51u8);
+    v.push(49u8); v.push(110u8);
+    return v;
+}
+
+fn __go_math_rand_lit_intn() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(105u8); v.push(110u8); v.push(118u8); v.push(97u8); v.push(108u8); v.push(105u8); v.push(100u8); v.push(32u8);
+    v.push(97u8); v.push(114u8); v.push(103u8); v.push(117u8); v.push(109u8); v.push(101u8); v.push(110u8); v.push(116u8);
+    v.push(32u8); v.push(116u8); v.push(111u8); v.push(32u8); v.push(73u8); v.push(110u8); v.push(116u8); v.push(110u8);
+    return v;
+}
+
+fn __go_math_rand_lit_perm() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(105u8); v.push(110u8); v.push(118u8); v.push(97u8); v.push(108u8); v.push(105u8); v.push(100u8); v.push(32u8);
+    v.push(97u8); v.push(114u8); v.push(103u8); v.push(117u8); v.push(109u8); v.push(101u8); v.push(110u8); v.push(116u8);
+    v.push(32u8); v.push(116u8); v.push(111u8); v.push(32u8); v.push(80u8); v.push(101u8); v.push(114u8); v.push(109u8);
+    return v;
+}
+
+fn __go_math_rand_lit_shuffle() -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(105u8); v.push(110u8); v.push(118u8); v.push(97u8); v.push(108u8); v.push(105u8); v.push(100u8); v.push(32u8);
+    v.push(97u8); v.push(114u8); v.push(103u8); v.push(117u8); v.push(109u8); v.push(101u8); v.push(110u8); v.push(116u8);
+    v.push(32u8); v.push(116u8); v.push(111u8); v.push(32u8); v.push(83u8); v.push(104u8); v.push(117u8); v.push(102u8);
+    v.push(102u8); v.push(108u8); v.push(101u8);
+    return v;
+}
+
+// ---------- internal helpers ----------
+
+// Clone a Vec<i64> (fresh copy; the source is never moved).
+fn __go_math_rand_clone_i64_vec(v: &Vec<i64>) -> Vec<i64> {
+    let out: Vec<i64> = Vec::new();
+    let i = 0i64;
+    let n = len(v) as i64;
+    while i < n {
+        out.push(v[i]);
+        i = i + 1i64;
+    }
+    return out;
+}
+
+// Clone a Vec<u64> (fresh copy; the source is never moved).
+fn __go_math_rand_clone_u64_vec(v: &Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = Vec::new();
+    let i = 0i64;
+    let n = len(v) as i64;
+    while i < n {
+        out.push(v[i]);
+        i = i + 1i64;
+    }
+    return out;
+}
+
+// rngCooked (rng.go): the 607-entry seeding table (gen_cooked.go).
+fn __go_math_rand_rng_cooked() -> Vec<i64> {
+    let v: Vec<i64> = Vec::new();
+    v.push(-4181792142133755926); v.push(-4576982950128230565); v.push(1395769623340756751); v.push(5333664234075297259);
+    v.push(-6347679516498800754); v.push(9033628115061424579); v.push(7143218595135194537); v.push(4812947590706362721);
+    v.push(7937252194349799378); v.push(5307299880338848416); v.push(8209348851763925077); v.push(-7107630437535961764);
+    v.push(4593015457530856296); v.push(8140875735541888011); v.push(-5903942795589686782); v.push(-603556388664454774);
+    v.push(-7496297993371156308); v.push(113108499721038619); v.push(4569519971459345583); v.push(-4160538177779461077);
+    v.push(-6835753265595711384); v.push(-6507240692498089696); v.push(6559392774825876886); v.push(7650093201692370310);
+    v.push(7684323884043752161); v.push(-8965504200858744418); v.push(-2629915517445760644); v.push(271327514973697897);
+    v.push(-6433985589514657524); v.push(1065192797246149621); v.push(3344507881999356393); v.push(-4763574095074709175);
+    v.push(7465081662728599889); v.push(1014950805555097187); v.push(-4773931307508785033); v.push(-5742262670416273165);
+    v.push(2418672789110888383); v.push(5796562887576294778); v.push(4484266064449540171); v.push(3738982361971787048);
+    v.push(-4699774852342421385); v.push(10530508058128498); v.push(-589538253572429690); v.push(-6598062107225984180);
+    v.push(8660405965245884302); v.push(10162832508971942); v.push(-2682657355892958417); v.push(7031802312784620857);
+    v.push(6240911277345944669); v.push(831864355460801054); v.push(-1218937899312622917); v.push(2116287251661052151);
+    v.push(2202309800992166967); v.push(9161020366945053561); v.push(4069299552407763864); v.push(4936383537992622449);
+    v.push(457351505131524928); v.push(-8881176990926596454); v.push(-6375600354038175299); v.push(-7155351920868399290);
+    v.push(4368649989588021065); v.push(887231587095185257); v.push(-3659780529968199312); v.push(-2407146836602825512);
+    v.push(5616972787034086048); v.push(-751562733459939242); v.push(1686575021641186857); v.push(-5177887698780513806);
+    v.push(-4979215821652996885); v.push(-1375154703071198421); v.push(5632136521049761902); v.push(-8390088894796940536);
+    v.push(-193645528485698615); v.push(-5979788902190688516); v.push(-4907000935050298721); v.push(-285522056888777828);
+    v.push(-2776431630044341707); v.push(1679342092332374735); v.push(6050638460742422078); v.push(-2229851317345194226);
+    v.push(-1582494184340482199); v.push(5881353426285907985); v.push(812786550756860885); v.push(4541845584483343330);
+    v.push(-6497901820577766722); v.push(4980675660146853729); v.push(-4012602956251539747); v.push(-329088717864244987);
+    v.push(-2896929232104691526); v.push(1495812843684243920); v.push(-2153620458055647789); v.push(7370257291860230865);
+    v.push(-2466442761497833547); v.push(4706794511633873654); v.push(-1398851569026877145); v.push(8549875090542453214);
+    v.push(-9189721207376179652); v.push(-7894453601103453165); v.push(7297902601803624459); v.push(1011190183918857495);
+    v.push(-6985347000036920864); v.push(5147159997473910359); v.push(-8326859945294252826); v.push(2659470849286379941);
+    v.push(6097729358393448602); v.push(-7491646050550022124); v.push(-5117116194870963097); v.push(-896216826133240300);
+    v.push(-745860416168701406); v.push(5803876044675762232); v.push(-787954255994554146); v.push(-3234519180203704564);
+    v.push(-4507534739750823898); v.push(-1657200065590290694); v.push(505808562678895611); v.push(-4153273856159712438);
+    v.push(-8381261370078904295); v.push(572156825025677802); v.push(1791881013492340891); v.push(3393267094866038768);
+    v.push(-5444650186382539299); v.push(2352769483186201278); v.push(-7930912453007408350); v.push(-325464993179687389);
+    v.push(-3441562999710612272); v.push(-6489413242825283295); v.push(5092019688680754699); v.push(-227247482082248967);
+    v.push(4234737173186232084); v.push(5027558287275472836); v.push(4635198586344772304); v.push(-536033143587636457);
+    v.push(5907508150730407386); v.push(-8438615781380831356); v.push(972392927514829904); v.push(-3801314342046600696);
+    v.push(-4064951393885491917); v.push(-174840358296132583); v.push(2407211146698877100); v.push(-1640089820333676239);
+    v.push(3940796514530962282); v.push(-5882197405809569433); v.push(3095313889586102949); v.push(-1818050141166537098);
+    v.push(5832080132947175283); v.push(7890064875145919662); v.push(8184139210799583195); v.push(-8073512175445549678);
+    v.push(-7758774793014564506); v.push(-4581724029666783935); v.push(3516491885471466898); v.push(-8267083515063118116);
+    v.push(6657089965014657519); v.push(5220884358887979358); v.push(1796677326474620641); v.push(5340761970648932916);
+    v.push(1147977171614181568); v.push(5066037465548252321); v.push(2574765911837859848); v.push(1085848279845204775);
+    v.push(-5873264506986385449); v.push(6116438694366558490); v.push(2107701075971293812); v.push(-7420077970933506541);
+    v.push(2469478054175558874); v.push(-1855128755834809824); v.push(-5431463669011098282); v.push(-9038325065738319171);
+    v.push(-6966276280341336160); v.push(7217693971077460129); v.push(-8314322083775271549); v.push(7196649268545224266);
+    v.push(-3585711691453906209); v.push(-5267827091426810625); v.push(8057528650917418961); v.push(-5084103596553648165);
+    v.push(-2601445448341207749); v.push(-7850010900052094367); v.push(6527366231383600011); v.push(3507654575162700890);
+    v.push(9202058512774729859); v.push(1954818376891585542); v.push(-2582991129724600103); v.push(8299563319178235687);
+    v.push(-5321504681635821435); v.push(7046310742295574065); v.push(-2376176645520785576); v.push(-7650733936335907755);
+    v.push(8850422670118399721); v.push(3631909142291992901); v.push(5158881091950831288); v.push(-6340413719511654215);
+    v.push(4763258931815816403); v.push(6280052734341785344); v.push(-4979582628649810958); v.push(2043464728020827976);
+    v.push(-2678071570832690343); v.push(4562580375758598164); v.push(5495451168795427352); v.push(-7485059175264624713);
+    v.push(553004618757816492); v.push(6895160632757959823); v.push(-989748114590090637); v.push(7139506338801360852);
+    v.push(-672480814466784139); v.push(5535668688139305547); v.push(2430933853350256242); v.push(-3821430778991574732);
+    v.push(-1063731997747047009); v.push(-3065878205254005442); v.push(7632066283658143750); v.push(6308328381617103346);
+    v.push(3681878764086140361); v.push(3289686137190109749); v.push(6587997200611086848); v.push(244714774258135476);
+    v.push(-5143583659437639708); v.push(8090302575944624335); v.push(2945117363431356361); v.push(-8359047641006034763);
+    v.push(3009039260312620700); v.push(-793344576772241777); v.push(401084700045993341); v.push(-1968749590416080887);
+    v.push(4707864159563588614); v.push(-3583123505891281857); v.push(-3240864324164777915); v.push(-5908273794572565703);
+    v.push(-3719524458082857382); v.push(-5281400669679581926); v.push(8118566580304798074); v.push(3839261274019871296);
+    v.push(7062410411742090847); v.push(-8481991033874568140); v.push(6027994129690250817); v.push(-6725542042704711878);
+    v.push(-2971981702428546974); v.push(-7854441788951256975); v.push(8809096399316380241); v.push(6492004350391900708);
+    v.push(2462145737463489636); v.push(-8818543617934476634); v.push(-5070345602623085213); v.push(-8961586321599299868);
+    v.push(-3758656652254704451); v.push(-8630661632476012791); v.push(6764129236657751224); v.push(-709716318315418359);
+    v.push(-3403028373052861600); v.push(-8838073512170985897); v.push(-3999237033416576341); v.push(-2920240395515973663);
+    v.push(-2073249475545404416); v.push(368107899140673753); v.push(-6108185202296464250); v.push(-6307735683270494757);
+    v.push(4782583894627718279); v.push(6718292300699989587); v.push(8387085186914375220); v.push(3387513132024756289);
+    v.push(4654329375432538231); v.push(-292704475491394206); v.push(-3848998599978456535); v.push(7623042350483453954);
+    v.push(7725442901813263321); v.push(9186225467561587250); v.push(-5132344747257272453); v.push(-6865740430362196008);
+    v.push(2530936820058611833); v.push(1636551876240043639); v.push(-3658707362519810009); v.push(1452244145334316253);
+    v.push(-7161729655835084979); v.push(-7943791770359481772); v.push(9108481583171221009); v.push(-3200093350120725999);
+    v.push(5007630032676973346); v.push(2153168792952589781); v.push(6720334534964750538); v.push(-3181825545719981703);
+    v.push(3433922409283786309); v.push(2285479922797300912); v.push(3110614940896576130); v.push(-2856812446131932915);
+    v.push(-3804580617188639299); v.push(7163298419643543757); v.push(4891138053923696990); v.push(580618510277907015);
+    v.push(1684034065251686769); v.push(4429514767357295841); v.push(-8893025458299325803); v.push(-8103734041042601133);
+    v.push(7177515271653460134); v.push(4589042248470800257); v.push(-1530083407795771245); v.push(143607045258444228);
+    v.push(246994305896273627); v.push(-8356954712051676521); v.push(6473547110565816071); v.push(3092379936208876896);
+    v.push(2058427839513754051); v.push(-4089587328327907870); v.push(8785882556301281247); v.push(-3074039370013608197);
+    v.push(-637529855400303673); v.push(6137678347805511274); v.push(-7152924852417805802); v.push(5708223427705576541);
+    v.push(-3223714144396531304); v.push(4358391411789012426); v.push(325123008708389849); v.push(6837621693887290924);
+    v.push(4843721905315627004); v.push(-3212720814705499393); v.push(-3825019837890901156); v.push(4602025990114250980);
+    v.push(1044646352569048800); v.push(9106614159853161675); v.push(-8394115921626182539); v.push(-4304087667751778808);
+    v.push(2681532557646850893); v.push(3681559472488511871); v.push(-3915372517896561773); v.push(-2889241648411946534);
+    v.push(-6564663803938238204); v.push(-8060058171802589521); v.push(581945337509520675); v.push(3648778920718647903);
+    v.push(-4799698790548231394); v.push(-7602572252857820065); v.push(220828013409515943); v.push(-1072987336855386047);
+    v.push(4287360518296753003); v.push(-4633371852008891965); v.push(5513660857261085186); v.push(-2258542936462001533);
+    v.push(-8744380348503999773); v.push(8746140185685648781); v.push(228500091334420247); v.push(1356187007457302238);
+    v.push(3019253992034194581); v.push(3152601605678500003); v.push(-8793219284148773595); v.push(5559581553696971176);
+    v.push(4916432985369275664); v.push(-8559797105120221417); v.push(-5802598197927043732); v.push(2868348622579915573);
+    v.push(-7224052902810357288); v.push(-5894682518218493085); v.push(2587672709781371173); v.push(-7706116723325376475);
+    v.push(3092343956317362483); v.push(-5561119517847711700); v.push(972445599196498113); v.push(-1558506600978816441);
+    v.push(1708913533482282562); v.push(-2305554874185907314); v.push(-6005743014309462908); v.push(-6653329009633068701);
+    v.push(-483583197311151195); v.push(2488075924621352812); v.push(-4529369641467339140); v.push(-4663743555056261452);
+    v.push(2997203966153298104); v.push(1282559373026354493); v.push(240113143146674385); v.push(8665713329246516443);
+    v.push(628141331766346752); v.push(-4651421219668005332); v.push(-7750560848702540400); v.push(7596648026010355826);
+    v.push(-3132152619100351065); v.push(7834161864828164065); v.push(7103445518877254909); v.push(4390861237357459201);
+    v.push(-4780718172614204074); v.push(-319889632007444440); v.push(622261699494173647); v.push(-3186110786557562560);
+    v.push(-8718967088789066690); v.push(-1948156510637662747); v.push(-8212195255998774408); v.push(-7028621931231314745);
+    v.push(2623071828615234808); v.push(-4066058308780939700); v.push(-5484966924888173764); v.push(-6683604512778046238);
+    v.push(-6756087640505506466); v.push(5256026990536851868); v.push(7841086888628396109); v.push(6640857538655893162);
+    v.push(-8021284697816458310); v.push(-7109857044414059830); v.push(-1689021141511844405); v.push(-4298087301956291063);
+    v.push(-4077748265377282003); v.push(-998231156719803476); v.push(2719520354384050532); v.push(9132346697815513771);
+    v.push(4332154495710163773); v.push(-2085582442760428892); v.push(6994721091344268833); v.push(-2556143461985726874);
+    v.push(-8567931991128098309); v.push(59934747298466858); v.push(-3098398008776739403); v.push(-265597256199410390);
+    v.push(2332206071942466437); v.push(-7522315324568406181); v.push(3154897383618636503); v.push(-7585605855467168281);
+    v.push(-6762850759087199275); v.push(197309393502684135); v.push(-8579694182469508493); v.push(2543179307861934850);
+    v.push(4350769010207485119); v.push(-4468719947444108136); v.push(-7207776534213261296); v.push(-1224312577878317200);
+    v.push(4287946071480840813); v.push(8362686366770308971); v.push(6486469209321732151); v.push(-5605644191012979782);
+    v.push(-1669018511020473564); v.push(4450022655153542367); v.push(-7618176296641240059); v.push(-3896357471549267421);
+    v.push(-4596796223304447488); v.push(-6531150016257070659); v.push(-8982326463137525940); v.push(-4125325062227681798);
+    v.push(-1306489741394045544); v.push(-8338554946557245229); v.push(5329160409530630596); v.push(7790979528857726136);
+    v.push(4955070238059373407); v.push(-4304834761432101506); v.push(-6215295852904371179); v.push(3007769226071157901);
+    v.push(-6753025801236972788); v.push(8928702772696731736); v.push(7856187920214445904); v.push(-4748497451462800923);
+    v.push(7900176660600710914); v.push(-7082800908938549136); v.push(-6797926979589575837); v.push(-6737316883512927978);
+    v.push(4186670094382025798); v.push(1883939007446035042); v.push(-414705992779907823); v.push(3734134241178479257);
+    v.push(4065968871360089196); v.push(6953124200385847784); v.push(-7917685222115876751); v.push(-7585632937840318161);
+    v.push(-5567246375906782599); v.push(-5256612402221608788); v.push(3106378204088556331); v.push(-2894472214076325998);
+    v.push(4565385105440252958); v.push(1979884289539493806); v.push(-6891578849933910383); v.push(3783206694208922581);
+    v.push(8464961209802336085); v.push(2843963751609577687); v.push(3030678195484896323); v.push(-4429654462759003204);
+    v.push(4459239494808162889); v.push(402587895800087237); v.push(8057891408711167515); v.push(4541888170938985079);
+    v.push(1042662272908816815); v.push(-3666068979732206850); v.push(2647678726283249984); v.push(2144477441549833761);
+    v.push(-3417019821499388721); v.push(-2105601033380872185); v.push(5916597177708541638); v.push(-8760774321402454447);
+    v.push(8833658097025758785); v.push(5970273481425315300); v.push(563813119381731307); v.push(-6455022486202078793);
+    v.push(1598828206250873866); v.push(-4016978389451217698); v.push(-2988328551145513985); v.push(-6071154634840136312);
+    v.push(8469693267274066490); v.push(125672920241807416); v.push(-3912292412830714870); v.push(-2559617104544284221);
+    v.push(-486523741806024092); v.push(-4735332261862713930); v.push(5923302823487327109); v.push(-9082480245771672572);
+    v.push(-1808429243461201518); v.push(7990420780896957397); v.push(4317817392807076702); v.push(3625184369705367340);
+    v.push(-6482649271566653105); v.push(-3480272027152017464); v.push(-3225473396345736649); v.push(-368878695502291645);
+    v.push(-3981164001421868007); v.push(-8522033136963788610); v.push(7609280429197514109); v.push(3020985755112334161);
+    v.push(-2572049329799262942); v.push(2635195723621160615); v.push(5144520864246028816); v.push(-8188285521126945980);
+    v.push(1567242097116389047); v.push(8172389260191636581); v.push(-2885551685425483535); v.push(-7060359469858316883);
+    v.push(-6480181133964513127); v.push(-7317004403633452381); v.push(6011544915663598137); v.push(5932255307352610768);
+    v.push(2241128460406315459); v.push(-8327867140638080220); v.push(3094483003111372717); v.push(4583857460292963101);
+    v.push(9079887171656594975); v.push(-384082854924064405); v.push(-3460631649611717935); v.push(4225072055348026230);
+    v.push(-7385151438465742745); v.push(3801620336801580414); v.push(-399845416774701952); v.push(-7446754431269675473);
+    v.push(7899055018877642622); v.push(5421679761463003041); v.push(5521102963086275121); v.push(-4975092593295409910);
+    v.push(8735487530905098534); v.push(-7462844945281082830); v.push(-2080886987197029914); v.push(-1000715163927557685);
+    v.push(-4253840471931071485); v.push(-5828896094657903328); v.push(6424174453260338141); v.push(359248545074932887);
+    v.push(-5949720754023045210); v.push(-2426265837057637212); v.push(3030918217665093212); v.push(-9077771202237461772);
+    v.push(-3186796180789149575); v.push(740416251634527158); v.push(-2142944401404840226); v.push(6951781370868335478);
+    v.push(399922722363687927); v.push(-8928469722407522623); v.push(-1378421100515597285); v.push(-8343051178220066766);
+    v.push(-3030716356046100229); v.push(-8811767350470065420); v.push(9026808440365124461); v.push(6440783557497587732);
+    v.push(4615674634722404292); v.push(539897290441580544); v.push(2096238225866883852); v.push(8751955639408182687);
+    v.push(-7316147128802486205); v.push(7381039757301768559); v.push(6157238513393239656); v.push(-1473377804940618233);
+    v.push(8629571604380892756); v.push(5280433031239081479); v.push(7101611890139813254); v.push(2479018537985767835);
+    v.push(7169176924412769570); v.push(-1281305539061572506); v.push(-7865612307799218120); v.push(2278447439451174845);
+    v.push(3625338785743880657); v.push(6477479539006708521); v.push(8976185375579272206); v.push(-3712000482142939688);
+    v.push(1326024180520890843); v.push(7537449876596048829); v.push(5464680203499696154); v.push(3189671183162196045);
+    v.push(6346751753565857109); v.push(-8982212049534145501); v.push(-6127578587196093755); v.push(-245039190118465649);
+    v.push(-6320577374581628592); v.push(7208698530190629697); v.push(7276901792339343736); v.push(-7490986807540332668);
+    v.push(4133292154170828382); v.push(2918308698224194548); v.push(-7703910638917631350); v.push(-3929437324238184044);
+    v.push(-4300543082831323144); v.push(-6344160503358350167); v.push(5896236396443472108); v.push(-758328221503023383);
+    v.push(-1894351639983151068); v.push(-307900319840287220); v.push(-6278469401177312761); v.push(-2171292963361310674);
+    v.push(8382142935188824023); v.push(9103922860780351547); v.push(4152330101494654406);
+    return v;
+}
+
+// seedrand (rng.go): x[n+1] = 48271 * x[n] mod (2**31 - 1), int32 steps.
+// x stays in [0, 2**31-2]; i64 arithmetic is exact (48271*44487 < 2**31).
+fn __go_math_rand_seedrand(x: i64) -> i64 {
+    let hi = x / 44488i64;
+    let lo = x % 44488i64;
+    let y = 48271i64 * lo - 3399i64 * hi;
+    if y < 0i64 {
+        y = y + 2147483647i64;
+    };
+    return y;
+}
+
+// rngSource.Seed (rng.go): tap = 0, feed = 607-273; seed %= 2**31-1
+// (Go truncated %; SLA % is truncated too - probe_overflow P4); seed 0
+// becomes 89482311; 627 seedrand steps fill vec[0..606] (first 20 warm
+// up only). The (x<<40) step discards bits >= 64 in Go, so the corpus
+// masks x to its low 24 bits; the <<20 / plain steps fit u64 exactly.
+fn __go_math_rand_seed_source(seed: i64) -> GosMathRandSource {
+    let cooked = __go_math_rand_rng_cooked();
+    let s = seed % 2147483647i64;
+    if s < 0i64 {
+        s = s + 2147483647i64;
+    };
+    if s == 0i64 {
+        s = 89482311i64;
+    };
+    let x = s;
+    let vec: Vec<i64> = Vec::new();
+    let i = -20i64;
+    while i < 607i64 {
+        x = __go_math_rand_seedrand(x);
+        if i >= 0i64 {
+            let u = ((x as u64) & 16777215u64) << 40;
+            x = __go_math_rand_seedrand(x);
+            u = u ^ ((x as u64) << 20);
+            x = __go_math_rand_seedrand(x);
+            u = u ^ (x as u64);
+            u = u ^ (cooked[i] as u64);
+            vec.push(u as i64);
+        };
+        i = i + 1i64;
+    }
+    return GosMathRandSource { kind: 0i64, tap: 0i64, feed: 334i64, vec: vec };
+}
+
+fn __go_math_rand_clone_source(s: &GosMathRandSource) -> GosMathRandSource {
+    return GosMathRandSource { kind: s.kind, tap: s.tap, feed: s.feed, vec: __go_math_rand_clone_i64_vec(&s.vec) };
+}
+
+fn __go_math_rand_clone_rand(r: &GosMathRand) -> GosMathRand {
+    return GosMathRand { kind: r.kind, tap: r.tap, feed: r.feed, vec: __go_math_rand_clone_i64_vec(&r.vec), read_val: r.read_val, read_pos: r.read_pos };
+}
+
+// rngSource.Uint64 (rng.go): tap/feed step back mod 607; x is the
+// WRAPPING int64 sum vec[feed]+vec[tap] (go_math_bits_add64 .sum is the
+// exact wrapping sum); vec[feed] = x; return uint64(x).
+fn __go_math_rand_source_uint64(s: &GosMathRandSource) -> GosMathRandSourceU64Result {
+    let vec = __go_math_rand_clone_i64_vec(&s.vec);
+    let tap = s.tap - 1i64;
+    if tap < 0i64 {
+        tap = tap + 607i64;
+    };
+    let feed = s.feed - 1i64;
+    if feed < 0i64 {
+        feed = feed + 607i64;
+    };
+    let a = vec[feed] as u64;
+    let b = vec[tap] as u64;
+    let sum = go_math_bits_add64(a, b, 0u64);
+    let x = sum.sum;
+    vec[feed] = x as i64;
+    return GosMathRandSourceU64Result { source: GosMathRandSource { kind: s.kind, tap: tap, feed: feed, vec: vec }, value: x };
+}
+
+// rngSource.Int63 (rng.go): Uint64() & (2**63-1).
+fn __go_math_rand_source_int63(s: &GosMathRandSource) -> GosMathRandSourceI64Result {
+    let res = __go_math_rand_source_uint64(s);
+    let v = res.value & 9223372036854775807u64;
+    let ns = res.source;
+    return GosMathRandSourceI64Result { source: ns, value: v as i64 };
+}
+
+// ---------- Rand core (threading the source state through the flat Rand) ----------
+
+// Build the source view of a Rand (clones vec), run one source op, and
+// rebuild the Rand with the read state preserved.
+fn __go_math_rand_rand_uint64(r: &GosMathRand) -> GosMathRandU64Result {
+    let s = GosMathRandSource { kind: r.kind, tap: r.tap, feed: r.feed, vec: __go_math_rand_clone_i64_vec(&r.vec) };
+    let res = __go_math_rand_source_uint64(&s);
+    let v = res.value;
+    let ns = res.source;
+    let k = ns.kind;
+    let t = ns.tap;
+    let f = ns.feed;
+    let vv = ns.vec;
+    return GosMathRandU64Result { rand: GosMathRand { kind: k, tap: t, feed: f, vec: vv, read_val: r.read_val, read_pos: r.read_pos }, value: v };
+}
+
+fn __go_math_rand_rand_int63(r: &GosMathRand) -> GosMathRandI64Result {
+    let res = __go_math_rand_rand_uint64(r);
+    let v = res.value & 9223372036854775807u64;
+    let nr = res.rand;
+    return GosMathRandI64Result { rand: nr, value: v as i64 };
+}
+
+fn __go_math_rand_rand_uint32(r: &GosMathRand) -> GosMathRandU64Result {
+    let res = __go_math_rand_rand_int63(r);
+    let v = res.value;
+    let nr = res.rand;
+    return GosMathRandU64Result { rand: nr, value: (v >> 31) as u64 };
+}
+
+fn __go_math_rand_rand_int31(r: &GosMathRand) -> GosMathRandI64Result {
+    let res = __go_math_rand_rand_int63(r);
+    let v = res.value;
+    let nr = res.rand;
+    return GosMathRandI64Result { rand: nr, value: v >> 32 };
+}
+
+// Rand.Int63n (rand.go): power-of-two masks; else rejection against
+// max = (2**63-1) - (2**63 % n). Caller guarantees n > 0.
+fn __go_math_rand_rand_int63n(r: &GosMathRand, n: i64) -> GosMathRandI64Result {
+    if (n & (n - 1i64)) == 0i64 {
+        let res = __go_math_rand_rand_int63(r);
+        let v = res.value;
+        let nr = res.rand;
+        return GosMathRandI64Result { rand: nr, value: v & (n - 1i64) };
+    };
+    let maxv = 9223372036854775807u64 - (9223372036854775808u64 % (n as u64));
+    let cur = __go_math_rand_clone_rand(r);
+    let res = __go_math_rand_rand_int63(&cur);
+    let v = res.value;
+    cur = res.rand;
+    while (v as u64) > maxv {
+        let res2 = __go_math_rand_rand_int63(&cur);
+        v = res2.value;
+        cur = res2.rand;
+    }
+    return GosMathRandI64Result { rand: cur, value: v % n };
+}
+
+// Rand.Int31n (rand.go): same shape at 31 bits. Caller guarantees n > 0.
+fn __go_math_rand_rand_int31n(r: &GosMathRand, n: i64) -> GosMathRandI64Result {
+    if (n & (n - 1i64)) == 0i64 {
+        let res = __go_math_rand_rand_int31(r);
+        let v = res.value;
+        let nr = res.rand;
+        return GosMathRandI64Result { rand: nr, value: v & (n - 1i64) };
+    };
+    let maxv = 2147483647i64 - ((2147483648u64 % (n as u64)) as i64);
+    let cur = __go_math_rand_clone_rand(r);
+    let res = __go_math_rand_rand_int31(&cur);
+    let v = res.value;
+    cur = res.rand;
+    while v > maxv {
+        let res2 = __go_math_rand_rand_int31(&cur);
+        v = res2.value;
+        cur = res2.rand;
+    }
+    return GosMathRandI64Result { rand: cur, value: v % n };
+}
+
+// Rand.int31n (rand.go, Lemire): prod = uint64(Uint32()) * uint64(n)
+// fits u64 exactly (both factors < 2**32); thresh = (2**32-n) % n.
+// Caller guarantees n > 0.
+fn __go_math_rand_rand_int31n_internal(r: &GosMathRand, n: i64) -> GosMathRandI64Result {
+    let res = __go_math_rand_rand_uint32(r);
+    let v = res.value;
+    let cur = res.rand;
+    let prod = v * (n as u64);
+    let lo = prod & 4294967295u64;
+    if lo < (n as u64) {
+        let thresh = (4294967296u64 - (n as u64)) % (n as u64);
+        while lo < thresh {
+            let res2 = __go_math_rand_rand_uint32(&cur);
+            v = res2.value;
+            cur = res2.rand;
+            prod = v * (n as u64);
+            lo = prod & 4294967295u64;
+        }
+    };
+    return GosMathRandI64Result { rand: cur, value: (prod >> 32) as i64 };
+}
+
+// IEEE binary64 bits of float64(m) / 2**63 (m = Int63 draw, < 2**63).
+// Exact round-to-nearest-even: e <= 52 is exact; else the low bits are
+// rounded (ties to even), with the 2**53 carry folded into the exponent.
+// Validated against Python IEEE packing over 200k random m + edges.
+fn __go_math_rand_f64_bits(m: u64) -> u64 {
+    if m == 0u64 {
+        return 0u64;
+    };
+    let lz = go_math_bits_leading_zeros64(m);
+    let e = 63i64 - lz;
+    let exp_field = e + 960i64;
+    if e <= 52i64 {
+        let mant = (m - (1u64 << (e as u64))) << ((52i64 - e) as u64);
+        return ((exp_field as u64) << 52) | mant;
+    };
+    let shift = e - 52i64;
+    let keep = m >> (shift as u64);
+    let rem = m & ((1u64 << (shift as u64)) - 1u64);
+    let half = 1u64 << ((shift - 1i64) as u64);
+    if rem > half {
+        keep = keep + 1u64;
+    };
+    if rem == half {
+        if (keep & 1u64) == 1u64 {
+            keep = keep + 1u64;
+        };
+    };
+    let ef = exp_field;
+    let kk = keep;
+    if kk == 9007199254740992u64 {
+        kk = kk >> 1u64;
+        ef = ef + 1i64;
+    };
+    let mant = kk - 4503599627370496u64;
+    return ((ef as u64) << 52) | mant;
+}
+
+// IEEE binary32 bits of float32(f64) from f64 bits (f64 in [0,1), so the
+// f32 result is always normal or zero; no subnormal path is needed).
+// Round-to-nearest-even on the low 29 mantissa bits, carry into exponent.
+fn __go_math_rand_f32_bits_from_f64(b: u64) -> u64 {
+    if b == 0u64 {
+        return 0u64;
+    };
+    let exp64 = ((b >> 52) & 2047u64) as i64;
+    let mant64 = b & 4503599627370495u64;
+    let exp32 = exp64 - 1023i64 + 127i64;
+    let keep = mant64 >> 29;
+    let rem = mant64 & 536870911u64;
+    let half = 268435456u64;
+    if rem > half {
+        keep = keep + 1u64;
+    };
+    if rem == half {
+        if (keep & 1u64) == 1u64 {
+            keep = keep + 1u64;
+        };
+    };
+    let e32 = exp32;
+    let kk = keep;
+    if kk == 8388608u64 {
+        kk = 0u64;
+        e32 = e32 + 1i64;
+    };
+    return ((e32 as u64) << 23) | kk;
+}
+
+// ---------- public API: Source ----------
+
+fn go_math_rand_new_source(seed: i64) -> GosMathRandSource {
+    return __go_math_rand_seed_source(seed);
+}
+
+fn go_math_rand_source_seed(s: &GosMathRandSource, seed: i64) -> GosMathRandSource {
+    return __go_math_rand_seed_source(seed);
+}
+
+fn go_math_rand_source_int63(s: &GosMathRandSource) -> GosMathRandSourceI64Result {
+    return __go_math_rand_source_int63(s);
+}
+
+fn go_math_rand_source_uint64(s: &GosMathRandSource) -> GosMathRandSourceU64Result {
+    return __go_math_rand_source_uint64(s);
+}
+
+// ---------- public API: Rand ----------
+
+fn go_math_rand_new(src: &GosMathRandSource) -> GosMathRand {
+    return GosMathRand { kind: src.kind, tap: src.tap, feed: src.feed, vec: __go_math_rand_clone_i64_vec(&src.vec), read_val: 0i64, read_pos: 0i64 };
+}
+
+fn go_math_rand_rand_seed(r: &GosMathRand, seed: i64) -> GosMathRand {
+    let s = __go_math_rand_seed_source(seed);
+    let k = s.kind;
+    let t = s.tap;
+    let f = s.feed;
+    let vv = s.vec;
+    return GosMathRand { kind: k, tap: t, feed: f, vec: vv, read_val: r.read_val, read_pos: 0i64 };
+}
+
+fn go_math_rand_rand_int63(r: &GosMathRand) -> GosMathRandI64Result {
+    return __go_math_rand_rand_int63(r);
+}
+
+fn go_math_rand_rand_uint32(r: &GosMathRand) -> GosMathRandU64Result {
+    return __go_math_rand_rand_uint32(r);
+}
+
+fn go_math_rand_rand_uint64(r: &GosMathRand) -> GosMathRandU64Result {
+    return __go_math_rand_rand_uint64(r);
+}
+
+fn go_math_rand_rand_int31(r: &GosMathRand) -> GosMathRandI64Result {
+    return __go_math_rand_rand_int31(r);
+}
+
+fn go_math_rand_rand_int(r: &GosMathRand) -> GosMathRandI64Result {
+    return __go_math_rand_rand_int63(r);
+}
+
+fn go_math_rand_rand_int63n(r: &GosMathRand, n: i64) -> GosMathRandI64NResult {
+    if n <= 0i64 {
+        return GosMathRandI64NResult { rand: __go_math_rand_clone_rand(r), value: 0i64, err: go_errors_new_with_id(__go_math_rand_lit_int63n(), GO_MATH_RAND_ERR_INVALID_N) };
+    };
+    let res = __go_math_rand_rand_int63n(r, n);
+    let v = res.value;
+    let nr = res.rand;
+    return GosMathRandI64NResult { rand: nr, value: v, err: go_errors_nil() };
+}
+
+fn go_math_rand_rand_int31n(r: &GosMathRand, n: i64) -> GosMathRandI64NResult {
+    if n <= 0i64 {
+        return GosMathRandI64NResult { rand: __go_math_rand_clone_rand(r), value: 0i64, err: go_errors_new_with_id(__go_math_rand_lit_int31n(), GO_MATH_RAND_ERR_INVALID_N) };
+    };
+    let res = __go_math_rand_rand_int31n(r, n);
+    let v = res.value;
+    let nr = res.rand;
+    return GosMathRandI64NResult { rand: nr, value: v, err: go_errors_nil() };
+}
+
+fn go_math_rand_rand_intn(r: &GosMathRand, n: i64) -> GosMathRandI64NResult {
+    if n <= 0i64 {
+        return GosMathRandI64NResult { rand: __go_math_rand_clone_rand(r), value: 0i64, err: go_errors_new_with_id(__go_math_rand_lit_intn(), GO_MATH_RAND_ERR_INVALID_N) };
+    };
+    if n <= 2147483647i64 {
+        let res = __go_math_rand_rand_int31n(r, n);
+        let v = res.value;
+        let nr = res.rand;
+        return GosMathRandI64NResult { rand: nr, value: v, err: go_errors_nil() };
+    };
+    let res = __go_math_rand_rand_int63n(r, n);
+    let v = res.value;
+    let nr = res.rand;
+    return GosMathRandI64NResult { rand: nr, value: v, err: go_errors_nil() };
+}
+
+// Rand.Float64 (rand.go): f = float64(Int63()) / 2**63; resample while
+// f == 1.0, i.e. while the draw m >= 2**63-512 (verified threshold).
+fn go_math_rand_rand_float64(r: &GosMathRand) -> GosMathRandF64Result {
+    let cur = __go_math_rand_clone_rand(r);
+    let res = __go_math_rand_rand_int63(&cur);
+    let m = res.value;
+    cur = res.rand;
+    while (m as u64) >= 9223372036854775296u64 {
+        let res2 = __go_math_rand_rand_int63(&cur);
+        m = res2.value;
+        cur = res2.rand;
+    }
+    let bits = __go_math_rand_f64_bits(m as u64);
+    return GosMathRandF64Result { rand: cur, value: bits };
+}
+
+// Rand.Float32 (rand.go): f = float32(Float64()); resample the whole
+// Float64 draw while the f32 conversion is 1.0, i.e. while the raw draw
+// m >= 2**63-2**38 (verified threshold; stricter than the f64 one).
+fn go_math_rand_rand_float32(r: &GosMathRand) -> GosMathRandF32Result {
+    let cur = __go_math_rand_clone_rand(r);
+    let res = __go_math_rand_rand_int63(&cur);
+    let m = res.value;
+    cur = res.rand;
+    while (m as u64) >= 9223371761976868352u64 {
+        let res2 = __go_math_rand_rand_int63(&cur);
+        m = res2.value;
+        cur = res2.rand;
+    }
+    let b64 = __go_math_rand_f64_bits(m as u64);
+    let bits = __go_math_rand_f32_bits_from_f64(b64);
+    return GosMathRandF32Result { rand: cur, value: bits };
+}
+
+// Rand.Perm (rand.go, v1 inside-out form): for i in 0..n-1:
+// j = Intn(i+1); m[i] = m[j]; m[j] = i. n < 0 panics in Go (makeslice);
+// the corpus returns error 900457.
+fn go_math_rand_rand_perm(r: &GosMathRand, n: i64) -> GosMathRandPermResult {
+    if n < 0i64 {
+        return GosMathRandPermResult { rand: __go_math_rand_clone_rand(r), value: Vec::new(), err: go_errors_new_with_id(__go_math_rand_lit_perm(), GO_MATH_RAND_ERR_SHUFFLE_NEG) };
+    };
+    let out: Vec<i64> = Vec::new();
+    let i = 0i64;
+    while i < n {
+        out.push(i);
+        i = i + 1i64;
+    }
+    let cur = __go_math_rand_clone_rand(r);
+    let j = 0i64;
+    while j < n {
+        let res = go_math_rand_rand_intn(&cur, j + 1i64);
+        let k = res.value;
+        cur = res.rand;
+        let b = out[k];
+        out[j] = b;
+        out[k] = j;
+        j = j + 1i64;
+    }
+    return GosMathRandPermResult { rand: cur, value: out, err: go_errors_nil() };
+}
+
+// Rand.Shuffle (rand.go): i = n-1 down; j = Int63n(i+1) while
+// i > 2**31-2, else j = int31n(i+1) (Lemire); swap(i, j). The corpus
+// shuffles a Vec<u64> (Go takes a swap closure, which SLA cannot
+// express); the index sequence is identical.
+fn go_math_rand_rand_shuffle(r: &GosMathRand, v: Vec<u64>) -> GosMathRandShuffleResult {
+    let out = __go_math_rand_clone_u64_vec(&v);
+    let n = len(&v) as i64;
+    let cur = __go_math_rand_clone_rand(r);
+    let i = n - 1i64;
+    while i > 2147483646i64 {
+        let res = __go_math_rand_rand_int63n(&cur, i + 1i64);
+        let j = res.value;
+        cur = res.rand;
+        let a = out[i];
+        let b = out[j];
+        out[i] = b;
+        out[j] = a;
+        i = i - 1i64;
+    }
+    while i > 0i64 {
+        let res = __go_math_rand_rand_int31n_internal(&cur, i + 1i64);
+        let j = res.value;
+        cur = res.rand;
+        let a = out[i];
+        let b = out[j];
+        out[i] = b;
+        out[j] = a;
+        i = i - 1i64;
+    }
+    return GosMathRandShuffleResult { rand: cur, value: out };
+}
+
+// Rand.Read (rand.go read()): leftover low-order bytes of readVal are
+// reused across calls (readPos counts them, 7..0); a fresh Int63 is
+// drawn only when readPos hits 0. Always returns n and a nil error.
+fn go_math_rand_rand_read(r: &GosMathRand, n: i64) -> GosMathRandReadResult {
+    let out: Vec<u8> = Vec::new();
+    let val = r.read_val;
+    let pos = r.read_pos;
+    let cur = __go_math_rand_clone_rand(r);
+    let k = 0i64;
+    while k < n {
+        if pos == 0i64 {
+            let res = __go_math_rand_rand_int63(&cur);
+            val = res.value;
+            cur = res.rand;
+            pos = 7i64;
+        };
+        out.push((val & 255i64) as u8);
+        val = val >> 8;
+        pos = pos - 1i64;
+        k = k + 1i64;
+    }
+    let kk = cur.kind;
+    let tt = cur.tap;
+    let ff = cur.feed;
+    let vv = cur.vec;
+    return GosMathRandReadResult { rand: GosMathRand { kind: kk, tap: tt, feed: ff, vec: vv, read_val: val, read_pos: pos }, value: out, n: n, err: go_errors_nil() };
+}
+
+// ---------- public API: top-level fns (explicit global state) ----------
+
+// Corpus-side constructor for the explicit global (Go creates its
+// global implicitly at first use).
+fn go_math_rand_new_global(seed: i64) -> GosMathRandGlobal {
+    let s = go_math_rand_new_source(seed);
+    let r = go_math_rand_new(&s);
+    return GosMathRandGlobal { rand: r };
+}
+
+fn go_math_rand_seed(g: &GosMathRandGlobal, seed: i64) -> GosMathRandGlobal {
+    let r = go_math_rand_rand_seed(&g.rand, seed);
+    return GosMathRandGlobal { rand: r };
+}
+
+fn go_math_rand_int63(g: &GosMathRandGlobal) -> GosMathRandGlobalI64Result {
+    let res = __go_math_rand_rand_int63(&g.rand);
+    let v = res.value;
+    let nr = res.rand;
+    let ng = GosMathRandGlobal { rand: nr };
+    return GosMathRandGlobalI64Result { global: ng, value: v };
+}
+
+fn go_math_rand_uint32(g: &GosMathRandGlobal) -> GosMathRandGlobalU64Result {
+    let res = __go_math_rand_rand_uint32(&g.rand);
+    let v = res.value;
+    let nr = res.rand;
+    let ng = GosMathRandGlobal { rand: nr };
+    return GosMathRandGlobalU64Result { global: ng, value: v };
+}
+
+fn go_math_rand_uint64(g: &GosMathRandGlobal) -> GosMathRandGlobalU64Result {
+    let res = __go_math_rand_rand_uint64(&g.rand);
+    let v = res.value;
+    let nr = res.rand;
+    let ng = GosMathRandGlobal { rand: nr };
+    return GosMathRandGlobalU64Result { global: ng, value: v };
+}
+
+fn go_math_rand_int31(g: &GosMathRandGlobal) -> GosMathRandGlobalI64Result {
+    let res = __go_math_rand_rand_int31(&g.rand);
+    let v = res.value;
+    let nr = res.rand;
+    let ng = GosMathRandGlobal { rand: nr };
+    return GosMathRandGlobalI64Result { global: ng, value: v };
+}
+
+fn go_math_rand_int(g: &GosMathRandGlobal) -> GosMathRandGlobalI64Result {
+    let res = __go_math_rand_rand_int63(&g.rand);
+    let v = res.value;
+    let nr = res.rand;
+    let ng = GosMathRandGlobal { rand: nr };
+    return GosMathRandGlobalI64Result { global: ng, value: v };
+}
+
+fn go_math_rand_int63n(g: &GosMathRandGlobal, n: i64) -> GosMathRandGlobalI64NResult {
+    let res = go_math_rand_rand_int63n(&g.rand, n);
+    let v = res.value;
+    let e = res.err;
+    let nr = res.rand;
+    let ng = GosMathRandGlobal { rand: nr };
+    return GosMathRandGlobalI64NResult { global: ng, value: v, err: e };
+}
+
+fn go_math_rand_int31n(g: &GosMathRandGlobal, n: i64) -> GosMathRandGlobalI64NResult {
+    let res = go_math_rand_rand_int31n(&g.rand, n);
+    let v = res.value;
+    let e = res.err;
+    let nr = res.rand;
+    let ng = GosMathRandGlobal { rand: nr };
+    return GosMathRandGlobalI64NResult { global: ng, value: v, err: e };
+}
+
+fn go_math_rand_intn(g: &GosMathRandGlobal, n: i64) -> GosMathRandGlobalI64NResult {
+    let res = go_math_rand_rand_intn(&g.rand, n);
+    let v = res.value;
+    let e = res.err;
+    let nr = res.rand;
+    let ng = GosMathRandGlobal { rand: nr };
+    return GosMathRandGlobalI64NResult { global: ng, value: v, err: e };
+}
+
+fn go_math_rand_float64(g: &GosMathRandGlobal) -> GosMathRandGlobalF64Result {
+    let res = go_math_rand_rand_float64(&g.rand);
+    let v = res.value;
+    let nr = res.rand;
+    let ng = GosMathRandGlobal { rand: nr };
+    return GosMathRandGlobalF64Result { global: ng, value: v };
+}
+
+fn go_math_rand_float32(g: &GosMathRandGlobal) -> GosMathRandGlobalF32Result {
+    let res = go_math_rand_rand_float32(&g.rand);
+    let v = res.value;
+    let nr = res.rand;
+    let ng = GosMathRandGlobal { rand: nr };
+    return GosMathRandGlobalF32Result { global: ng, value: v };
+}
+
+fn go_math_rand_perm(g: &GosMathRandGlobal, n: i64) -> GosMathRandGlobalPermResult {
+    let res = go_math_rand_rand_perm(&g.rand, n);
+    let e = res.err;
+    let v = res.value;
+    let nr = res.rand;
+    let ng = GosMathRandGlobal { rand: nr };
+    return GosMathRandGlobalPermResult { global: ng, value: v, err: e };
+}
+
+fn go_math_rand_shuffle(g: &GosMathRandGlobal, v: Vec<u64>) -> GosMathRandGlobalShuffleResult {
+    let res = go_math_rand_rand_shuffle(&g.rand, v);
+    let vv = res.value;
+    let nr = res.rand;
+    let ng = GosMathRandGlobal { rand: nr };
+    return GosMathRandGlobalShuffleResult { global: ng, value: vv };
+}
+
+fn go_math_rand_read(g: &GosMathRandGlobal, n: i64) -> GosMathRandGlobalReadResult {
+    let res = go_math_rand_rand_read(&g.rand, n);
+    let e = res.err;
+    let nn = res.n;
+    let v = res.value;
+    let nr = res.rand;
+    let ng = GosMathRandGlobal { rand: nr };
+    return GosMathRandGlobalReadResult { global: ng, value: v, n: nn, err: e };
+}
+
+// math/rand v1 demos (package 85). Expected values are the model
+// outputs (XCHECK 0 mismatches vs real Go 1.27.2); each demo counts its
+// checks and reports the count in its DemoResult n.
+
+fn __go_math_rand_demo_fail() -> GosMathRandDemoResult {
+    return GosMathRandDemoResult { n: -1, s: Vec::new(), err: go_errors_nil() };
+}
+
+fn go_math_rand_demo_source() -> GosMathRandDemoResult {
+    let s0 = go_math_rand_new_source(1i64);
+    let res0 = go_math_rand_source_int63(&s0);
+    if res0.value != 5577006791947779410 {
+        return __go_math_rand_demo_fail();
+    };
+    s0 = res0.source;
+    let res1 = go_math_rand_source_int63(&s0);
+    if res1.value != 8674665223082153551 {
+        return __go_math_rand_demo_fail();
+    };
+    s0 = res1.source;
+    let res2 = go_math_rand_source_int63(&s0);
+    if res2.value != 6129484611666145821 {
+        return __go_math_rand_demo_fail();
+    };
+    s0 = res2.source;
+    let res3 = go_math_rand_source_int63(&s0);
+    if res3.value != 4037200794235010051 {
+        return __go_math_rand_demo_fail();
+    };
+    s0 = res3.source;
+    let res4 = go_math_rand_source_int63(&s0);
+    if res4.value != 3916589616287113937 {
+        return __go_math_rand_demo_fail();
+    };
+    s0 = res4.source;
+    let res5 = go_math_rand_source_int63(&s0);
+    if res5.value != 6334824724549167320 {
+        return __go_math_rand_demo_fail();
+    };
+    s0 = res5.source;
+    let res6 = go_math_rand_source_int63(&s0);
+    if res6.value != 605394647632969758 {
+        return __go_math_rand_demo_fail();
+    };
+    s0 = res6.source;
+    let res7 = go_math_rand_source_int63(&s0);
+    if res7.value != 1443635317331776148 {
+        return __go_math_rand_demo_fail();
+    };
+    s0 = res7.source;
+    let res8 = go_math_rand_source_uint64(&s0);
+    if res8.value != 0x0c697f48392907a0u64 {
+        return __go_math_rand_demo_fail();
+    };
+    s0 = res8.source;
+    let res9 = go_math_rand_source_uint64(&s0);
+    if res9.value != 0xa68447a4189deb99u64 {
+        return __go_math_rand_demo_fail();
+    };
+    s0 = res9.source;
+    let res10 = go_math_rand_source_uint64(&s0);
+    if res10.value != 0x41f27cc6f3875d04u64 {
+        return __go_math_rand_demo_fail();
+    };
+    s0 = res10.source;
+    let res11 = go_math_rand_source_uint64(&s0);
+    if res11.value != 0x68255aaf95e94627u64 {
+        return __go_math_rand_demo_fail();
+    };
+    s0 = res11.source;
+    let res12 = go_math_rand_source_uint64(&s0);
+    if res12.value != 0x9b6cffa2ba517936u64 {
+        return __go_math_rand_demo_fail();
+    };
+    s0 = res12.source;
+    let res13 = go_math_rand_source_uint64(&s0);
+    if res13.value != 0x30b95ff183c471d4u64 {
+        return __go_math_rand_demo_fail();
+    };
+    s0 = res13.source;
+    let s1 = go_math_rand_new_source(0i64);
+    let res14 = go_math_rand_source_int63(&s1);
+    if res14.value != 8717895732742165505 {
+        return __go_math_rand_demo_fail();
+    };
+    s1 = res14.source;
+    let res15 = go_math_rand_source_int63(&s1);
+    if res15.value != 2259404117704393152 {
+        return __go_math_rand_demo_fail();
+    };
+    s1 = res15.source;
+    let res16 = go_math_rand_source_int63(&s1);
+    if res16.value != 6050128673802995827 {
+        return __go_math_rand_demo_fail();
+    };
+    s1 = res16.source;
+    let res17 = go_math_rand_source_int63(&s1);
+    if res17.value != 501233450539197794 {
+        return __go_math_rand_demo_fail();
+    };
+    s1 = res17.source;
+    let res18 = go_math_rand_source_int63(&s1);
+    if res18.value != 3390393562759376202 {
+        return __go_math_rand_demo_fail();
+    };
+    s1 = res18.source;
+    let res19 = go_math_rand_source_int63(&s1);
+    if res19.value != 2669985732393126063 {
+        return __go_math_rand_demo_fail();
+    };
+    s1 = res19.source;
+    let s2 = go_math_rand_new_source(2147483647i64);
+    let res20 = go_math_rand_source_int63(&s2);
+    if res20.value != 8717895732742165505 {
+        return __go_math_rand_demo_fail();
+    };
+    s2 = res20.source;
+    let res21 = go_math_rand_source_int63(&s2);
+    if res21.value != 2259404117704393152 {
+        return __go_math_rand_demo_fail();
+    };
+    s2 = res21.source;
+    let res22 = go_math_rand_source_int63(&s2);
+    if res22.value != 6050128673802995827 {
+        return __go_math_rand_demo_fail();
+    };
+    s2 = res22.source;
+    let res23 = go_math_rand_source_int63(&s2);
+    if res23.value != 501233450539197794 {
+        return __go_math_rand_demo_fail();
+    };
+    s2 = res23.source;
+    let s3 = go_math_rand_new_source(-1i64);
+    let res24 = go_math_rand_source_int63(&s3);
+    if res24.value != 3644962268338389676 {
+        return __go_math_rand_demo_fail();
+    };
+    s3 = res24.source;
+    let res25 = go_math_rand_source_int63(&s3);
+    if res25.value != 550171362161912239 {
+        return __go_math_rand_demo_fail();
+    };
+    s3 = res25.source;
+    let res26 = go_math_rand_source_int63(&s3);
+    if res26.value != 3094056749125766625 {
+        return __go_math_rand_demo_fail();
+    };
+    s3 = res26.source;
+    let res27 = go_math_rand_source_int63(&s3);
+    if res27.value != 5185619287625335803 {
+        return __go_math_rand_demo_fail();
+    };
+    s3 = res27.source;
+    let s4 = go_math_rand_new_source(42i64);
+    s4 = go_math_rand_source_seed(&s4, 7i64);
+    let res28 = go_math_rand_source_int63(&s4);
+    if res28.value != 8475284246537043955 {
+        return __go_math_rand_demo_fail();
+    };
+    s4 = res28.source;
+    let res29 = go_math_rand_source_int63(&s4);
+    if res29.value != 2135276795452531224 {
+        return __go_math_rand_demo_fail();
+    };
+    s4 = res29.source;
+    let res30 = go_math_rand_source_int63(&s4);
+    if res30.value != 2226407336114473942 {
+        return __go_math_rand_demo_fail();
+    };
+    s4 = res30.source;
+    let res31 = go_math_rand_source_int63(&s4);
+    if res31.value != 8407677068955557379 {
+        return __go_math_rand_demo_fail();
+    };
+    s4 = res31.source;
+    let res32 = go_math_rand_source_int63(&s4);
+    if res32.value != 6440086189707786506 {
+        return __go_math_rand_demo_fail();
+    };
+    s4 = res32.source;
+    let res33 = go_math_rand_source_int63(&s4);
+    if res33.value != 1348050685572117713 {
+        return __go_math_rand_demo_fail();
+    };
+    s4 = res33.source;
+    let s5 = go_math_rand_new_source(2147483646i64);
+    let res34 = go_math_rand_source_int63(&s5);
+    if res34.value != 3644962268338389676 {
+        return __go_math_rand_demo_fail();
+    };
+    s5 = res34.source;
+    let res35 = go_math_rand_source_int63(&s5);
+    if res35.value != 550171362161912239 {
+        return __go_math_rand_demo_fail();
+    };
+    s5 = res35.source;
+    let res36 = go_math_rand_source_int63(&s5);
+    if res36.value != 3094056749125766625 {
+        return __go_math_rand_demo_fail();
+    };
+    s5 = res36.source;
+    let res37 = go_math_rand_source_int63(&s5);
+    if res37.value != 5185619287625335803 {
+        return __go_math_rand_demo_fail();
+    };
+    s5 = res37.source;
+    return GosMathRandDemoResult { n: 38, s: Vec::new(), err: go_errors_nil() };
+}
+
+fn go_math_rand_demo_rand_int() -> GosMathRandDemoResult {
+    let s0 = go_math_rand_new_source(1i64);
+    let r0 = go_math_rand_new(&s0);
+    let res0 = go_math_rand_rand_int63(&r0);
+    if res0.value != 5577006791947779410 {
+        return __go_math_rand_demo_fail();
+    };
+    r0 = res0.rand;
+    let res1 = go_math_rand_rand_int63(&r0);
+    if res1.value != 8674665223082153551 {
+        return __go_math_rand_demo_fail();
+    };
+    r0 = res1.rand;
+    let res2 = go_math_rand_rand_int63(&r0);
+    if res2.value != 6129484611666145821 {
+        return __go_math_rand_demo_fail();
+    };
+    r0 = res2.rand;
+    let res3 = go_math_rand_rand_int63(&r0);
+    if res3.value != 4037200794235010051 {
+        return __go_math_rand_demo_fail();
+    };
+    r0 = res3.rand;
+    let res4 = go_math_rand_rand_int63(&r0);
+    if res4.value != 3916589616287113937 {
+        return __go_math_rand_demo_fail();
+    };
+    r0 = res4.rand;
+    let res5 = go_math_rand_rand_int63(&r0);
+    if res5.value != 6334824724549167320 {
+        return __go_math_rand_demo_fail();
+    };
+    r0 = res5.rand;
+    let res6 = go_math_rand_rand_uint32(&r0);
+    if res6.value != 0x0000000010cd9672u64 {
+        return __go_math_rand_demo_fail();
+    };
+    r0 = res6.rand;
+    let res7 = go_math_rand_rand_uint32(&r0);
+    if res7.value != 0x000000002811a558u64 {
+        return __go_math_rand_demo_fail();
+    };
+    r0 = res7.rand;
+    let res8 = go_math_rand_rand_uint32(&r0);
+    if res8.value != 0x0000000018d2fe90u64 {
+        return __go_math_rand_demo_fail();
+    };
+    r0 = res8.rand;
+    let res9 = go_math_rand_rand_uint32(&r0);
+    if res9.value != 0x000000004d088f48u64 {
+        return __go_math_rand_demo_fail();
+    };
+    r0 = res9.rand;
+    let res10 = go_math_rand_rand_uint32(&r0);
+    if res10.value != 0x0000000083e4f98du64 {
+        return __go_math_rand_demo_fail();
+    };
+    r0 = res10.rand;
+    let res11 = go_math_rand_rand_int31(&r0);
+    if res11.value != 1747278511 {
+        return __go_math_rand_demo_fail();
+    };
+    r0 = res11.rand;
+    let res12 = go_math_rand_rand_int31(&r0);
+    if res12.value != 460128162 {
+        return __go_math_rand_demo_fail();
+    };
+    r0 = res12.rand;
+    let res13 = go_math_rand_rand_int31(&r0);
+    if res13.value != 817455089 {
+        return __go_math_rand_demo_fail();
+    };
+    r0 = res13.rand;
+    let res14 = go_math_rand_rand_int31(&r0);
+    if res14.value != 683024728 {
+        return __go_math_rand_demo_fail();
+    };
+    r0 = res14.rand;
+    let res15 = go_math_rand_rand_int31(&r0);
+    if res15.value != 1006933274 {
+        return __go_math_rand_demo_fail();
+    };
+    r0 = res15.rand;
+    let res16 = go_math_rand_rand_int(&r0);
+    if res16.value != 2610529275472644968 {
+        return __go_math_rand_demo_fail();
+    };
+    r0 = res16.rand;
+    let res17 = go_math_rand_rand_int(&r0);
+    if res17.value != 2703387474910584091 {
+        return __go_math_rand_demo_fail();
+    };
+    r0 = res17.rand;
+    let res18 = go_math_rand_rand_int(&r0);
+    if res18.value != 6263450610539110790 {
+        return __go_math_rand_demo_fail();
+    };
+    r0 = res18.rand;
+    let res19 = go_math_rand_rand_int(&r0);
+    if res19.value != 2015796113853353331 {
+        return __go_math_rand_demo_fail();
+    };
+    r0 = res19.rand;
+    let res20 = go_math_rand_rand_int(&r0);
+    if res20.value != 1874068156324778273 {
+        return __go_math_rand_demo_fail();
+    };
+    r0 = res20.rand;
+    let res21 = go_math_rand_rand_uint64(&r0);
+    if res21.value != 0x2e3108dabb158644u64 {
+        return __go_math_rand_demo_fail();
+    };
+    r0 = res21.rand;
+    let res22 = go_math_rand_rand_uint64(&r0);
+    if res22.value != 0xc90bd268b68e6a3fu64 {
+        return __go_math_rand_demo_fail();
+    };
+    r0 = res22.rand;
+    let res23 = go_math_rand_rand_uint64(&r0);
+    if res23.value != 0x6e661e92759805f5u64 {
+        return __go_math_rand_demo_fail();
+    };
+    r0 = res23.rand;
+    let res24 = go_math_rand_rand_uint64(&r0);
+    if res24.value != 0xa584c47f2cdf5b8au64 {
+        return __go_math_rand_demo_fail();
+    };
+    r0 = res24.rand;
+    let res25 = go_math_rand_rand_uint64(&r0);
+    if res25.value != 0x2606cd2b57d29245u64 {
+        return __go_math_rand_demo_fail();
+    };
+    r0 = res25.rand;
+    let res26 = go_math_rand_rand_uint64(&r0);
+    if res26.value != 0x6054502fc5d6d268u64 {
+        return __go_math_rand_demo_fail();
+    };
+    r0 = res26.rand;
+    let s1 = go_math_rand_new_source(1i64);
+    let r1 = go_math_rand_new(&s1);
+    let res27 = go_math_rand_rand_int63(&r1);
+    r1 = res27.rand;
+    let res28 = go_math_rand_rand_int63(&r1);
+    r1 = res28.rand;
+    let res29 = go_math_rand_rand_int63(&r1);
+    r1 = res29.rand;
+    r1 = go_math_rand_rand_seed(&r1, 99i64);
+    let res30 = go_math_rand_rand_int63(&r1);
+    if res30.value != 2431074399724039541 {
+        return __go_math_rand_demo_fail();
+    };
+    r1 = res30.rand;
+    let res31 = go_math_rand_rand_int63(&r1);
+    if res31.value != 5864379541603903257 {
+        return __go_math_rand_demo_fail();
+    };
+    r1 = res31.rand;
+    let res32 = go_math_rand_rand_int63(&r1);
+    if res32.value != 6196522365232470547 {
+        return __go_math_rand_demo_fail();
+    };
+    r1 = res32.rand;
+    let res33 = go_math_rand_rand_int63(&r1);
+    if res33.value != 5797861749467499218 {
+        return __go_math_rand_demo_fail();
+    };
+    r1 = res33.rand;
+    let s2 = go_math_rand_new_source(2i64);
+    let r2 = go_math_rand_new(&s2);
+    let res34 = go_math_rand_rand_uint64(&r2);
+    if res34.value != 0x9569f9e2cb82822fu64 {
+        return __go_math_rand_demo_fail();
+    };
+    r2 = res34.rand;
+    let res35 = go_math_rand_rand_uint64(&r2);
+    if res35.value != 0x21ed4caac044316fu64 {
+        return __go_math_rand_demo_fail();
+    };
+    r2 = res35.rand;
+    let res36 = go_math_rand_rand_uint64(&r2);
+    if res36.value != 0x069728dc67d9db56u64 {
+        return __go_math_rand_demo_fail();
+    };
+    r2 = res36.rand;
+    let res37 = go_math_rand_rand_uint64(&r2);
+    if res37.value != 0x8f3aa6d8bef36a80u64 {
+        return __go_math_rand_demo_fail();
+    };
+    r2 = res37.rand;
+    return GosMathRandDemoResult { n: 35, s: Vec::new(), err: go_errors_nil() };
+}
+
+fn go_math_rand_demo_rand_n() -> GosMathRandDemoResult {
+    let bs0 = go_math_rand_new_source(1i64);
+    let br0 = go_math_rand_new(&bs0);
+    let res0 = go_math_rand_rand_int63n(&br0, 2i64);
+    if res0.value != 0 {
+        return __go_math_rand_demo_fail();
+    };
+    br0 = res0.rand;
+    let res1 = go_math_rand_rand_int63n(&br0, 2i64);
+    if res1.value != 1 {
+        return __go_math_rand_demo_fail();
+    };
+    br0 = res1.rand;
+    let res2 = go_math_rand_rand_int63n(&br0, 2i64);
+    if res2.value != 1 {
+        return __go_math_rand_demo_fail();
+    };
+    br0 = res2.rand;
+    let bs1 = go_math_rand_new_source(1i64);
+    let br1 = go_math_rand_new(&bs1);
+    let res3 = go_math_rand_rand_int63n(&br1, 3i64);
+    if res3.value != 2 {
+        return __go_math_rand_demo_fail();
+    };
+    br1 = res3.rand;
+    let res4 = go_math_rand_rand_int63n(&br1, 3i64);
+    if res4.value != 1 {
+        return __go_math_rand_demo_fail();
+    };
+    br1 = res4.rand;
+    let res5 = go_math_rand_rand_int63n(&br1, 3i64);
+    if res5.value != 0 {
+        return __go_math_rand_demo_fail();
+    };
+    br1 = res5.rand;
+    let bs2 = go_math_rand_new_source(1i64);
+    let br2 = go_math_rand_new(&bs2);
+    let res6 = go_math_rand_rand_int63n(&br2, 10i64);
+    if res6.value != 0 {
+        return __go_math_rand_demo_fail();
+    };
+    br2 = res6.rand;
+    let res7 = go_math_rand_rand_int63n(&br2, 10i64);
+    if res7.value != 1 {
+        return __go_math_rand_demo_fail();
+    };
+    br2 = res7.rand;
+    let res8 = go_math_rand_rand_int63n(&br2, 10i64);
+    if res8.value != 1 {
+        return __go_math_rand_demo_fail();
+    };
+    br2 = res8.rand;
+    let bs3 = go_math_rand_new_source(1i64);
+    let br3 = go_math_rand_new(&bs3);
+    let res9 = go_math_rand_rand_int63n(&br3, 100i64);
+    if res9.value != 10 {
+        return __go_math_rand_demo_fail();
+    };
+    br3 = res9.rand;
+    let res10 = go_math_rand_rand_int63n(&br3, 100i64);
+    if res10.value != 51 {
+        return __go_math_rand_demo_fail();
+    };
+    br3 = res10.rand;
+    let res11 = go_math_rand_rand_int63n(&br3, 100i64);
+    if res11.value != 21 {
+        return __go_math_rand_demo_fail();
+    };
+    br3 = res11.rand;
+    let bs4 = go_math_rand_new_source(1i64);
+    let br4 = go_math_rand_new(&bs4);
+    let res12 = go_math_rand_rand_int63n(&br4, 2147483647i64);
+    if res12.value != 583532949 {
+        return __go_math_rand_demo_fail();
+    };
+    br4 = res12.rand;
+    let res13 = go_math_rand_rand_int63n(&br4, 2147483647i64);
+    if res13.value != 1342458479 {
+        return __go_math_rand_demo_fail();
+    };
+    br4 = res13.rand;
+    let bs5 = go_math_rand_new_source(1i64);
+    let br5 = go_math_rand_new(&bs5);
+    let res14 = go_math_rand_rand_int63n(&br5, 9223372036854775807i64);
+    if res14.value != 5577006791947779410 {
+        return __go_math_rand_demo_fail();
+    };
+    br5 = res14.rand;
+    let res15 = go_math_rand_rand_int63n(&br5, 9223372036854775807i64);
+    if res15.value != 8674665223082153551 {
+        return __go_math_rand_demo_fail();
+    };
+    br5 = res15.rand;
+    let bs6 = go_math_rand_new_source(1i64);
+    let br6 = go_math_rand_new(&bs6);
+    let res16 = go_math_rand_rand_int31n(&br6, 2i64);
+    if res16.value != 1 {
+        return __go_math_rand_demo_fail();
+    };
+    br6 = res16.rand;
+    let res17 = go_math_rand_rand_int31n(&br6, 2i64);
+    if res17.value != 1 {
+        return __go_math_rand_demo_fail();
+    };
+    br6 = res17.rand;
+    let bs7 = go_math_rand_new_source(1i64);
+    let br7 = go_math_rand_new(&bs7);
+    let res18 = go_math_rand_rand_int31n(&br7, 10i64);
+    if res18.value != 1 {
+        return __go_math_rand_demo_fail();
+    };
+    br7 = res18.rand;
+    let res19 = go_math_rand_rand_int31n(&br7, 10i64);
+    if res19.value != 7 {
+        return __go_math_rand_demo_fail();
+    };
+    br7 = res19.rand;
+    let bs8 = go_math_rand_new_source(1i64);
+    let br8 = go_math_rand_new(&bs8);
+    let res20 = go_math_rand_rand_int31n(&br8, 1000i64);
+    if res20.value != 81 {
+        return __go_math_rand_demo_fail();
+    };
+    br8 = res20.rand;
+    let res21 = go_math_rand_rand_int31n(&br8, 1000i64);
+    if res21.value != 887 {
+        return __go_math_rand_demo_fail();
+    };
+    br8 = res21.rand;
+    let bs9 = go_math_rand_new_source(1i64);
+    let br9 = go_math_rand_new(&bs9);
+    let res22 = go_math_rand_rand_int31n(&br9, 2147483647i64);
+    if res22.value != 1298498081 {
+        return __go_math_rand_demo_fail();
+    };
+    br9 = res22.rand;
+    let res23 = go_math_rand_rand_int31n(&br9, 2147483647i64);
+    if res23.value != 2019727887 {
+        return __go_math_rand_demo_fail();
+    };
+    br9 = res23.rand;
+    let bs10 = go_math_rand_new_source(1i64);
+    let br10 = go_math_rand_new(&bs10);
+    let res24 = go_math_rand_rand_intn(&br10, 2i64);
+    if res24.value != 1 {
+        return __go_math_rand_demo_fail();
+    };
+    br10 = res24.rand;
+    let res25 = go_math_rand_rand_intn(&br10, 2i64);
+    if res25.value != 1 {
+        return __go_math_rand_demo_fail();
+    };
+    br10 = res25.rand;
+    let bs11 = go_math_rand_new_source(1i64);
+    let br11 = go_math_rand_new(&bs11);
+    let res26 = go_math_rand_rand_intn(&br11, 100i64);
+    if res26.value != 81 {
+        return __go_math_rand_demo_fail();
+    };
+    br11 = res26.rand;
+    let res27 = go_math_rand_rand_intn(&br11, 100i64);
+    if res27.value != 87 {
+        return __go_math_rand_demo_fail();
+    };
+    br11 = res27.rand;
+    let bs12 = go_math_rand_new_source(1i64);
+    let br12 = go_math_rand_new(&bs12);
+    let res28 = go_math_rand_rand_intn(&br12, 2147483648i64);
+    if res28.value != 134020434 {
+        return __go_math_rand_demo_fail();
+    };
+    br12 = res28.rand;
+    let res29 = go_math_rand_rand_intn(&br12, 2147483648i64);
+    if res29.value != 1597969999 {
+        return __go_math_rand_demo_fail();
+    };
+    br12 = res29.rand;
+    let bs13 = go_math_rand_new_source(1i64);
+    let br13 = go_math_rand_new(&bs13);
+    let res30 = go_math_rand_rand_intn(&br13, 9223372036854775807i64);
+    if res30.value != 5577006791947779410 {
+        return __go_math_rand_demo_fail();
+    };
+    br13 = res30.rand;
+    let res31 = go_math_rand_rand_intn(&br13, 9223372036854775807i64);
+    if res31.value != 8674665223082153551 {
+        return __go_math_rand_demo_fail();
+    };
+    br13 = res31.rand;
+    let s32 = go_math_rand_new_source(1i64);
+    let r32 = go_math_rand_new(&s32);
+    let res32 = go_math_rand_rand_int63n(&r32, 0i64);
+    if res32.value != 0i64 {
+        return __go_math_rand_demo_fail();
+    };
+    if go_errors_target_id(res32.err) != 900456i64 {
+        return __go_math_rand_demo_fail();
+    };
+    let s33 = go_math_rand_new_source(1i64);
+    let r33 = go_math_rand_new(&s33);
+    let res33 = go_math_rand_rand_int63n(&r33, -5i64);
+    if res33.value != 0i64 {
+        return __go_math_rand_demo_fail();
+    };
+    if go_errors_target_id(res33.err) != 900456i64 {
+        return __go_math_rand_demo_fail();
+    };
+    let s34 = go_math_rand_new_source(1i64);
+    let r34 = go_math_rand_new(&s34);
+    let res34 = go_math_rand_rand_int31n(&r34, 0i64);
+    if res34.value != 0i64 {
+        return __go_math_rand_demo_fail();
+    };
+    if go_errors_target_id(res34.err) != 900456i64 {
+        return __go_math_rand_demo_fail();
+    };
+    let s35 = go_math_rand_new_source(1i64);
+    let r35 = go_math_rand_new(&s35);
+    let res35 = go_math_rand_rand_intn(&r35, -1i64);
+    if res35.value != 0i64 {
+        return __go_math_rand_demo_fail();
+    };
+    if go_errors_target_id(res35.err) != 900456i64 {
+        return __go_math_rand_demo_fail();
+    };
+    return GosMathRandDemoResult { n: 40, s: Vec::new(), err: go_errors_nil() };
+}
+
+fn go_math_rand_demo_float() -> GosMathRandDemoResult {
+    let fs0 = go_math_rand_new_source(1i64);
+    let fr0 = go_math_rand_new(&fs0);
+    let res0 = go_math_rand_rand_float64(&fr0);
+    if res0.value != 0x3fe359608841ff3fu64 {
+        return __go_math_rand_demo_fail();
+    };
+    fr0 = res0.rand;
+    let res1 = go_math_rand_rand_float64(&fr0);
+    if res1.value != 0x3fee18a683d7cfc6u64 {
+        return __go_math_rand_demo_fail();
+    };
+    fr0 = res1.rand;
+    let res2 = go_math_rand_rand_float64(&fr0);
+    if res2.value != 0x3fe5441371d9a55du64 {
+        return __go_math_rand_demo_fail();
+    };
+    fr0 = res2.rand;
+    let res3 = go_math_rand_rand_float64(&fr0);
+    if res3.value != 0x3fdc03825dbda6beu64 {
+        return __go_math_rand_demo_fail();
+    };
+    fr0 = res3.rand;
+    let res4 = go_math_rand_rand_float64(&fr0);
+    if res4.value != 0x3fdb2d42c0a4e371u64 {
+        return __go_math_rand_demo_fail();
+    };
+    fr0 = res4.rand;
+    let res5 = go_math_rand_rand_float64(&fr0);
+    if res5.value != 0x3fe5fa746183475au64 {
+        return __go_math_rand_demo_fail();
+    };
+    fr0 = res5.rand;
+    let res6 = go_math_rand_rand_float64(&fr0);
+    if res6.value != 0x3fb0cd9672f22c00u64 {
+        return __go_math_rand_demo_fail();
+    };
+    fr0 = res6.rand;
+    let res7 = go_math_rand_rand_float64(&fr0);
+    if res7.value != 0x3fc408d2ac22c4d3u64 {
+        return __go_math_rand_demo_fail();
+    };
+    fr0 = res7.rand;
+    let res8 = go_math_rand_rand_float64(&fr0);
+    if res8.value != 0x3fb8d2fe9072520fu64 {
+        return __go_math_rand_demo_fail();
+    };
+    fr0 = res8.rand;
+    let res9 = go_math_rand_rand_float64(&fr0);
+    if res9.value != 0x3fd34223d20c4ef6u64 {
+        return __go_math_rand_demo_fail();
+    };
+    fr0 = res9.rand;
+    let res10 = go_math_rand_rand_float64(&fr0);
+    if res10.value != 0x3fe07c9f31bce1d7u64 {
+        return __go_math_rand_demo_fail();
+    };
+    fr0 = res10.rand;
+    let res11 = go_math_rand_rand_float64(&fr0);
+    if res11.value != 0x3fea0956abe57a52u64 {
+        return __go_math_rand_demo_fail();
+    };
+    fr0 = res11.rand;
+    let res12 = go_math_rand_rand_float64(&fr0);
+    if res12.value != 0x3fcb6cffa2ba5179u64 {
+        return __go_math_rand_demo_fail();
+    };
+    fr0 = res12.rand;
+    let res13 = go_math_rand_rand_float64(&fr0);
+    if res13.value != 0x3fd85caff8c1e239u64 {
+        return __go_math_rand_demo_fail();
+    };
+    fr0 = res13.rand;
+    let fs1 = go_math_rand_new_source(1i64);
+    let fr1 = go_math_rand_new(&fs1);
+    let res14 = go_math_rand_rand_float32(&fr1);
+    if res14.value != 0x3f1acb04u64 {
+        return __go_math_rand_demo_fail();
+    };
+    fr1 = res14.rand;
+    let res15 = go_math_rand_rand_float32(&fr1);
+    if res15.value != 0x3f70c534u64 {
+        return __go_math_rand_demo_fail();
+    };
+    fr1 = res15.rand;
+    let res16 = go_math_rand_rand_float32(&fr1);
+    if res16.value != 0x3f2a209cu64 {
+        return __go_math_rand_demo_fail();
+    };
+    fr1 = res16.rand;
+    let res17 = go_math_rand_rand_float32(&fr1);
+    if res17.value != 0x3ee01c13u64 {
+        return __go_math_rand_demo_fail();
+    };
+    fr1 = res17.rand;
+    let res18 = go_math_rand_rand_float32(&fr1);
+    if res18.value != 0x3ed96a16u64 {
+        return __go_math_rand_demo_fail();
+    };
+    fr1 = res18.rand;
+    let res19 = go_math_rand_rand_float32(&fr1);
+    if res19.value != 0x3f2fd3a3u64 {
+        return __go_math_rand_demo_fail();
+    };
+    fr1 = res19.rand;
+    let res20 = go_math_rand_rand_float32(&fr1);
+    if res20.value != 0x3d866cb4u64 {
+        return __go_math_rand_demo_fail();
+    };
+    fr1 = res20.rand;
+    let res21 = go_math_rand_rand_float32(&fr1);
+    if res21.value != 0x3e204695u64 {
+        return __go_math_rand_demo_fail();
+    };
+    fr1 = res21.rand;
+    let res22 = go_math_rand_rand_float32(&fr1);
+    if res22.value != 0x3dc697f5u64 {
+        return __go_math_rand_demo_fail();
+    };
+    fr1 = res22.rand;
+    let res23 = go_math_rand_rand_float32(&fr1);
+    if res23.value != 0x3e9a111fu64 {
+        return __go_math_rand_demo_fail();
+    };
+    fr1 = res23.rand;
+    let res24 = go_math_rand_rand_float32(&fr1);
+    if res24.value != 0x3f03e4fau64 {
+        return __go_math_rand_demo_fail();
+    };
+    fr1 = res24.rand;
+    let res25 = go_math_rand_rand_float32(&fr1);
+    if res25.value != 0x3f504ab5u64 {
+        return __go_math_rand_demo_fail();
+    };
+    fr1 = res25.rand;
+    let res26 = go_math_rand_rand_float32(&fr1);
+    if res26.value != 0x3e5b67fdu64 {
+        return __go_math_rand_demo_fail();
+    };
+    fr1 = res26.rand;
+    let res27 = go_math_rand_rand_float32(&fr1);
+    if res27.value != 0x3ec2e580u64 {
+        return __go_math_rand_demo_fail();
+    };
+    fr1 = res27.rand;
+    let fs2 = go_math_rand_new_source(1i64);
+    let fr2 = go_math_rand_new(&fs2);
+    fr2 = go_math_rand_rand_seed(&fr2, 12345i64);
+    let res28 = go_math_rand_rand_float64(&fr2);
+    if res28.value != 0x3feb28cd12d59a7au64 {
+        return __go_math_rand_demo_fail();
+    };
+    fr2 = res28.rand;
+    let res29 = go_math_rand_rand_float64(&fr2);
+    if res29.value != 0x3fe4a4b997fc06b3u64 {
+        return __go_math_rand_demo_fail();
+    };
+    fr2 = res29.rand;
+    return GosMathRandDemoResult { n: 30, s: Vec::new(), err: go_errors_nil() };
+}
+
+fn go_math_rand_demo_perm_shuffle() -> GosMathRandDemoResult {
+    let s0 = go_math_rand_new_source(1i64);
+    let r0 = go_math_rand_new(&s0);
+    let res0 = go_math_rand_rand_perm(&r0, 5i64);
+    if res0.err != go_errors_nil() {
+        return __go_math_rand_demo_fail();
+    };
+    if res0.value[0] != 0 {
+        return __go_math_rand_demo_fail();
+    };
+    if res0.value[1] != 4 {
+        return __go_math_rand_demo_fail();
+    };
+    if res0.value[2] != 2 {
+        return __go_math_rand_demo_fail();
+    };
+    if res0.value[3] != 3 {
+        return __go_math_rand_demo_fail();
+    };
+    if res0.value[4] != 1 {
+        return __go_math_rand_demo_fail();
+    };
+    let s1 = go_math_rand_new_source(1i64);
+    let r1 = go_math_rand_new(&s1);
+    let res1 = go_math_rand_rand_perm(&r1, 10i64);
+    if res1.err != go_errors_nil() {
+        return __go_math_rand_demo_fail();
+    };
+    if res1.value[0] != 9 {
+        return __go_math_rand_demo_fail();
+    };
+    if res1.value[1] != 4 {
+        return __go_math_rand_demo_fail();
+    };
+    if res1.value[2] != 2 {
+        return __go_math_rand_demo_fail();
+    };
+    if res1.value[3] != 6 {
+        return __go_math_rand_demo_fail();
+    };
+    if res1.value[4] != 8 {
+        return __go_math_rand_demo_fail();
+    };
+    if res1.value[5] != 0 {
+        return __go_math_rand_demo_fail();
+    };
+    if res1.value[6] != 3 {
+        return __go_math_rand_demo_fail();
+    };
+    if res1.value[7] != 1 {
+        return __go_math_rand_demo_fail();
+    };
+    if res1.value[8] != 7 {
+        return __go_math_rand_demo_fail();
+    };
+    if res1.value[9] != 5 {
+        return __go_math_rand_demo_fail();
+    };
+    let s2 = go_math_rand_new_source(1i64);
+    let r2 = go_math_rand_new(&s2);
+    let res2 = go_math_rand_rand_perm(&r2, 2i64);
+    if res2.err != go_errors_nil() {
+        return __go_math_rand_demo_fail();
+    };
+    if res2.value[0] != 0 {
+        return __go_math_rand_demo_fail();
+    };
+    if res2.value[1] != 1 {
+        return __go_math_rand_demo_fail();
+    };
+    let s3 = go_math_rand_new_source(1i64);
+    let r3 = go_math_rand_new(&s3);
+    let res3 = go_math_rand_rand_perm(&r3, 0i64);
+    if res3.err != go_errors_nil() {
+        return __go_math_rand_demo_fail();
+    };
+    if (len(&res3.value) as i64) != 0i64 {
+        return __go_math_rand_demo_fail();
+    };
+    let s4 = go_math_rand_new_source(1i64);
+    let r4 = go_math_rand_new(&s4);
+    let res4 = go_math_rand_rand_perm(&r4, -1i64);
+    if go_errors_target_id(res4.err) != 900457i64 {
+        return __go_math_rand_demo_fail();
+    };
+    if (len(&res4.value) as i64) != 0i64 {
+        return __go_math_rand_demo_fail();
+    };
+    let s5 = go_math_rand_new_source(1i64);
+    let r5 = go_math_rand_new(&s5);
+    let v5: Vec<u64> = Vec::new();
+    v5.push(10u64);
+    v5.push(20u64);
+    v5.push(30u64);
+    v5.push(40u64);
+    v5.push(50u64);
+    let res5 = go_math_rand_rand_shuffle(&r5, v5);
+    if res5.value[0] != 0x000000000000001eu64 {
+        return __go_math_rand_demo_fail();
+    };
+    if res5.value[1] != 0x000000000000000au64 {
+        return __go_math_rand_demo_fail();
+    };
+    if res5.value[2] != 0x0000000000000014u64 {
+        return __go_math_rand_demo_fail();
+    };
+    if res5.value[3] != 0x0000000000000032u64 {
+        return __go_math_rand_demo_fail();
+    };
+    if res5.value[4] != 0x0000000000000028u64 {
+        return __go_math_rand_demo_fail();
+    };
+    let s6 = go_math_rand_new_source(1i64);
+    let r6 = go_math_rand_new(&s6);
+    let v6: Vec<u64> = Vec::new();
+    v6.push(1u64);
+    v6.push(2u64);
+    v6.push(3u64);
+    v6.push(4u64);
+    v6.push(5u64);
+    v6.push(6u64);
+    v6.push(7u64);
+    v6.push(8u64);
+    let res6 = go_math_rand_rand_shuffle(&r6, v6);
+    if res6.value[0] != 0x0000000000000006u64 {
+        return __go_math_rand_demo_fail();
+    };
+    if res6.value[1] != 0x0000000000000001u64 {
+        return __go_math_rand_demo_fail();
+    };
+    if res6.value[2] != 0x0000000000000008u64 {
+        return __go_math_rand_demo_fail();
+    };
+    if res6.value[3] != 0x0000000000000002u64 {
+        return __go_math_rand_demo_fail();
+    };
+    if res6.value[4] != 0x0000000000000003u64 {
+        return __go_math_rand_demo_fail();
+    };
+    if res6.value[5] != 0x0000000000000004u64 {
+        return __go_math_rand_demo_fail();
+    };
+    if res6.value[6] != 0x0000000000000007u64 {
+        return __go_math_rand_demo_fail();
+    };
+    if res6.value[7] != 0x0000000000000005u64 {
+        return __go_math_rand_demo_fail();
+    };
+    let s7 = go_math_rand_new_source(1i64);
+    let r7 = go_math_rand_new(&s7);
+    let v7: Vec<u64> = Vec::new();
+    let res7 = go_math_rand_rand_shuffle(&r7, v7);
+    if (len(&res7.value) as i64) != 0i64 {
+        return __go_math_rand_demo_fail();
+    };
+    return GosMathRandDemoResult { n: 38, s: Vec::new(), err: go_errors_nil() };
+}
+
+fn go_math_rand_demo_global_read() -> GosMathRandDemoResult {
+    let g0 = go_math_rand_new_global(1i64);
+    let res0 = go_math_rand_int63(&g0);
+    if res0.value != 5577006791947779410 {
+        return __go_math_rand_demo_fail();
+    };
+    g0 = res0.global;
+    let res1 = go_math_rand_int63(&g0);
+    if res1.value != 8674665223082153551 {
+        return __go_math_rand_demo_fail();
+    };
+    g0 = res1.global;
+    let res2 = go_math_rand_int63(&g0);
+    if res2.value != 6129484611666145821 {
+        return __go_math_rand_demo_fail();
+    };
+    g0 = res2.global;
+    let res3 = go_math_rand_int63(&g0);
+    if res3.value != 4037200794235010051 {
+        return __go_math_rand_demo_fail();
+    };
+    g0 = res3.global;
+    let res4 = go_math_rand_int63(&g0);
+    if res4.value != 3916589616287113937 {
+        return __go_math_rand_demo_fail();
+    };
+    g0 = res4.global;
+    let res5 = go_math_rand_int63(&g0);
+    if res5.value != 6334824724549167320 {
+        return __go_math_rand_demo_fail();
+    };
+    g0 = res5.global;
+    let res6 = go_math_rand_uint64(&g0);
+    if res6.value != 0x8866cb397916001eu64 {
+        return __go_math_rand_demo_fail();
+    };
+    g0 = res6.global;
+    let res7 = go_math_rand_uint64(&g0);
+    if res7.value != 0x9408d2ac22c4d294u64 {
+        return __go_math_rand_demo_fail();
+    };
+    g0 = res7.global;
+    let res8 = go_math_rand_uint64(&g0);
+    if res8.value != 0x0c697f48392907a0u64 {
+        return __go_math_rand_demo_fail();
+    };
+    g0 = res8.global;
+    let res9 = go_math_rand_uint64(&g0);
+    if res9.value != 0xa68447a4189deb99u64 {
+        return __go_math_rand_demo_fail();
+    };
+    g0 = res9.global;
+    let res10 = go_math_rand_int63n(&g0, 100i64);
+    if res10.value != 84 {
+        return __go_math_rand_demo_fail();
+    };
+    g0 = res10.global;
+    let res11 = go_math_rand_int63n(&g0, 100i64);
+    if res11.value != 87 {
+        return __go_math_rand_demo_fail();
+    };
+    g0 = res11.global;
+    let res12 = go_math_rand_int63n(&g0, 100i64);
+    if res12.value != 74 {
+        return __go_math_rand_demo_fail();
+    };
+    g0 = res12.global;
+    let res13 = go_math_rand_int63n(&g0, 100i64);
+    if res13.value != 36 {
+        return __go_math_rand_demo_fail();
+    };
+    g0 = res13.global;
+    let res14 = go_math_rand_float64(&g0);
+    if res14.value != 0x3fd45b10ac3e59d7u64 {
+        return __go_math_rand_demo_fail();
+    };
+    g0 = res14.global;
+    let res15 = go_math_rand_float64(&g0);
+    if res15.value != 0x3fde024a8d52132bu64 {
+        return __go_math_rand_demo_fail();
+    };
+    g0 = res15.global;
+    let res16 = go_math_rand_float64(&g0);
+    if res16.value != 0x3fd21d3b45be2706u64 {
+        return __go_math_rand_demo_fail();
+    };
+    g0 = res16.global;
+    let res17 = go_math_rand_float64(&g0);
+    if res17.value != 0x3fd2c22e4aea248fu64 {
+        return __go_math_rand_demo_fail();
+    };
+    g0 = res17.global;
+    let res18 = go_math_rand_perm(&g0, 6i64);
+    if res18.err != go_errors_nil() {
+        return __go_math_rand_demo_fail();
+    };
+    if res18.value[0] != 1 {
+        return __go_math_rand_demo_fail();
+    };
+    if res18.value[1] != 0 {
+        return __go_math_rand_demo_fail();
+    };
+    if res18.value[2] != 3 {
+        return __go_math_rand_demo_fail();
+    };
+    if res18.value[3] != 4 {
+        return __go_math_rand_demo_fail();
+    };
+    if res18.value[4] != 5 {
+        return __go_math_rand_demo_fail();
+    };
+    if res18.value[5] != 2 {
+        return __go_math_rand_demo_fail();
+    };
+    g0 = res18.global;
+    let res19 = go_math_rand_read(&g0, 10i64);
+    if res19.n != 10i64 {
+        return __go_math_rand_demo_fail();
+    };
+    if res19.err != go_errors_nil() {
+        return __go_math_rand_demo_fail();
+    };
+    if res19.value[0] != 138u8 {
+        return __go_math_rand_demo_fail();
+    };
+    if res19.value[1] != 91u8 {
+        return __go_math_rand_demo_fail();
+    };
+    if res19.value[2] != 223u8 {
+        return __go_math_rand_demo_fail();
+    };
+    if res19.value[3] != 44u8 {
+        return __go_math_rand_demo_fail();
+    };
+    if res19.value[4] != 127u8 {
+        return __go_math_rand_demo_fail();
+    };
+    if res19.value[5] != 196u8 {
+        return __go_math_rand_demo_fail();
+    };
+    if res19.value[6] != 132u8 {
+        return __go_math_rand_demo_fail();
+    };
+    if res19.value[7] != 69u8 {
+        return __go_math_rand_demo_fail();
+    };
+    if res19.value[8] != 146u8 {
+        return __go_math_rand_demo_fail();
+    };
+    if res19.value[9] != 210u8 {
+        return __go_math_rand_demo_fail();
+    };
+    g0 = res19.global;
+    let res20 = go_math_rand_read(&g0, 7i64);
+    if res20.n != 7i64 {
+        return __go_math_rand_demo_fail();
+    };
+    if res20.err != go_errors_nil() {
+        return __go_math_rand_demo_fail();
+    };
+    if res20.value[0] != 87u8 {
+        return __go_math_rand_demo_fail();
+    };
+    if res20.value[1] != 43u8 {
+        return __go_math_rand_demo_fail();
+    };
+    if res20.value[2] != 205u8 {
+        return __go_math_rand_demo_fail();
+    };
+    if res20.value[3] != 6u8 {
+        return __go_math_rand_demo_fail();
+    };
+    if res20.value[4] != 104u8 {
+        return __go_math_rand_demo_fail();
+    };
+    if res20.value[5] != 210u8 {
+        return __go_math_rand_demo_fail();
+    };
+    if res20.value[6] != 214u8 {
+        return __go_math_rand_demo_fail();
+    };
+    g0 = res20.global;
+    g0 = go_math_rand_seed(&g0, 99i64);
+    let res21 = go_math_rand_int63(&g0);
+    if res21.value != 2431074399724039541 {
+        return __go_math_rand_demo_fail();
+    };
+    g0 = res21.global;
+    let res22 = go_math_rand_int63(&g0);
+    if res22.value != 5864379541603903257 {
+        return __go_math_rand_demo_fail();
+    };
+    g0 = res22.global;
+    return GosMathRandDemoResult { n: 48, s: Vec::new(), err: go_errors_nil() };
+}
+
