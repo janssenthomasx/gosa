@@ -163,6 +163,8 @@ c5c165da086df557f285035388ed39f11ea83626be630e83df2a0fb2d70bfc14  gostd/sync_ato
 6ec359b89e829858e608d916929930ad5ccaf55137039a5693b21d218909b04f  gostd/MANIFEST-encoding_json.md
 a763fe607c961e434449a6168a1d5e79f3745ac9469bf34796d2d6cf891955f8  gostd/encoding_json_jsontext.gsa
 9e5b991555288918860e07b95da0947f4dad89a521de3762e4bed63a534a2417  gostd/MANIFEST-encoding_json_jsontext.md
+1aaf8b2e1015a5efadb1eaf657b27089877c9ba3e56c269fb64c05682258438f  gostd/net_netip.gsa
+05c6f2305faa00576b47938577d97ce70582ce97ba6827a8b9a47fa645ca2b4b  gostd/MANIFEST-net_netip.md
 02ed3b50622a6cdb4804729eabe87dbff841e48836abd05e178fcd8c3b09c633  gostd/MANIFEST-log.md
 06f737957440c0c6d4a0a3681dd73ddfc9681682826ac69567e635a6aedf0d54  gostd/MANIFEST-maps.md
 c31a5d76fb506295b5a507a7451812c57977fbcf38c83dc36279341cb0fede08  gostd/MANIFEST-regexp.md
@@ -235,3 +237,4 @@ Updated 2026-12-01 ~19:4x CST per Muse relay 23214 (UnsignedZeroComparison i64 f
 Updated 2026-12-01 ~19:4x CST per Muse relay 23214 (encoding/json/jsontext batch, same terms as encoding/json; standing rule: push directly on completion, no release wait): added gostd/encoding_json_jsontext.gsa and gostd/MANIFEST-encoding_json_jsontext.md; gosla 82/180.
 Updated 2026-12-02 ~12:11x CST per Muse relay 23214 (encoding/csv chained-!= fix batch, csv first; standing rule: push directly on completion, no release wait): replaced the encoding_csv.gsa entry line (157 chained-!= demo checks flipped != to ==; 3 EOF sites 784/845/920 excluded, still != 900010); the MANIFEST entry unchanged; counts unchanged at 146 entries. Pushed to gosa main in the same commit as the corrected csv file.
 Updated 2026-12-02 ~12:43x CST per Muse ruling 27842 (encoding/csv EOF chained-!= flip): replaced the encoding_csv.gsa entry line (3 EOF demo checks at csv_demo.gsa 784/845/920 flipped != 900010 to == 900010 -- Go 1.27.2 proof: all three final reads return io.EOF; the accepted EOF-expectation form, as in ascii85); the MANIFEST entry unchanged; counts unchanged at 146 entries. Pushed to gosa main in the same commit as the corrected csv file.
+Updated 2026-12-03 ~01:0x CST per Muse relay 23214 (net/netip batch, same terms as encoding/json/jsontext; standing rule: push directly on completion, no release wait): added gostd/net_netip.gsa and gostd/MANIFEST-net_netip.md; gosla 83/180.
