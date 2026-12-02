@@ -119,7 +119,7 @@ d364ebf4b1ccc1ad597054b05edf50d7e4901987046373e46b6ea37a9296ce24  gostd/MANIFEST
 6b09fac286bfe61ae0c79981c810b040ab071ee90ad8b21105dae4809af1f921  gostd/MANIFEST-encoding_asn1.md
 c6688c21972ad8dcbdbaa72a591eabab6bbed74f73f1747e120327e0763e3b04  gostd/encoding_base32.gsa
 a7c7947eb296a2c0667792a5b6653af5207eefcf7f881e2299704fe1ebd97e5e  gostd/MANIFEST-encoding_base32.md
-8659bdee16f5be524b27138131725e8673dfcdbacc344a4f16f89128e0fd354e  gostd/encoding_csv.gsa
+182a857622f40341cd0537bd00392f7cb67d7163c229825366448c8d0fa9b22e  gostd/encoding_csv.gsa
 4721e75e2369f9e46d722a2a9a147b05a8d2d91610522dee51d3de1d4f8bf91a  gostd/MANIFEST-encoding_csv.md
 60a4895e49750f9a6b35f4879c6e129a52c67bce98ae293b8e501a9cec80ae53  gostd/encoding_json.gsa
 4616690ab58de4053dfc51b93265e31be7c1035ce845d5bca48289e916c72c8a  gostd/MANIFEST-crypto_md5.md
@@ -234,3 +234,4 @@ Updated 2026-12-01 ~15:10x CST per Muse relay 23214 (encoding/json batch, same t
 Updated 2026-12-01 ~19:4x CST per Muse relay 23214 (UnsignedZeroComparison i64 fix batch, 16 packages; standing rule: push directly on completion, no release wait): replaced the 16 fixed file entries (math/big, net/url, crypto/dsa, debug/gosym, crypto/ecdsa, crypto/cipher, container/heap, compress/bzip2, archive/zip, strconv, strings, bytes, path, log, io, utf8); MANIFEST entries unchanged; counts unchanged at 144 entries.
 Updated 2026-12-01 ~19:4x CST per Muse relay 23214 (encoding/json/jsontext batch, same terms as encoding/json; standing rule: push directly on completion, no release wait): added gostd/encoding_json_jsontext.gsa and gostd/MANIFEST-encoding_json_jsontext.md; gosla 82/180.
 Updated 2026-12-02 ~12:11x CST per Muse relay 23214 (encoding/csv chained-!= fix batch, csv first; standing rule: push directly on completion, no release wait): replaced the encoding_csv.gsa entry line (157 chained-!= demo checks flipped != to ==; 3 EOF sites 784/845/920 excluded, still != 900010); the MANIFEST entry unchanged; counts unchanged at 146 entries. Pushed to gosa main in the same commit as the corrected csv file.
+Updated 2026-12-02 ~12:43x CST per Muse ruling 27842 (encoding/csv EOF chained-!= flip): replaced the encoding_csv.gsa entry line (3 EOF demo checks at csv_demo.gsa 784/845/920 flipped != 900010 to == 900010 -- Go 1.27.2 proof: all three final reads return io.EOF; the accepted EOF-expectation form, as in ascii85); the MANIFEST entry unchanged; counts unchanged at 146 entries. Pushed to gosa main in the same commit as the corrected csv file.
