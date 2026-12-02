@@ -1,0 +1,18 @@
+@import "sa_std/io/print.sai"
+@import "sa_std/fmt.sai"
+@import "sa_std/string.sa"
+@import "sla_std/str.sla"
+
+fn main() -> i32 {
+    let a = str_concat(Str { ptr: STR_PTR("foo") as u64, len: STR_LEN("foo") }, Str { ptr: STR_PTR("bar") as u64, len: STR_LEN("bar") });
+    str_println(a);
+    let b = "hello, ";
+    let c = str_concat(Str { ptr: STR_PTR(b) as u64, len: STR_LEN(b) }, Str { ptr: STR_PTR("world") as u64, len: STR_LEN("world") });
+    str_println(c);
+    str_println(str_concat(str_concat(Str { ptr: STR_PTR("a") as u64, len: STR_LEN("a") }, Str { ptr: STR_PTR("b") as u64, len: STR_LEN("b") }), Str { ptr: STR_PTR("c") as u64, len: STR_LEN("c") }));
+    let d = str_concat(a, Str { ptr: STR_PTR("!") as u64, len: STR_LEN("!") });
+    str_println(d);
+    println("{}", str_len(d) as i64);
+    return 0;
+}
+

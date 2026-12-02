@@ -30,6 +30,9 @@ type emitter struct {
 	useVec    bool
 	useMap    bool
 	useChan   bool
+	useStr     bool            // Str surface used: emit sla_std/str.sla imports
+	strVars    map[string]bool // locals currently holding Str values (vs native String)
+	strTargets map[string]bool // locals that must hold Str from their first binding (pre-scan)
 	rangeIncr []string // increment lines for enclosing range loops (continue support)
 	tmpSeq    int
 	scopes    []goScope // goroutine/channel lifetime scopes (emit_chan.go)
@@ -91,6 +94,11 @@ func Transpile(path string) (string, error) {
 		}
 	}
 	hdr := "@import \"sa_std/io/print.sai\"\n@import \"sa_std/fmt.sai\"\n"
+	if e.useStr {
+		// str.sla itself imports sa_std/string.sa, but the STR_PTR/STR_LEN
+		// macros must also be in scope here (the canary imports both).
+		hdr += "@import \"sa_std/string.sa\"\n@import \"sla_std/str.sla\"\n"
+	}
 	if e.useVec {
 		hdr += "@import \"sa_std/vec.sa\"\n"
 	}
@@ -183,8 +191,101 @@ func (e *emitter) isInt(t types.Type) bool {
 }
 
 func (e *emitter) isString(t types.Type) bool {
+	if t == nil {
+		return false
+	}
 	b, ok := t.Underlying().(*types.Basic)
-	return ok && b.Kind() == types.String
+	// Untyped string constants count as strings: go/types reports a
+	// string literal's type as UntypedString, not String, and a
+	// literal-only concat ("foo" + "bar") would otherwise slip past
+	// the Str conversion and emit a raw SLA string `+`.
+	return ok && (b.Kind() == types.String || b.Kind() == types.UntypedString)
+}
+
+// yieldsStr reports whether a string-typed Go expression evaluates to a
+// Str value (as opposed to a native SLA String). Concat and slicing yield
+// Str; string-returning functions declare Str results; string struct
+// fields are declared Str; []string elements are Str. Literals and
+// unmarked locals are native String.
+func (e *emitter) yieldsStr(x ast.Expr) bool {
+	return e.yieldsStrScan(x, e.strVars)
+}
+
+func (e *emitter) yieldsStrScan(x ast.Expr, strNames map[string]bool) bool {
+	t := e.info.TypeOf(x)
+	if t == nil || !e.isString(t) {
+		return false
+	}
+	switch ex := x.(type) {
+	case *ast.BasicLit:
+		return false
+	case *ast.Ident:
+		return strNames[ex.Name]
+	case *ast.ParenExpr:
+		return e.yieldsStrScan(ex.X, strNames)
+	case *ast.BinaryExpr:
+		return ex.Op == token.ADD
+	case *ast.SliceExpr:
+		return true
+	case *ast.CallExpr:
+		// Builtin conversions do not yield Str (string(x) is not
+		// supported by the Str surface); user functions return Str.
+		if id, ok := ex.Fun.(*ast.Ident); ok {
+			switch id.Name {
+			case "len", "string", "byte", "rune", "int", "int8", "int16", "int32",
+				"int64", "uint", "uint8", "uint16", "uint32", "uint64", "append",
+				"make", "delete", "cap", "copy", "panic", "print", "println":
+				return false
+			}
+		}
+		return true
+	case *ast.SelectorExpr:
+		return true
+	case *ast.IndexExpr:
+		// A string-typed index result can only come from a []string (or a
+		// string-valued map); a string base yields i32 and never reaches
+		// here as a string-typed expression.
+		return true
+	}
+	return false
+}
+
+// strExpr emits a string-typed Go expression as a Str value. Values that
+// already yield Str are passed through; literals use the struct literal at
+// the literal site (F1: never build a Str via a helper param); other
+// native-String values are wrapped via STR_PTR/STR_LEN (locals are fine,
+// c1). Sets useStr.
+func (e *emitter) strExpr(x ast.Expr) (string, error) {
+	e.useStr = true
+	if e.yieldsStr(x) {
+		return e.expr(x)
+	}
+	if lit, ok := x.(*ast.BasicLit); ok && lit.Kind == token.STRING {
+		return fmt.Sprintf("Str { ptr: STR_PTR(%s) as u64, len: STR_LEN(%s) }", lit.Value, lit.Value), nil
+	}
+	v, err := e.expr(x)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("Str { ptr: STR_PTR(%s) as u64, len: STR_LEN(%s) }", v, v), nil
+}
+
+// lenText emits len(x) for any type. String values that hold Str use
+// str_len (u64 -> i64); native Strings and all other types use native len.
+func (e *emitter) lenText(x ast.Expr) (string, error) {
+	if e.isString(e.info.TypeOf(x)) && e.yieldsStr(x) {
+		e.useStr = true
+		v, err := e.expr(x)
+		if err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("str_len(%s) as i64", v), nil
+	}
+	v, err := e.expr(x)
+	if err != nil {
+		return "", err
+	}
+	return "len(" + v + ")", nil
 }
 
 // constLiteral folds a *types.Const reference to its SLA literal text.
@@ -256,6 +357,10 @@ func (e *emitter) funcDecl(fn *ast.FuncDecl) error {
 		return e.refuse(fn.Pos(), "methods not yet supported")
 	}
 	name := fn.Name.Name
+	// Str bookkeeping is per-function: fresh maps each time, so a Str local
+	// in one function never leaks into the next.
+	e.strVars = map[string]bool{}
+	e.strTargets = map[string]bool{}
 	var params []string
 	if fn.Type.Params != nil {
 		for _, field := range fn.Type.Params.List {
@@ -265,6 +370,11 @@ func (e *emitter) funcDecl(fn *ast.FuncDecl) error {
 			}
 			for _, n := range field.Names {
 				params = append(params, n.Name+": "+pt)
+				// String params are declared Str (slaType), so they
+				// already hold Str values.
+				if e.isString(e.info.TypeOf(field.Type)) {
+					e.strVars[n.Name] = true
+				}
 			}
 		}
 	}
@@ -289,6 +399,12 @@ func (e *emitter) funcDecl(fn *ast.FuncDecl) error {
 			return e.refuse(fn.Pos(), "main must have no params or results")
 		}
 		ret = "i32"
+	}
+	// Pre-scan: names that must hold Str from their first binding. Without
+	// this, `s := ""` would bind a native String and a later `s += "ab"`
+	// would change the variable's type mid-function.
+	if fn.Body != nil {
+		e.strTargets = e.scanStrTargets(fn.Body)
 	}
 	e.line("fn %s(%s) -> %s {", name, strings.Join(params, ", "), ret)
 	e.ind++
@@ -326,4 +442,68 @@ func (e *emitter) block(b *ast.BlockStmt, scoped bool) error {
 		e.line("}")
 	}
 	return nil
+}
+
+// scanStrTargets walks a function body collecting names that must hold Str
+// values from their first binding: string += targets, and names assigned an
+// expression that already yields Str (concat, slice, string-returning call,
+// string field, []string element, or an alias of such a name). Fixed point:
+// `t := a` where a is a target makes t a target too. Names outside the
+// set stay native String, so demos that never touch the Str surface
+// (01_hello, 16_string, 30_printf) emit byte-identical output.
+func (e *emitter) scanStrTargets(body *ast.BlockStmt) map[string]bool {
+	targets := map[string]bool{}
+	changed := true
+	for changed {
+		changed = false
+		mark := func(name string) {
+			if name != "" && name != "_" && !targets[name] {
+				targets[name] = true
+				changed = true
+			}
+		}
+		ast.Inspect(body, func(n ast.Node) bool {
+			as, ok := n.(*ast.AssignStmt)
+			if !ok {
+				return true
+			}
+			if len(as.Lhs) != 1 || len(as.Rhs) != 1 {
+				return true
+			}
+			id, ok := as.Lhs[0].(*ast.Ident)
+			if !ok {
+				return true
+			}
+			if as.Tok == token.ADD_ASSIGN && e.isString(e.info.TypeOf(as.Lhs[0])) {
+				mark(id.Name)
+				return true
+			}
+			if as.Tok == token.DEFINE || as.Tok == token.ASSIGN {
+				if e.yieldsStrScan(as.Rhs[0], targets) {
+					mark(id.Name)
+				}
+			}
+			return true
+		})
+		ast.Inspect(body, func(n ast.Node) bool {
+			ds, ok := n.(*ast.DeclStmt)
+			if !ok {
+				return true
+			}
+			gd, ok := ds.Decl.(*ast.GenDecl)
+			if !ok || gd.Tok != token.VAR {
+				return true
+			}
+			for _, spec := range gd.Specs {
+				vs := spec.(*ast.ValueSpec)
+				for i, name := range vs.Names {
+					if i < len(vs.Values) && e.yieldsStrScan(vs.Values[i], targets) {
+						mark(name.Name)
+					}
+				}
+			}
+			return true
+		})
+	}
+	return targets
 }

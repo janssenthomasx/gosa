@@ -47,8 +47,19 @@ func (e *emitter) expr(x ast.Expr) (string, error) {
 			return "", e.refuse(x.Pos(), "unsupported unary operator %s", ex.Op)
 		}
 	case *ast.BinaryExpr:
+		// string concatenation: emit a str_concat call on the Str
+		// surface (str.sla, landed sa_plugin_sla 433288cc). Both
+		// operands are converted at the call site; the result is Str.
 		if ex.Op == token.ADD && (e.isString(e.info.TypeOf(ex.X)) || e.isString(e.info.TypeOf(ex.Y))) {
-			return "", e.refuse(x.Pos(), "string concatenation not yet supported (needs an SLA-level Str concat surface)")
+			l, err := e.strExpr(ex.X)
+			if err != nil {
+				return "", err
+			}
+			r, err := e.strExpr(ex.Y)
+			if err != nil {
+				return "", err
+			}
+			return fmt.Sprintf("str_concat(%s, %s)", l, r), nil
 		}
 		l, err := e.expr(ex.X)
 		if err != nil {
@@ -86,7 +97,17 @@ func (e *emitter) expr(x ast.Expr) (string, error) {
 func (e *emitter) indexExpr(ex *ast.IndexExpr) (string, error) {
 	xt := e.info.TypeOf(ex.X)
 	if xt != nil && e.isString(xt) {
-		return "", e.refuse(ex.Pos(), "string indexing not yet supported (needs an SLA-level Str byte surface)")
+		// string indexing: str_byte_at returns the Unicode code point
+		// (== the byte for ASCII). Index is i64, the surface takes u64.
+		s, err := e.strExpr(ex.X)
+		if err != nil {
+			return "", err
+		}
+		iv, err := e.expr(ex.Index)
+		if err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("str_byte_at(%s, %s as u64)", s, iv), nil
 	}
 	xv, err := e.expr(ex.X)
 	if err != nil {
@@ -129,7 +150,14 @@ func (e *emitter) compositeLit(ex *ast.CompositeLit) (string, error) {
 				key := kv.Key.(*ast.Ident).Name
 				for j := 0; j < u.NumFields(); j++ {
 					if u.Field(j).Name() == key {
-						v, err := e.expr(kv.Value)
+						var v string
+						var err error
+						if e.isString(u.Field(j).Type()) {
+							// String fields are declared Str.
+							v, err = e.strExpr(kv.Value)
+						} else {
+							v, err = e.expr(kv.Value)
+						}
 						if err != nil {
 							return "", err
 						}
@@ -137,7 +165,14 @@ func (e *emitter) compositeLit(ex *ast.CompositeLit) (string, error) {
 					}
 				}
 			} else {
-				v, err := e.expr(elt)
+				var v string
+				var err error
+				if e.isString(u.Field(i).Type()) {
+					// String fields are declared Str.
+					v, err = e.strExpr(elt)
+				} else {
+					v, err = e.expr(elt)
+				}
 				if err != nil {
 					return "", err
 				}
@@ -197,15 +232,26 @@ func (e *emitter) call(c *ast.CallExpr) (string, error) {
 				return "", e.refuse(c.Pos(), "fmt.Println with %d args not yet supported", len(c.Args))
 			}
 			arg := c.Args[0]
-			v, err := e.expr(arg)
-			if err != nil {
-				return "", err
-			}
 			at := e.info.TypeOf(arg)
-			if e.isString(at) {
-				e.line("println(%s);", v)
+			if e.isString(at) && e.yieldsStr(arg) {
+				// Str value: print via the Str surface (println of a
+				// struct would print its fields).
+				v, err := e.expr(arg)
+				if err != nil {
+					return "", err
+				}
+				e.useStr = true
+				e.line("str_println(%s);", v)
 			} else {
-				e.line("println(\"{}\", %s);", v)
+				v, err := e.expr(arg)
+				if err != nil {
+					return "", err
+				}
+				if e.isString(at) {
+					e.line("println(%s);", v)
+				} else {
+					e.line("println(\"{}\", %s);", v)
+				}
 			}
 			return "", nil
 		}
@@ -223,11 +269,30 @@ func (e *emitter) call(c *ast.CallExpr) (string, error) {
 		if len(c.Args) != 1 {
 			return "", e.refuse(c.Pos(), "len needs 1 arg")
 		}
+		return e.lenText(c.Args[0])
+	case "int":
+		// int(x): i64 stays as-is; other integer kinds (byte from
+		// str_byte_at, int32, ...) cast `as i64`. Non-integer input
+		// (float, string) is a positioned refusal.
+		if len(c.Args) != 1 {
+			return "", e.refuse(c.Pos(), "int needs 1 arg")
+		}
+		at := e.info.TypeOf(c.Args[0])
+		if at == nil {
+			return "", e.refuse(c.Pos(), "int conversion of unknown type")
+		}
+		b, ok := at.Underlying().(*types.Basic)
+		if !ok || b.Info()&types.IsInteger == 0 {
+			return "", e.refuse(c.Pos(), "int conversion from %s not yet supported", at)
+		}
 		v, err := e.expr(c.Args[0])
 		if err != nil {
 			return "", err
 		}
-		return fmt.Sprintf("len(%s)", v), nil
+		if b.Kind() == types.Int || b.Kind() == types.Int64 {
+			return v, nil
+		}
+		return fmt.Sprintf("(%s as i64)", v), nil
 	case "append", "make", "delete":
 		return "", e.refuse(c.Pos(), "%s is only supported in statement position", id.Name)
 	}

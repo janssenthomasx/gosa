@@ -53,6 +53,12 @@ func (e *emitter) emitMakeSlice(name string, c *ast.CallExpr, define bool) error
 		if !ok {
 			return e.refuse(c.Pos(), "make: zero value for element type %s not yet supported", st.Elem())
 		}
+		// A []string fill must push the empty Str, not "" (the Vec
+		// holds Str values).
+		if e.isString(st.Elem()) {
+			e.useStr = true
+			zv = `Str { ptr: STR_PTR("") as u64, len: STR_LEN("") }`
+		}
 		n, err := e.expr(c.Args[1])
 		if err != nil {
 			return err
@@ -230,6 +236,23 @@ func (e *emitter) bindValue(name string, val ast.Expr, define bool) error {
 			return e.refuse(val.Pos(), "append outside an assignment not yet supported")
 		}
 	}
+	// String bindings: a Str-target name, or a name already holding Str,
+	// binds a Str value (strExpr converts a native String); a
+	// Str-yielding value is already Str. Anything else stays native.
+	if e.isString(e.info.TypeOf(val)) {
+		if e.strTargets[name] || e.strVars[name] {
+			e.strVars[name] = true
+			v, err := e.strExpr(val)
+			if err != nil {
+				return err
+			}
+			e.bind(name, v, define)
+			return nil
+		}
+		if e.yieldsStr(val) {
+			e.strVars[name] = true
+		}
+	}
 	v, err := e.expr(val)
 	if err != nil {
 		return err
@@ -268,7 +291,8 @@ func (e *emitter) assign(st *ast.AssignStmt) error {
 		return e.refuse(st.Pos(), "multiple assignment not yet supported")
 	}
 	rhs := st.Rhs[0]
-	// s = append(s, v) → s.push(v);
+	// s = append(s, v) → s.push(v); a string element is converted to
+	// Str when the slice holds strings (Vec<Str>).
 	if c := asCall(rhs); builtinName(c) == "append" {
 		if len(c.Args) != 2 {
 			return e.refuse(st.Pos(), "append with %d args not yet supported", len(c.Args))
@@ -277,7 +301,12 @@ func (e *emitter) assign(st *ast.AssignStmt) error {
 		if err != nil {
 			return err
 		}
-		vv, err := e.expr(c.Args[1])
+		var vv string
+		if st2, ok := e.info.TypeOf(c.Args[0]).Underlying().(*types.Slice); ok && e.isString(st2.Elem()) {
+			vv, err = e.strExpr(c.Args[1])
+		} else {
+			vv, err = e.expr(c.Args[1])
+		}
 		if err != nil {
 			return err
 		}
@@ -299,6 +328,22 @@ func (e *emitter) assign(st *ast.AssignStmt) error {
 			return e.bindValue(lt.Name, rhs, false)
 		}
 		// compound assignment on a plain variable
+		if st.Tok == token.ADD_ASSIGN && e.isString(e.info.TypeOf(lhs)) {
+			// s += x: s already holds Str (the pre-scan marks +=
+			// targets, so the binding was emitted as Str); the result
+			// is Str and s stays Str.
+			lv, err := e.strExpr(lhs)
+			if err != nil {
+				return err
+			}
+			rv, err := e.strExpr(rhs)
+			if err != nil {
+				return err
+			}
+			e.strVars[lt.Name] = true
+			e.line("%s = str_concat(%s, %s);", lt.Name, lv, rv)
+			return nil
+		}
 		v, err := e.expr(rhs)
 		if err != nil {
 			return err
