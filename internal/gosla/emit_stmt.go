@@ -620,6 +620,9 @@ func (e *emitter) forStmtBody(st *ast.ForStmt) error {
 }
 
 func (e *emitter) rangeStmt(st *ast.RangeStmt) error {
+	if e.isString(e.info.TypeOf(st.X)) {
+		return e.rangeString(st)
+	}
 	xv, err := e.expr(st.X)
 	if err != nil {
 		return err
@@ -658,6 +661,76 @@ func (e *emitter) rangeStmt(st *ast.RangeStmt) error {
 			return err
 		}
 	}
+	e.rangeIncr = append(e.rangeIncr, incr)
+	e.loopDepth++
+	err = e.block(st.Body, false)
+	e.loopDepth--
+	e.rangeIncr = e.rangeIncr[:len(e.rangeIncr)-1]
+	if err != nil {
+		return err
+	}
+	e.line("%s", incr)
+	e.ind--
+	e.line("}")
+	return nil
+}
+
+// rangeString emits `for k, v := range s` over a string as a rune-iteration
+// loop (G3, I4b). Go yields (byte index, rune) pairs: the index is the
+// byte offset of the rune start, the value is the decoded rune. The loop
+// decodes each rune with str_rune_step (str.sla, I4a) and advances by its
+// byte width, so multi-byte runes and invalid bytes (U+FFFD, width 1)
+// match Go's range semantics. The string is bound once (evaluated once,
+// like Go's range). The decode binding sits at the top of the body so a
+// `continue` in the body jumps to the increment with the step already
+// bound (rangeIncr). Single-var `for i := range s` binds the byte index
+// only; `for range s` binds nothing.
+func (e *emitter) rangeString(st *ast.RangeStmt) error {
+	sv, err := e.strExpr(st.X)
+	if err != nil {
+		return err
+	}
+	e.useStr = true
+	sv2 := e.tmp()
+	ctr := e.tmp()
+	rs := e.tmp()
+	e.line("let %s = %s;", sv2, sv)
+	e.line("let %s: u64 = 0;", ctr)
+	e.line("while %s < str_len(%s) {", ctr, sv2)
+	e.ind++
+	e.line("let %s = str_rune_step(%s, %s);", rs, sv2, ctr)
+	bindOne := func(tok ast.Expr, isValue bool) error {
+		id, ok := tok.(*ast.Ident)
+		if !ok {
+			return e.refuse(st.Pos(), "range variable must be a plain name")
+		}
+		if id.Name == "_" {
+			return nil
+		}
+		var src string
+		if isValue {
+			src = rs + ".r"
+		} else {
+			src = fmt.Sprintf("%s as i64", ctr)
+		}
+		if st.Tok == token.DEFINE {
+			e.line("let %s = %s;", id.Name, src)
+		} else {
+			e.line("%s = %s;", id.Name, src)
+		}
+		return nil
+	}
+	if st.Key != nil {
+		if err := bindOne(st.Key, false); err != nil {
+			return err
+		}
+	}
+	if st.Value != nil {
+		if err := bindOne(st.Value, true); err != nil {
+			return err
+		}
+	}
+	incr := fmt.Sprintf("%s = %s + %s.w;", ctr, ctr, rs)
 	e.rangeIncr = append(e.rangeIncr, incr)
 	e.loopDepth++
 	err = e.block(st.Body, false)
