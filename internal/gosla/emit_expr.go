@@ -90,6 +90,31 @@ func (e *emitter) expr(x ast.Expr) (string, error) {
 			}
 			return fmt.Sprintf("(!str_equal(%s, %s))", l, r), nil
 		}
+		// string ordering: str_compare on the Str surface (str.sla
+		// I6b addition, landed sa_plugin_sla d36795bf). SLA `<` on
+		// Str structs fails at check (TypeMismatch, I6a canary), so
+		// Str-yielding operands compare via str_compare; native
+		// String locals keep the native operator (p_order passes).
+		if (ex.Op == token.LSS || ex.Op == token.LEQ || ex.Op == token.GTR || ex.Op == token.GEQ) && (e.isString(e.info.TypeOf(ex.X)) || e.isString(e.info.TypeOf(ex.Y))) && (e.yieldsStr(ex.X) || e.yieldsStr(ex.Y)) {
+			l, err := e.strExpr(ex.X)
+			if err != nil {
+				return "", err
+			}
+			r, err := e.strExpr(ex.Y)
+			if err != nil {
+				return "", err
+			}
+			switch ex.Op {
+			case token.LSS:
+				return fmt.Sprintf("(str_compare(%s, %s) < 0)", l, r), nil
+			case token.LEQ:
+				return fmt.Sprintf("(str_compare(%s, %s) <= 0)", l, r), nil
+			case token.GTR:
+				return fmt.Sprintf("(str_compare(%s, %s) > 0)", l, r), nil
+			case token.GEQ:
+				return fmt.Sprintf("(str_compare(%s, %s) >= 0)", l, r), nil
+			}
+		}
 		l, err := e.expr(ex.X)
 		if err != nil {
 			return "", err
