@@ -166,7 +166,7 @@ a763fe607c961e434449a6168a1d5e79f3745ac9469bf34796d2d6cf891955f8  gostd/encoding
 1aaf8b2e1015a5efadb1eaf657b27089877c9ba3e56c269fb64c05682258438f  gostd/net_netip.gsa
 05c6f2305faa00576b47938577d97ce70582ce97ba6827a8b9a47fa645ca2b4b  gostd/MANIFEST-net_netip.md
 e8419e0e31848924863db32696a2d4ddb85f6cbbb442958c3887fc10b07a4fb5  gostd/math_rand.gsa
-ece97dea5619d4c99fdb518cf1fcda3c4ddfee671fa5c287f0baddd00abdd750  gostd/MANIFEST-math_rand.md
+cebe1dfcdfe12f12fa64e696692e5e522552998c1bc19e6fd7c32c4e2e3d9133  gostd/MANIFEST-math_rand.md
 02ed3b50622a6cdb4804729eabe87dbff841e48836abd05e178fcd8c3b09c633  gostd/MANIFEST-log.md
 06f737957440c0c6d4a0a3681dd73ddfc9681682826ac69567e635a6aedf0d54  gostd/MANIFEST-maps.md
 c31a5d76fb506295b5a507a7451812c57977fbcf38c83dc36279341cb0fede08  gostd/MANIFEST-regexp.md
@@ -241,3 +241,4 @@ Updated 2026-12-02 ~12:11x CST per Muse relay 23214 (encoding/csv chained-!= fix
 Updated 2026-12-02 ~12:43x CST per Muse ruling 27842 (encoding/csv EOF chained-!= flip): replaced the encoding_csv.gsa entry line (3 EOF demo checks at csv_demo.gsa 784/845/920 flipped != 900010 to == 900010 -- Go 1.27.2 proof: all three final reads return io.EOF; the accepted EOF-expectation form, as in ascii85); the MANIFEST entry unchanged; counts unchanged at 146 entries. Pushed to gosa main in the same commit as the corrected csv file.
 Updated 2026-12-03 ~01:0x CST per Muse relay 23214 (net/netip batch, same terms as encoding/json/jsontext; standing rule: push directly on completion, no release wait): added gostd/net_netip.gsa and gostd/MANIFEST-net_netip.md; gosla 83/180.
 Updated 2026-12-03 ~04:2x CST per Muse relay 23214 (math/rand batch, same terms as net/netip; standing rule: push directly on completion, no release wait): added gostd/math_rand.gsa and gostd/MANIFEST-math_rand.md; gosla 84/180.
+Updated 2026-12-03 ~04:3x CST per Muse ruling 28899 (math/rand MANIFEST record fix, same terms as net/netip; standing rule: push directly on completion, no release wait): replaced the MANIFEST-math_rand.md entry line (systematic re-run PASSED rc=0, pid 3178115, GATE GREEN — was recorded as RESULT PENDING); the .gsa entry unchanged; counts unchanged at 150 entries. Pushed to gosa main in the same commit as the corrected MANIFEST.

@@ -35,12 +35,19 @@ passed the solo fresh check rc=0 (pid 2997214, ~10 min, 02:45-02:55;
 log sha 3b9a9aa5f7b908783a82a586f1730c683ced7503bd4e4c8f3ee51c5629116d2d)
 — proving bs0 was the only error — but per Muse 28899 that rc=0 does
 NOT gate the systematic fix. The SYSTEMATIC splice (9c088c23...)
-fresh check is being re-run solo on a fully clear box (fixed heavy-count
-script launched ~03:05; currently WAITING for Kit's restarted t100k
-build, pid 3045499, to finish — the fixed pattern correctly holds the
-launch) — RESULT PENDING at the time of this write;
-the segment counts as passed ONLY on rc=0. XCHECK (0 mismatches) is
-unaffected by the local renames and was NOT re-run.
+fresh check then PASSED rc=0 solo (pid 3178115, ~15 min, 03:48-04:04;
+log mtime 2026-12-03 04:04:38 +0800, sha
+3b9a9aa5f7b908783a82a586f1730c683ced7503bd4e4c8f3ee51c5629116d2d — same sha
+as the interim log because the 3-line content is byte-identical; relay
+start 28978, end 29027) — GATE GREEN, the segment passes. The waiter
+held the launch while Kit's restarted t100k build ran (heavy=3 correctly
+counted by the fixed pattern) and the box went quiet at 03:48. NOTE: the
+waiter script itself hung AFTER the check finished (its rc-grep ssh died
+on a broken proxy connection, RC came back empty, wedged in the dmesg
+ssh) — the check result was unaffected, verified first-hand twice
+(parent 04:18, writer 04:21); the stuck waiter was killed and its end
+line posted manually with the script's exact text (relay 29027). XCHECK
+(0 mismatches) is unaffected by the local renames and was NOT re-run.
 Installed control (sa check, /content/sa_all/sci/zig-out/bin/sa 0.1.11): rc=1, EXPECTED — "error[SA-LANGUAGE-FRONTEND]: no installed language frontend owns .gsa files; install a language frontend plugin for .gsa sources (dev mode: SA_PLUGIN_DEV=1) or pass a .sa source". Log check85_installed.log (1 line, 23541ded2b0b3040724aef89318295397e6c13b1752512b1ac15723ecadebec1 — byte-identical to segment 1's installed log). Reason: the .gsa frontend exists only in the fresh 603232ac plugin, which gosla check uses. This is the expected result for a .gsa file under the installed binary, not a corpus defect.
 Single-file check (gosla check, fresh env): rc=1, EXPECTED R1 seam — "Type Check Error: failed to verify types: Undefined call: go_math_bits_add64 (error.UndefinedVariable)". Log check85_single.log (2 lines, 27318ca6463ef4eb61abf2857a71a9d5b320f25b6e088909bef50a0f2e129229). Reconciliation: `go_math_bits_add64(x: u64, y: u64, carry: u64) -> GosMathBitsAddResult` IS defined in the splice85 base (line 220945, verified by grep on the box in segment 1; leading_zeros64 at 220787); the single-file check has no access to sibling-defined helpers — the stop is the R1 seam, not a defect.
 
@@ -234,8 +241,9 @@ byte-identically (285c8ca9...).
   superseded: original 1b6c4832... (bs0 error), interim e0805d20...
   (rename-only; its solo fresh check PASSED rc=0, pid 2997214, ~10 min
   — proving bs0 was the only error — but that rc=0 does NOT gate the
-  systematic fix per Muse 28899; the systematic re-run is the live
-  gate). XCHECK NOT re-run (values unchanged by local renames).
+  systematic fix per Muse 28899; the systematic re-run PASSED rc=0
+  (pid 3178115, 03:48-04:04 — GATE GREEN). XCHECK NOT re-run (values
+  unchanged by local renames).
   Also fixed in the same round: solo_check85.sh's heavy_count missed
   `sa build-exe` (host verb, no `sla`) — the 02:45 check launched into
   a heavy/heavy collision with Kit's t100k build; Muse 28918 let that
