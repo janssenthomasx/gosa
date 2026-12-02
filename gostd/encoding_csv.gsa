@@ -1414,10 +1414,10 @@ fn go_encoding_csv_demo_read_basic() -> GosEncodingCsvDemoResult {
     if __go_encoding_csv_demo_records_equal(ra2.records, __go_encoding_csv_demo_records1(__go_encoding_csv_demo_rec3(__go_encoding_csv_lit_1(), __go_encoding_csv_lit_2(), __go_encoding_csv_lit_3()))) != true {
         return __go_encoding_csv_demo_fail();
     };
-    if ra2.records_valid != true != true {
+    if ra2.records_valid == true != true {
         return __go_encoding_csv_demo_fail();
     };
-    if ra2.err != go_errors_nil() != true {
+    if ra2.err == go_errors_nil() != true {
         return __go_encoding_csv_demo_fail();
     };
     let r3 = go_encoding_csv_new_reader(__go_encoding_csv_lit_4());
@@ -1425,10 +1425,10 @@ fn go_encoding_csv_demo_read_basic() -> GosEncodingCsvDemoResult {
     if __go_encoding_csv_demo_records_equal(ra4.records, __go_encoding_csv_demo_records1(__go_encoding_csv_demo_rec3(__go_encoding_csv_lit_1(), __go_encoding_csv_lit_2(), __go_encoding_csv_lit_3()))) != true {
         return __go_encoding_csv_demo_fail();
     };
-    if ra4.records_valid != true != true {
+    if ra4.records_valid == true != true {
         return __go_encoding_csv_demo_fail();
     };
-    if ra4.err != go_errors_nil() != true {
+    if ra4.err == go_errors_nil() != true {
         return __go_encoding_csv_demo_fail();
     };
     let r5 = go_encoding_csv_new_reader(__go_encoding_csv_lit_5());
@@ -1436,10 +1436,10 @@ fn go_encoding_csv_demo_read_basic() -> GosEncodingCsvDemoResult {
     if __go_encoding_csv_demo_records_equal(ra6.records, __go_encoding_csv_demo_records1(__go_encoding_csv_demo_rec3(__go_encoding_csv_lit_1(), __go_encoding_csv_lit_2(), __go_encoding_csv_lit_3()))) != true {
         return __go_encoding_csv_demo_fail();
     };
-    if ra6.records_valid != true != true {
+    if ra6.records_valid == true != true {
         return __go_encoding_csv_demo_fail();
     };
-    if ra6.err != go_errors_nil() != true {
+    if ra6.err == go_errors_nil() != true {
         return __go_encoding_csv_demo_fail();
     };
     let r7 = go_encoding_csv_new_reader(__go_encoding_csv_lit_6());
@@ -1447,10 +1447,10 @@ fn go_encoding_csv_demo_read_basic() -> GosEncodingCsvDemoResult {
     if __go_encoding_csv_demo_records_equal(ra8.records, __go_encoding_csv_demo_records1(__go_encoding_csv_demo_rec3(__go_encoding_csv_lit_7(), __go_encoding_csv_lit_8(), __go_encoding_csv_lit_9()))) != true {
         return __go_encoding_csv_demo_fail();
     };
-    if ra8.records_valid != true != true {
+    if ra8.records_valid == true != true {
         return __go_encoding_csv_demo_fail();
     };
-    if ra8.err != go_errors_nil() != true {
+    if ra8.err == go_errors_nil() != true {
         return __go_encoding_csv_demo_fail();
     };
     let r9 = go_encoding_csv_new_reader(__go_encoding_csv_lit_10());
@@ -1458,10 +1458,10 @@ fn go_encoding_csv_demo_read_basic() -> GosEncodingCsvDemoResult {
     if __go_encoding_csv_demo_records_equal(ra10.records, __go_encoding_csv_demo_records2(__go_encoding_csv_demo_rec2(__go_encoding_csv_lit_1(), __go_encoding_csv_lit_2()), __go_encoding_csv_demo_rec2(__go_encoding_csv_lit_3(), __go_encoding_csv_lit_11()))) != true {
         return __go_encoding_csv_demo_fail();
     };
-    if ra10.records_valid != true != true {
+    if ra10.records_valid == true != true {
         return __go_encoding_csv_demo_fail();
     };
-    if ra10.err != go_errors_nil() != true {
+    if ra10.err == go_errors_nil() != true {
         return __go_encoding_csv_demo_fail();
     };
     let r11 = go_encoding_csv_new_reader(__go_encoding_csv_lit_12());
@@ -1469,10 +1469,10 @@ fn go_encoding_csv_demo_read_basic() -> GosEncodingCsvDemoResult {
     if __go_encoding_csv_demo_records_equal(ra12.records, __go_encoding_csv_demo_records2(__go_encoding_csv_demo_rec3(__go_encoding_csv_lit_1(), __go_encoding_csv_lit_13(), __go_encoding_csv_lit_3()), __go_encoding_csv_demo_rec3(__go_encoding_csv_lit_13(), __go_encoding_csv_lit_13(), __go_encoding_csv_lit_13()))) != true {
         return __go_encoding_csv_demo_fail();
     };
-    if ra12.records_valid != true != true {
+    if ra12.records_valid == true != true {
         return __go_encoding_csv_demo_fail();
     };
-    if ra12.err != go_errors_nil() != true {
+    if ra12.err == go_errors_nil() != true {
         return __go_encoding_csv_demo_fail();
     };
     let r13 = go_encoding_csv_new_reader(__go_encoding_csv_lit_14());
@@ -1480,32 +1480,32 @@ fn go_encoding_csv_demo_read_basic() -> GosEncodingCsvDemoResult {
     if __go_encoding_csv_demo_records_equal(ra14.records, __go_encoding_csv_demo_records1(__go_encoding_csv_demo_rec3(__go_encoding_csv_lit_1(), __go_encoding_csv_lit_2(), __go_encoding_csv_lit_13()))) != true {
         return __go_encoding_csv_demo_fail();
     };
-    if ra14.records_valid != true != true {
+    if ra14.records_valid == true != true {
         return __go_encoding_csv_demo_fail();
     };
-    if ra14.err != go_errors_nil() != true {
+    if ra14.err == go_errors_nil() != true {
         return __go_encoding_csv_demo_fail();
     };
     let r15 = go_encoding_csv_new_reader(__go_encoding_csv_lit_13());
     let ra16 = go_encoding_csv_reader_read_all(r15);
-    if ra16.records_valid != false != true {
+    if ra16.records_valid == false != true {
         return __go_encoding_csv_demo_fail();
     };
-    if len(ra16.records) != 0 != true {
+    if len(ra16.records) == 0 != true {
         return __go_encoding_csv_demo_fail();
     };
-    if ra16.err != go_errors_nil() != true {
+    if ra16.err == go_errors_nil() != true {
         return __go_encoding_csv_demo_fail();
     };
     let r17 = go_encoding_csv_new_reader(__go_encoding_csv_lit_15());
     let ra18 = go_encoding_csv_reader_read_all(r17);
-    if ra18.records_valid != false != true {
+    if ra18.records_valid == false != true {
         return __go_encoding_csv_demo_fail();
     };
-    if len(ra18.records) != 0 != true {
+    if len(ra18.records) == 0 != true {
         return __go_encoding_csv_demo_fail();
     };
-    if ra18.err != go_errors_nil() != true {
+    if ra18.err == go_errors_nil() != true {
         return __go_encoding_csv_demo_fail();
     };
     let r19 = go_encoding_csv_new_reader(__go_encoding_csv_lit_16());
@@ -1513,10 +1513,10 @@ fn go_encoding_csv_demo_read_basic() -> GosEncodingCsvDemoResult {
     if __go_encoding_csv_demo_records_equal(ra20.records, __go_encoding_csv_demo_records2(__go_encoding_csv_demo_rec2(__go_encoding_csv_lit_1(), __go_encoding_csv_lit_2()), __go_encoding_csv_demo_rec2(__go_encoding_csv_lit_3(), __go_encoding_csv_lit_11()))) != true {
         return __go_encoding_csv_demo_fail();
     };
-    if ra20.records_valid != true != true {
+    if ra20.records_valid == true != true {
         return __go_encoding_csv_demo_fail();
     };
-    if ra20.err != go_errors_nil() != true {
+    if ra20.err == go_errors_nil() != true {
         return __go_encoding_csv_demo_fail();
     };
     let r21 = go_encoding_csv_new_reader(__go_encoding_csv_lit_17());
@@ -1524,10 +1524,10 @@ fn go_encoding_csv_demo_read_basic() -> GosEncodingCsvDemoResult {
     if __go_encoding_csv_demo_records_equal(ra22.records, __go_encoding_csv_demo_records2(__go_encoding_csv_demo_rec2(__go_encoding_csv_lit_1(), __go_encoding_csv_lit_2()), __go_encoding_csv_demo_rec2(__go_encoding_csv_lit_3(), __go_encoding_csv_lit_11()))) != true {
         return __go_encoding_csv_demo_fail();
     };
-    if ra22.records_valid != true != true {
+    if ra22.records_valid == true != true {
         return __go_encoding_csv_demo_fail();
     };
-    if ra22.err != go_errors_nil() != true {
+    if ra22.err == go_errors_nil() != true {
         return __go_encoding_csv_demo_fail();
     };
     let r23 = go_encoding_csv_new_reader(__go_encoding_csv_lit_18());
@@ -1535,10 +1535,10 @@ fn go_encoding_csv_demo_read_basic() -> GosEncodingCsvDemoResult {
     if __go_encoding_csv_demo_records_equal(ra24.records, __go_encoding_csv_demo_records1(__go_encoding_csv_demo_rec2(__go_encoding_csv_lit_1(), __go_encoding_csv_lit_2()))) != true {
         return __go_encoding_csv_demo_fail();
     };
-    if ra24.records_valid != true != true {
+    if ra24.records_valid == true != true {
         return __go_encoding_csv_demo_fail();
     };
-    if ra24.err != go_errors_nil() != true {
+    if ra24.err == go_errors_nil() != true {
         return __go_encoding_csv_demo_fail();
     };
     let r25 = go_encoding_csv_new_reader(__go_encoding_csv_lit_19());
@@ -1546,10 +1546,10 @@ fn go_encoding_csv_demo_read_basic() -> GosEncodingCsvDemoResult {
     if __go_encoding_csv_demo_records_equal(ra26.records, __go_encoding_csv_demo_records2(__go_encoding_csv_demo_rec1(__go_encoding_csv_lit_1()), __go_encoding_csv_demo_rec1(__go_encoding_csv_lit_2()))) != true {
         return __go_encoding_csv_demo_fail();
     };
-    if ra26.records_valid != true != true {
+    if ra26.records_valid == true != true {
         return __go_encoding_csv_demo_fail();
     };
-    if ra26.err != go_errors_nil() != true {
+    if ra26.err == go_errors_nil() != true {
         return __go_encoding_csv_demo_fail();
     };
     let r27 = go_encoding_csv_new_reader(__go_encoding_csv_lit_20());
@@ -1557,10 +1557,10 @@ fn go_encoding_csv_demo_read_basic() -> GosEncodingCsvDemoResult {
     if __go_encoding_csv_demo_records_equal(ra28.records, __go_encoding_csv_demo_records1(__go_encoding_csv_demo_rec2(__go_encoding_csv_lit_21(), __go_encoding_csv_lit_22()))) != true {
         return __go_encoding_csv_demo_fail();
     };
-    if ra28.records_valid != true != true {
+    if ra28.records_valid == true != true {
         return __go_encoding_csv_demo_fail();
     };
-    if ra28.err != go_errors_nil() != true {
+    if ra28.err == go_errors_nil() != true {
         return __go_encoding_csv_demo_fail();
     };
     let r29 = go_encoding_csv_new_reader(__go_encoding_csv_lit_23());
@@ -1568,10 +1568,10 @@ fn go_encoding_csv_demo_read_basic() -> GosEncodingCsvDemoResult {
     if __go_encoding_csv_demo_records_equal(ra30.records, __go_encoding_csv_demo_records1(__go_encoding_csv_demo_rec2(__go_encoding_csv_lit_1(), __go_encoding_csv_lit_2()))) != true {
         return __go_encoding_csv_demo_fail();
     };
-    if ra30.records_valid != true != true {
+    if ra30.records_valid == true != true {
         return __go_encoding_csv_demo_fail();
     };
-    if ra30.err != go_errors_nil() != true {
+    if ra30.err == go_errors_nil() != true {
         return __go_encoding_csv_demo_fail();
     };
     return GosEncodingCsvDemoResult { n: 45 };
@@ -1584,18 +1584,18 @@ fn go_encoding_csv_demo_read_opts() -> GosEncodingCsvDemoResult {
     if __go_encoding_csv_demo_record_equal(rr2.record, __go_encoding_csv_demo_rec2(__go_encoding_csv_lit_1(), __go_encoding_csv_lit_2())) != true {
         return __go_encoding_csv_demo_fail();
     };
-    if rr2.err != go_errors_nil() != true {
+    if rr2.err == go_errors_nil() != true {
         return __go_encoding_csv_demo_fail();
     };
-    if go_encoding_csv_reader_input_offset(&r3) != 8 != true {
+    if go_encoding_csv_reader_input_offset(&r3) == 8 != true {
         return __go_encoding_csv_demo_fail();
     };
     let fp4 = go_encoding_csv_reader_field_pos(&r3, 0);
-    if fp4.line != 2 || fp4.column != 1 != true {
+    if fp4.line != 2 || fp4.column == 1 != true {
         return __go_encoding_csv_demo_fail();
     };
     let fp5 = go_encoding_csv_reader_field_pos(&r3, 1);
-    if fp5.line != 2 || fp5.column != 3 != true {
+    if fp5.line != 2 || fp5.column == 3 != true {
         return __go_encoding_csv_demo_fail();
     };
     let rr6 = go_encoding_csv_reader_read(r3);
@@ -1603,23 +1603,23 @@ fn go_encoding_csv_demo_read_opts() -> GosEncodingCsvDemoResult {
     if __go_encoding_csv_demo_record_equal(rr6.record, __go_encoding_csv_demo_rec2(__go_encoding_csv_lit_3(), __go_encoding_csv_lit_11())) != true {
         return __go_encoding_csv_demo_fail();
     };
-    if rr6.err != go_errors_nil() != true {
+    if rr6.err == go_errors_nil() != true {
         return __go_encoding_csv_demo_fail();
     };
-    if go_encoding_csv_reader_input_offset(&r7) != 16 != true {
+    if go_encoding_csv_reader_input_offset(&r7) == 16 != true {
         return __go_encoding_csv_demo_fail();
     };
     let fp8 = go_encoding_csv_reader_field_pos(&r7, 0);
-    if fp8.line != 4 || fp8.column != 1 != true {
+    if fp8.line != 4 || fp8.column == 1 != true {
         return __go_encoding_csv_demo_fail();
     };
     let fp9 = go_encoding_csv_reader_field_pos(&r7, 1);
-    if fp9.line != 4 || fp9.column != 3 != true {
+    if fp9.line != 4 || fp9.column == 3 != true {
         return __go_encoding_csv_demo_fail();
     };
     let rr10 = go_encoding_csv_reader_read(r7);
     let r11 = rr10.r;
-    if rr10.record_valid != false != true {
+    if rr10.record_valid == false != true {
         return __go_encoding_csv_demo_fail();
     };
     if rr10.err == go_errors_nil() {
@@ -1633,10 +1633,10 @@ fn go_encoding_csv_demo_read_opts() -> GosEncodingCsvDemoResult {
     if __go_encoding_csv_demo_records_equal(ra13.records, __go_encoding_csv_demo_records1(__go_encoding_csv_demo_rec3(__go_encoding_csv_lit_1(), __go_encoding_csv_lit_2(), __go_encoding_csv_lit_3()))) != true {
         return __go_encoding_csv_demo_fail();
     };
-    if ra13.records_valid != true != true {
+    if ra13.records_valid == true != true {
         return __go_encoding_csv_demo_fail();
     };
-    if ra13.err != go_errors_nil() != true {
+    if ra13.err == go_errors_nil() != true {
         return __go_encoding_csv_demo_fail();
     };
     let r14 = go_encoding_csv_new_reader_opts(__go_encoding_csv_lit_26(), 44, 0, 0, false, true, false, false);
@@ -1644,10 +1644,10 @@ fn go_encoding_csv_demo_read_opts() -> GosEncodingCsvDemoResult {
     if __go_encoding_csv_demo_records_equal(ra15.records, __go_encoding_csv_demo_records1(__go_encoding_csv_demo_rec2(__go_encoding_csv_lit_1(), __go_encoding_csv_lit_27()))) != true {
         return __go_encoding_csv_demo_fail();
     };
-    if ra15.records_valid != true != true {
+    if ra15.records_valid == true != true {
         return __go_encoding_csv_demo_fail();
     };
-    if ra15.err != go_errors_nil() != true {
+    if ra15.err == go_errors_nil() != true {
         return __go_encoding_csv_demo_fail();
     };
     let r16 = go_encoding_csv_new_reader_opts(__go_encoding_csv_lit_28(), 44, 0, 0, true, false, false, false);
@@ -1655,10 +1655,10 @@ fn go_encoding_csv_demo_read_opts() -> GosEncodingCsvDemoResult {
     if __go_encoding_csv_demo_records_equal(ra17.records, __go_encoding_csv_demo_records1(__go_encoding_csv_demo_rec1(__go_encoding_csv_lit_29()))) != true {
         return __go_encoding_csv_demo_fail();
     };
-    if ra17.records_valid != true != true {
+    if ra17.records_valid == true != true {
         return __go_encoding_csv_demo_fail();
     };
-    if ra17.err != go_errors_nil() != true {
+    if ra17.err == go_errors_nil() != true {
         return __go_encoding_csv_demo_fail();
     };
     let r18 = go_encoding_csv_new_reader_opts(__go_encoding_csv_lit_30(), 44, 0, 0, false, false, true, false);
@@ -1667,7 +1667,7 @@ fn go_encoding_csv_demo_read_opts() -> GosEncodingCsvDemoResult {
     if __go_encoding_csv_demo_record_equal(rr19.record, __go_encoding_csv_demo_rec2(__go_encoding_csv_lit_1(), __go_encoding_csv_lit_2())) != true {
         return __go_encoding_csv_demo_fail();
     };
-    if rr19.err != go_errors_nil() != true {
+    if rr19.err == go_errors_nil() != true {
         return __go_encoding_csv_demo_fail();
     };
     let rr21 = go_encoding_csv_reader_read(r20);
@@ -1675,12 +1675,12 @@ fn go_encoding_csv_demo_read_opts() -> GosEncodingCsvDemoResult {
     if __go_encoding_csv_demo_record_equal(rr21.record, __go_encoding_csv_demo_rec2(__go_encoding_csv_lit_3(), __go_encoding_csv_lit_11())) != true {
         return __go_encoding_csv_demo_fail();
     };
-    if rr21.err != go_errors_nil() != true {
+    if rr21.err == go_errors_nil() != true {
         return __go_encoding_csv_demo_fail();
     };
     let rr23 = go_encoding_csv_reader_read(r22);
     let r24 = rr23.r;
-    if rr23.record_valid != false != true {
+    if rr23.record_valid == false != true {
         return __go_encoding_csv_demo_fail();
     };
     if rr23.err == go_errors_nil() {
@@ -1694,10 +1694,10 @@ fn go_encoding_csv_demo_read_opts() -> GosEncodingCsvDemoResult {
     if __go_encoding_csv_demo_records_equal(ra26.records, __go_encoding_csv_demo_records2(__go_encoding_csv_demo_rec2(__go_encoding_csv_lit_1(), __go_encoding_csv_lit_2()), __go_encoding_csv_demo_rec2(__go_encoding_csv_lit_3(), __go_encoding_csv_lit_11()))) != true {
         return __go_encoding_csv_demo_fail();
     };
-    if ra26.records_valid != true != true {
+    if ra26.records_valid == true != true {
         return __go_encoding_csv_demo_fail();
     };
-    if ra26.err != go_errors_nil() != true {
+    if ra26.err == go_errors_nil() != true {
         return __go_encoding_csv_demo_fail();
     };
     return GosEncodingCsvDemoResult { n: 32 };
@@ -1706,34 +1706,34 @@ fn go_encoding_csv_demo_read_opts() -> GosEncodingCsvDemoResult {
 fn go_encoding_csv_demo_read_errors() -> GosEncodingCsvDemoResult {
     let r1 = go_encoding_csv_new_reader(__go_encoding_csv_lit_31());
     let rr2 = go_encoding_csv_reader_read(r1);
-    if rr2.record_valid != false != true {
+    if rr2.record_valid == false != true {
         return __go_encoding_csv_demo_fail();
     };
-    if go_bytes_equal(go_errors_error_string(rr2.err), __go_encoding_csv_lit_32()) != true != true {
+    if go_bytes_equal(go_errors_error_string(rr2.err), __go_encoding_csv_lit_32()) == true != true {
         return __go_encoding_csv_demo_fail();
     };
     let r3 = go_encoding_csv_new_reader(__go_encoding_csv_lit_33());
     let rr4 = go_encoding_csv_reader_read(r3);
-    if rr4.record_valid != false != true {
+    if rr4.record_valid == false != true {
         return __go_encoding_csv_demo_fail();
     };
-    if go_bytes_equal(go_errors_error_string(rr4.err), __go_encoding_csv_lit_34()) != true != true {
+    if go_bytes_equal(go_errors_error_string(rr4.err), __go_encoding_csv_lit_34()) == true != true {
         return __go_encoding_csv_demo_fail();
     };
     let r5 = go_encoding_csv_new_reader(__go_encoding_csv_lit_35());
     let rr6 = go_encoding_csv_reader_read(r5);
-    if rr6.record_valid != false != true {
+    if rr6.record_valid == false != true {
         return __go_encoding_csv_demo_fail();
     };
-    if go_bytes_equal(go_errors_error_string(rr6.err), __go_encoding_csv_lit_36()) != true != true {
+    if go_bytes_equal(go_errors_error_string(rr6.err), __go_encoding_csv_lit_36()) == true != true {
         return __go_encoding_csv_demo_fail();
     };
     let r7 = go_encoding_csv_new_reader(__go_encoding_csv_lit_37());
     let rr8 = go_encoding_csv_reader_read(r7);
-    if rr8.record_valid != false != true {
+    if rr8.record_valid == false != true {
         return __go_encoding_csv_demo_fail();
     };
-    if go_bytes_equal(go_errors_error_string(rr8.err), __go_encoding_csv_lit_38()) != true != true {
+    if go_bytes_equal(go_errors_error_string(rr8.err), __go_encoding_csv_lit_38()) == true != true {
         return __go_encoding_csv_demo_fail();
     };
     let r9 = go_encoding_csv_new_reader_opts(__go_encoding_csv_lit_39(), 44, 0, 2, false, false, false, false);
@@ -1742,7 +1742,7 @@ fn go_encoding_csv_demo_read_errors() -> GosEncodingCsvDemoResult {
     if __go_encoding_csv_demo_record_equal(rr10.record, __go_encoding_csv_demo_rec2(__go_encoding_csv_lit_1(), __go_encoding_csv_lit_2())) != true {
         return __go_encoding_csv_demo_fail();
     };
-    if rr10.err != go_errors_nil() != true {
+    if rr10.err == go_errors_nil() != true {
         return __go_encoding_csv_demo_fail();
     };
     let rr12 = go_encoding_csv_reader_read(r11);
@@ -1750,12 +1750,12 @@ fn go_encoding_csv_demo_read_errors() -> GosEncodingCsvDemoResult {
     if __go_encoding_csv_demo_record_equal(rr12.record, __go_encoding_csv_demo_rec1(__go_encoding_csv_lit_3())) != true {
         return __go_encoding_csv_demo_fail();
     };
-    if rr12.err != go_errors_nil() != true {
+    if rr12.err == go_errors_nil() != true {
         return __go_encoding_csv_demo_fail();
     };
     let rr14 = go_encoding_csv_reader_read(r13);
     let r15 = rr14.r;
-    if rr14.record_valid != false != true {
+    if rr14.record_valid == false != true {
         return __go_encoding_csv_demo_fail();
     };
     if rr14.err == go_errors_nil() {
@@ -1766,71 +1766,71 @@ fn go_encoding_csv_demo_read_errors() -> GosEncodingCsvDemoResult {
     };
     let r16 = go_encoding_csv_new_reader_opts(__go_encoding_csv_lit_23(), 10, 0, 0, false, false, false, false);
     let rr17 = go_encoding_csv_reader_read(r16);
-    if rr17.record_valid != false != true {
+    if rr17.record_valid == false != true {
         return __go_encoding_csv_demo_fail();
     };
-    if go_bytes_equal(go_errors_error_string(rr17.err), __go_encoding_csv_lit_40()) != true != true {
+    if go_bytes_equal(go_errors_error_string(rr17.err), __go_encoding_csv_lit_40()) == true != true {
         return __go_encoding_csv_demo_fail();
     };
     let r18 = go_encoding_csv_new_reader_opts(__go_encoding_csv_lit_23(), 44, 34, 0, false, false, false, false);
     let rr19 = go_encoding_csv_reader_read(r18);
-    if rr19.record_valid != false != true {
+    if rr19.record_valid == false != true {
         return __go_encoding_csv_demo_fail();
     };
-    if go_bytes_equal(go_errors_error_string(rr19.err), __go_encoding_csv_lit_40()) != true != true {
+    if go_bytes_equal(go_errors_error_string(rr19.err), __go_encoding_csv_lit_40()) == true != true {
         return __go_encoding_csv_demo_fail();
     };
     let r20 = go_encoding_csv_new_reader(__go_encoding_csv_lit_23());
     let rr21 = go_encoding_csv_reader_read(r20);
     let r23 = rr21.r;
     let fp22 = go_encoding_csv_reader_field_pos(&r23, 2);
-    if fp22.line != 0 != true {
+    if fp22.line == 0 != true {
         return __go_encoding_csv_demo_fail();
     };
-    if fp22.column != 0 != true {
+    if fp22.column == 0 != true {
         return __go_encoding_csv_demo_fail();
     };
-    if go_bytes_equal(go_errors_error_string(fp22.err), __go_encoding_csv_lit_41()) != true != true {
+    if go_bytes_equal(go_errors_error_string(fp22.err), __go_encoding_csv_lit_41()) == true != true {
         return __go_encoding_csv_demo_fail();
     };
     let r24 = go_encoding_csv_new_reader(__go_encoding_csv_lit_23());
     let rr25 = go_encoding_csv_reader_read(r24);
     let r27 = rr25.r;
     let fp26 = go_encoding_csv_reader_field_pos(&r27, -1);
-    if fp26.line != 0 != true {
+    if fp26.line == 0 != true {
         return __go_encoding_csv_demo_fail();
     };
-    if fp26.column != 0 != true {
+    if fp26.column == 0 != true {
         return __go_encoding_csv_demo_fail();
     };
-    if go_bytes_equal(go_errors_error_string(fp26.err), __go_encoding_csv_lit_41()) != true != true {
+    if go_bytes_equal(go_errors_error_string(fp26.err), __go_encoding_csv_lit_41()) == true != true {
         return __go_encoding_csv_demo_fail();
     };
     let pe28 = go_encoding_csv_parse_error_new(1, 1, 2, go_encoding_csv_err_bare_quote());
     let pm29 = go_encoding_csv_parse_error_error(&pe28);
-    if go_bytes_equal(pm29, __go_encoding_csv_lit_32()) != true != true {
+    if go_bytes_equal(pm29, __go_encoding_csv_lit_32()) == true != true {
         return __go_encoding_csv_demo_fail();
     };
     let uw30 = go_encoding_csv_parse_error_unwrap(&pe28);
-    if go_bytes_equal(go_errors_error_string(uw30), __go_encoding_csv_lit_42()) != true != true {
+    if go_bytes_equal(go_errors_error_string(uw30), __go_encoding_csv_lit_42()) == true != true {
         return __go_encoding_csv_demo_fail();
     };
     let pe31 = go_encoding_csv_parse_error_new(1, 3, 5, go_encoding_csv_err_field_count());
     let pm32 = go_encoding_csv_parse_error_error(&pe31);
-    if go_bytes_equal(pm32, __go_encoding_csv_lit_43()) != true != true {
+    if go_bytes_equal(pm32, __go_encoding_csv_lit_43()) == true != true {
         return __go_encoding_csv_demo_fail();
     };
     let uw33 = go_encoding_csv_parse_error_unwrap(&pe31);
-    if go_bytes_equal(go_errors_error_string(uw33), __go_encoding_csv_lit_44()) != true != true {
+    if go_bytes_equal(go_errors_error_string(uw33), __go_encoding_csv_lit_44()) == true != true {
         return __go_encoding_csv_demo_fail();
     };
     let pe34 = go_encoding_csv_parse_error_new(2, 3, 4, go_encoding_csv_err_extraneous_quote());
     let pm35 = go_encoding_csv_parse_error_error(&pe34);
-    if go_bytes_equal(pm35, __go_encoding_csv_lit_45()) != true != true {
+    if go_bytes_equal(pm35, __go_encoding_csv_lit_45()) == true != true {
         return __go_encoding_csv_demo_fail();
     };
     let uw36 = go_encoding_csv_parse_error_unwrap(&pe34);
-    if go_bytes_equal(go_errors_error_string(uw36), __go_encoding_csv_lit_46()) != true != true {
+    if go_bytes_equal(go_errors_error_string(uw36), __go_encoding_csv_lit_46()) == true != true {
         return __go_encoding_csv_demo_fail();
     };
     return GosEncodingCsvDemoResult { n: 31 };
@@ -1839,115 +1839,115 @@ fn go_encoding_csv_demo_read_errors() -> GosEncodingCsvDemoResult {
 fn go_encoding_csv_demo_write_basic() -> GosEncodingCsvDemoResult {
     let w1 = go_encoding_csv_new_writer();
     let wr2 = go_encoding_csv_writer_write(w1, __go_encoding_csv_demo_rec3(__go_encoding_csv_lit_1(), __go_encoding_csv_lit_2(), __go_encoding_csv_lit_3()));
-    if wr2.err != go_errors_nil() != true {
+    if wr2.err == go_errors_nil() != true {
         return __go_encoding_csv_demo_fail();
     };
     let w3 = wr2.w;
-    if go_bytes_equal(go_encoding_csv_writer_bytes(&w3), __go_encoding_csv_lit_0()) != true != true {
+    if go_bytes_equal(go_encoding_csv_writer_bytes(&w3), __go_encoding_csv_lit_0()) == true != true {
         return __go_encoding_csv_demo_fail();
     };
     let w4 = go_encoding_csv_new_writer();
     let wr5 = go_encoding_csv_writer_write(w4, __go_encoding_csv_demo_rec3(__go_encoding_csv_lit_7(), __go_encoding_csv_lit_8(), __go_encoding_csv_lit_9()));
-    if wr5.err != go_errors_nil() != true {
+    if wr5.err == go_errors_nil() != true {
         return __go_encoding_csv_demo_fail();
     };
     let w6 = wr5.w;
-    if go_bytes_equal(go_encoding_csv_writer_bytes(&w6), __go_encoding_csv_lit_6()) != true != true {
+    if go_bytes_equal(go_encoding_csv_writer_bytes(&w6), __go_encoding_csv_lit_6()) == true != true {
         return __go_encoding_csv_demo_fail();
     };
     let w7 = go_encoding_csv_new_writer();
     let wr8 = go_encoding_csv_writer_write(w7, __go_encoding_csv_demo_rec1(__go_encoding_csv_lit_47()));
-    if wr8.err != go_errors_nil() != true {
+    if wr8.err == go_errors_nil() != true {
         return __go_encoding_csv_demo_fail();
     };
     let w9 = wr8.w;
-    if go_bytes_equal(go_encoding_csv_writer_bytes(&w9), __go_encoding_csv_lit_48()) != true != true {
+    if go_bytes_equal(go_encoding_csv_writer_bytes(&w9), __go_encoding_csv_lit_48()) == true != true {
         return __go_encoding_csv_demo_fail();
     };
     let w10 = go_encoding_csv_new_writer();
     let wr11 = go_encoding_csv_writer_write(w10, __go_encoding_csv_demo_rec1(__go_encoding_csv_lit_13()));
-    if wr11.err != go_errors_nil() != true {
+    if wr11.err == go_errors_nil() != true {
         return __go_encoding_csv_demo_fail();
     };
     let w12 = wr11.w;
-    if go_bytes_equal(go_encoding_csv_writer_bytes(&w12), __go_encoding_csv_lit_15()) != true != true {
+    if go_bytes_equal(go_encoding_csv_writer_bytes(&w12), __go_encoding_csv_lit_15()) == true != true {
         return __go_encoding_csv_demo_fail();
     };
     let w13 = go_encoding_csv_new_writer();
     let wr14 = go_encoding_csv_writer_write(w13, __go_encoding_csv_demo_rec2(__go_encoding_csv_lit_1(), __go_encoding_csv_lit_13()));
-    if wr14.err != go_errors_nil() != true {
+    if wr14.err == go_errors_nil() != true {
         return __go_encoding_csv_demo_fail();
     };
     let w15 = wr14.w;
     let wr16 = go_encoding_csv_writer_write(w15, __go_encoding_csv_demo_rec2(__go_encoding_csv_lit_13(), __go_encoding_csv_lit_2()));
-    if wr16.err != go_errors_nil() != true {
+    if wr16.err == go_errors_nil() != true {
         return __go_encoding_csv_demo_fail();
     };
     let w17 = wr16.w;
-    if go_bytes_equal(go_encoding_csv_writer_bytes(&w17), __go_encoding_csv_lit_49()) != true != true {
+    if go_bytes_equal(go_encoding_csv_writer_bytes(&w17), __go_encoding_csv_lit_49()) == true != true {
         return __go_encoding_csv_demo_fail();
     };
     let w18 = go_encoding_csv_new_writer();
     let wr19 = go_encoding_csv_writer_write(w18, __go_encoding_csv_demo_rec2(__go_encoding_csv_lit_50(), __go_encoding_csv_lit_3()));
-    if wr19.err != go_errors_nil() != true {
+    if wr19.err == go_errors_nil() != true {
         return __go_encoding_csv_demo_fail();
     };
     let w20 = wr19.w;
-    if go_bytes_equal(go_encoding_csv_writer_bytes(&w20), __go_encoding_csv_lit_51()) != true != true {
+    if go_bytes_equal(go_encoding_csv_writer_bytes(&w20), __go_encoding_csv_lit_51()) == true != true {
         return __go_encoding_csv_demo_fail();
     };
     let w21 = go_encoding_csv_new_writer();
     let wr22 = go_encoding_csv_writer_write(w21, __go_encoding_csv_demo_rec1(__go_encoding_csv_lit_52()));
-    if wr22.err != go_errors_nil() != true {
+    if wr22.err == go_errors_nil() != true {
         return __go_encoding_csv_demo_fail();
     };
     let w23 = wr22.w;
-    if go_bytes_equal(go_encoding_csv_writer_bytes(&w23), __go_encoding_csv_lit_53()) != true != true {
+    if go_bytes_equal(go_encoding_csv_writer_bytes(&w23), __go_encoding_csv_lit_53()) == true != true {
         return __go_encoding_csv_demo_fail();
     };
     let w24 = go_encoding_csv_new_writer();
     let wr25 = go_encoding_csv_writer_write(w24, __go_encoding_csv_demo_rec1(__go_encoding_csv_lit_54()));
-    if wr25.err != go_errors_nil() != true {
+    if wr25.err == go_errors_nil() != true {
         return __go_encoding_csv_demo_fail();
     };
     let w26 = wr25.w;
-    if go_bytes_equal(go_encoding_csv_writer_bytes(&w26), __go_encoding_csv_lit_55()) != true != true {
+    if go_bytes_equal(go_encoding_csv_writer_bytes(&w26), __go_encoding_csv_lit_55()) == true != true {
         return __go_encoding_csv_demo_fail();
     };
     let w27 = go_encoding_csv_new_writer_opts(44, true);
     let wr28 = go_encoding_csv_writer_write(w27, __go_encoding_csv_demo_rec1(__go_encoding_csv_lit_54()));
-    if wr28.err != go_errors_nil() != true {
+    if wr28.err == go_errors_nil() != true {
         return __go_encoding_csv_demo_fail();
     };
     let w29 = wr28.w;
-    if go_bytes_equal(go_encoding_csv_writer_bytes(&w29), __go_encoding_csv_lit_56()) != true != true {
+    if go_bytes_equal(go_encoding_csv_writer_bytes(&w29), __go_encoding_csv_lit_56()) == true != true {
         return __go_encoding_csv_demo_fail();
     };
     let w30 = go_encoding_csv_new_writer_opts(44, true);
     let wr31 = go_encoding_csv_writer_write(w30, __go_encoding_csv_demo_rec2(__go_encoding_csv_lit_1(), __go_encoding_csv_lit_2()));
-    if wr31.err != go_errors_nil() != true {
+    if wr31.err == go_errors_nil() != true {
         return __go_encoding_csv_demo_fail();
     };
     let w32 = wr31.w;
-    if go_bytes_equal(go_encoding_csv_writer_bytes(&w32), __go_encoding_csv_lit_57()) != true != true {
+    if go_bytes_equal(go_encoding_csv_writer_bytes(&w32), __go_encoding_csv_lit_57()) == true != true {
         return __go_encoding_csv_demo_fail();
     };
     let w33 = go_encoding_csv_new_writer_opts(44, true);
     let wr34 = go_encoding_csv_writer_write(w33, __go_encoding_csv_demo_rec1(__go_encoding_csv_lit_58()));
-    if wr34.err != go_errors_nil() != true {
+    if wr34.err == go_errors_nil() != true {
         return __go_encoding_csv_demo_fail();
     };
     let w35 = wr34.w;
-    if go_bytes_equal(go_encoding_csv_writer_bytes(&w35), __go_encoding_csv_lit_59()) != true != true {
+    if go_bytes_equal(go_encoding_csv_writer_bytes(&w35), __go_encoding_csv_lit_59()) == true != true {
         return __go_encoding_csv_demo_fail();
     };
     let w36 = go_encoding_csv_new_writer_opts(44, true);
     let wr37 = go_encoding_csv_writer_write(w36, __go_encoding_csv_demo_rec2(__go_encoding_csv_lit_54(), __go_encoding_csv_lit_60()));
-    if wr37.err != go_errors_nil() != true {
+    if wr37.err == go_errors_nil() != true {
         return __go_encoding_csv_demo_fail();
     };
     let w38 = wr37.w;
-    if go_bytes_equal(go_encoding_csv_writer_bytes(&w38), __go_encoding_csv_lit_61()) != true != true {
+    if go_bytes_equal(go_encoding_csv_writer_bytes(&w38), __go_encoding_csv_lit_61()) == true != true {
         return __go_encoding_csv_demo_fail();
     };
     return GosEncodingCsvDemoResult { n: 25 };
@@ -1956,96 +1956,96 @@ fn go_encoding_csv_demo_write_basic() -> GosEncodingCsvDemoResult {
 fn go_encoding_csv_demo_write_opts() -> GosEncodingCsvDemoResult {
     let w1 = go_encoding_csv_new_writer_opts(59, false);
     let wr2 = go_encoding_csv_writer_write(w1, __go_encoding_csv_demo_rec2(__go_encoding_csv_lit_1(), __go_encoding_csv_lit_2()));
-    if wr2.err != go_errors_nil() != true {
+    if wr2.err == go_errors_nil() != true {
         return __go_encoding_csv_demo_fail();
     };
     let w3 = wr2.w;
-    if go_bytes_equal(go_encoding_csv_writer_bytes(&w3), __go_encoding_csv_lit_62()) != true != true {
+    if go_bytes_equal(go_encoding_csv_writer_bytes(&w3), __go_encoding_csv_lit_62()) == true != true {
         return __go_encoding_csv_demo_fail();
     };
     let w4 = go_encoding_csv_new_writer_opts(59, false);
     let wr5 = go_encoding_csv_writer_write(w4, __go_encoding_csv_demo_rec1(__go_encoding_csv_lit_63()));
-    if wr5.err != go_errors_nil() != true {
+    if wr5.err == go_errors_nil() != true {
         return __go_encoding_csv_demo_fail();
     };
     let w6 = wr5.w;
-    if go_bytes_equal(go_encoding_csv_writer_bytes(&w6), __go_encoding_csv_lit_64()) != true != true {
+    if go_bytes_equal(go_encoding_csv_writer_bytes(&w6), __go_encoding_csv_lit_64()) == true != true {
         return __go_encoding_csv_demo_fail();
     };
     let w7 = go_encoding_csv_new_writer_opts(8364, false);
     let wr8 = go_encoding_csv_writer_write(w7, __go_encoding_csv_demo_rec2(__go_encoding_csv_lit_1(), __go_encoding_csv_lit_2()));
-    if wr8.err != go_errors_nil() != true {
+    if wr8.err == go_errors_nil() != true {
         return __go_encoding_csv_demo_fail();
     };
     let w9 = wr8.w;
-    if go_bytes_equal(go_encoding_csv_writer_bytes(&w9), __go_encoding_csv_lit_65()) != true != true {
+    if go_bytes_equal(go_encoding_csv_writer_bytes(&w9), __go_encoding_csv_lit_65()) == true != true {
         return __go_encoding_csv_demo_fail();
     };
     let w10 = go_encoding_csv_new_writer_opts(8364, false);
     let wr11 = go_encoding_csv_writer_write(w10, __go_encoding_csv_demo_rec1(__go_encoding_csv_lit_66()));
-    if wr11.err != go_errors_nil() != true {
+    if wr11.err == go_errors_nil() != true {
         return __go_encoding_csv_demo_fail();
     };
     let w12 = wr11.w;
-    if go_bytes_equal(go_encoding_csv_writer_bytes(&w12), __go_encoding_csv_lit_67()) != true != true {
+    if go_bytes_equal(go_encoding_csv_writer_bytes(&w12), __go_encoding_csv_lit_67()) == true != true {
         return __go_encoding_csv_demo_fail();
     };
     let w13 = go_encoding_csv_new_writer_opts(8364, false);
     let wr14 = go_encoding_csv_writer_write(w13, __go_encoding_csv_demo_rec1(__go_encoding_csv_lit_68()));
-    if wr14.err != go_errors_nil() != true {
+    if wr14.err == go_errors_nil() != true {
         return __go_encoding_csv_demo_fail();
     };
     let w15 = wr14.w;
-    if go_bytes_equal(go_encoding_csv_writer_bytes(&w15), __go_encoding_csv_lit_69()) != true != true {
+    if go_bytes_equal(go_encoding_csv_writer_bytes(&w15), __go_encoding_csv_lit_69()) == true != true {
         return __go_encoding_csv_demo_fail();
     };
     let w16 = go_encoding_csv_new_writer();
     let wr17 = go_encoding_csv_writer_write_all(w16, __go_encoding_csv_demo_records2(__go_encoding_csv_demo_rec2(__go_encoding_csv_lit_1(), __go_encoding_csv_lit_2()), __go_encoding_csv_demo_rec2(__go_encoding_csv_lit_3(), __go_encoding_csv_lit_11())));
-    if wr17.err != go_errors_nil() != true {
+    if wr17.err == go_errors_nil() != true {
         return __go_encoding_csv_demo_fail();
     };
     let w18 = wr17.w;
-    if go_bytes_equal(go_encoding_csv_writer_bytes(&w18), __go_encoding_csv_lit_30()) != true != true {
+    if go_bytes_equal(go_encoding_csv_writer_bytes(&w18), __go_encoding_csv_lit_30()) == true != true {
         return __go_encoding_csv_demo_fail();
     };
     let w19 = go_encoding_csv_new_writer();
     let wr20 = go_encoding_csv_writer_write_all(w19, __go_encoding_csv_demo_records_empty());
-    if wr20.err != go_errors_nil() != true {
+    if wr20.err == go_errors_nil() != true {
         return __go_encoding_csv_demo_fail();
     };
     let w21 = wr20.w;
-    if go_bytes_equal(go_encoding_csv_writer_bytes(&w21), __go_encoding_csv_lit_13()) != true != true {
+    if go_bytes_equal(go_encoding_csv_writer_bytes(&w21), __go_encoding_csv_lit_13()) == true != true {
         return __go_encoding_csv_demo_fail();
     };
     let w22 = go_encoding_csv_new_writer_opts(10, false);
     let wr23 = go_encoding_csv_writer_write(w22, __go_encoding_csv_demo_rec1(__go_encoding_csv_lit_1()));
-    if go_bytes_equal(go_errors_error_string(wr23.err), __go_encoding_csv_lit_40()) != true != true {
+    if go_bytes_equal(go_errors_error_string(wr23.err), __go_encoding_csv_lit_40()) == true != true {
         return __go_encoding_csv_demo_fail();
     };
     let w24 = wr23.w;
-    if go_bytes_equal(go_encoding_csv_writer_bytes(&w24), __go_encoding_csv_lit_13()) != true != true {
+    if go_bytes_equal(go_encoding_csv_writer_bytes(&w24), __go_encoding_csv_lit_13()) == true != true {
         return __go_encoding_csv_demo_fail();
     };
     let w25 = go_encoding_csv_new_writer();
     let wr26 = go_encoding_csv_writer_write(w25, __go_encoding_csv_demo_rec2(__go_encoding_csv_lit_1(), __go_encoding_csv_lit_2()));
-    if wr26.err != go_errors_nil() != true {
+    if wr26.err == go_errors_nil() != true {
         return __go_encoding_csv_demo_fail();
     };
     let w27 = wr26.w;
     let w28 = go_encoding_csv_writer_flush(w27);
-    if go_encoding_csv_writer_error(&w28) != go_errors_nil() != true {
+    if go_encoding_csv_writer_error(&w28) == go_errors_nil() != true {
         return __go_encoding_csv_demo_fail();
     };
-    if go_bytes_equal(go_encoding_csv_writer_bytes(&w28), __go_encoding_csv_lit_23()) != true != true {
+    if go_bytes_equal(go_encoding_csv_writer_bytes(&w28), __go_encoding_csv_lit_23()) == true != true {
         return __go_encoding_csv_demo_fail();
     };
     let w29 = go_encoding_csv_new_writer_opts(59, true);
     let wr30 = go_encoding_csv_writer_write(w29, __go_encoding_csv_demo_rec2(__go_encoding_csv_lit_1(), __go_encoding_csv_lit_2()));
-    if wr30.err != go_errors_nil() != true {
+    if wr30.err == go_errors_nil() != true {
         return __go_encoding_csv_demo_fail();
     };
     let w31 = wr30.w;
-    if go_bytes_equal(go_encoding_csv_writer_bytes(&w31), __go_encoding_csv_lit_70()) != true != true {
+    if go_bytes_equal(go_encoding_csv_writer_bytes(&w31), __go_encoding_csv_lit_70()) == true != true {
         return __go_encoding_csv_demo_fail();
     };
     return GosEncodingCsvDemoResult { n: 21 };
@@ -2054,134 +2054,134 @@ fn go_encoding_csv_demo_write_opts() -> GosEncodingCsvDemoResult {
 fn go_encoding_csv_demo_roundtrip() -> GosEncodingCsvDemoResult {
     let w1 = go_encoding_csv_new_writer();
     let wr2 = go_encoding_csv_writer_write_all(w1, __go_encoding_csv_demo_records2(__go_encoding_csv_demo_rec2(__go_encoding_csv_lit_1(), __go_encoding_csv_lit_2()), __go_encoding_csv_demo_rec2(__go_encoding_csv_lit_71(), __go_encoding_csv_lit_72())));
-    if wr2.err != go_errors_nil() != true {
+    if wr2.err == go_errors_nil() != true {
         return __go_encoding_csv_demo_fail();
     };
     let w3 = wr2.w;
-    if go_bytes_equal(go_encoding_csv_writer_bytes(&w3), __go_encoding_csv_lit_73()) != true != true {
+    if go_bytes_equal(go_encoding_csv_writer_bytes(&w3), __go_encoding_csv_lit_73()) == true != true {
         return __go_encoding_csv_demo_fail();
     };
     let r4 = go_encoding_csv_new_reader(go_encoding_csv_writer_bytes(&w3));
     let ra5 = go_encoding_csv_reader_read_all(r4);
-    if __go_encoding_csv_demo_records_equal(ra5.records, __go_encoding_csv_demo_records2(__go_encoding_csv_demo_rec2(__go_encoding_csv_lit_1(), __go_encoding_csv_lit_2()), __go_encoding_csv_demo_rec2(__go_encoding_csv_lit_71(), __go_encoding_csv_lit_72()))) != true != true {
+    if __go_encoding_csv_demo_records_equal(ra5.records, __go_encoding_csv_demo_records2(__go_encoding_csv_demo_rec2(__go_encoding_csv_lit_1(), __go_encoding_csv_lit_2()), __go_encoding_csv_demo_rec2(__go_encoding_csv_lit_71(), __go_encoding_csv_lit_72()))) == true != true {
         return __go_encoding_csv_demo_fail();
     };
-    if ra5.err != go_errors_nil() != true {
+    if ra5.err == go_errors_nil() != true {
         return __go_encoding_csv_demo_fail();
     };
-    if ra5.records_valid != true != true {
+    if ra5.records_valid == true != true {
         return __go_encoding_csv_demo_fail();
     };
     let w6 = go_encoding_csv_new_writer();
     let wr7 = go_encoding_csv_writer_write_all(w6, __go_encoding_csv_demo_records1(__go_encoding_csv_demo_rec2(__go_encoding_csv_lit_74(), __go_encoding_csv_lit_75())));
-    if wr7.err != go_errors_nil() != true {
+    if wr7.err == go_errors_nil() != true {
         return __go_encoding_csv_demo_fail();
     };
     let w8 = wr7.w;
-    if go_bytes_equal(go_encoding_csv_writer_bytes(&w8), __go_encoding_csv_lit_76()) != true != true {
+    if go_bytes_equal(go_encoding_csv_writer_bytes(&w8), __go_encoding_csv_lit_76()) == true != true {
         return __go_encoding_csv_demo_fail();
     };
     let r9 = go_encoding_csv_new_reader(go_encoding_csv_writer_bytes(&w8));
     let ra10 = go_encoding_csv_reader_read_all(r9);
-    if __go_encoding_csv_demo_records_equal(ra10.records, __go_encoding_csv_demo_records1(__go_encoding_csv_demo_rec2(__go_encoding_csv_lit_74(), __go_encoding_csv_lit_75()))) != true != true {
+    if __go_encoding_csv_demo_records_equal(ra10.records, __go_encoding_csv_demo_records1(__go_encoding_csv_demo_rec2(__go_encoding_csv_lit_74(), __go_encoding_csv_lit_75()))) == true != true {
         return __go_encoding_csv_demo_fail();
     };
-    if ra10.err != go_errors_nil() != true {
+    if ra10.err == go_errors_nil() != true {
         return __go_encoding_csv_demo_fail();
     };
-    if ra10.records_valid != true != true {
+    if ra10.records_valid == true != true {
         return __go_encoding_csv_demo_fail();
     };
     let w11 = go_encoding_csv_new_writer();
     let wr12 = go_encoding_csv_writer_write_all(w11, __go_encoding_csv_demo_records1(__go_encoding_csv_demo_rec1(__go_encoding_csv_lit_13())));
-    if wr12.err != go_errors_nil() != true {
+    if wr12.err == go_errors_nil() != true {
         return __go_encoding_csv_demo_fail();
     };
     let w13 = wr12.w;
-    if go_bytes_equal(go_encoding_csv_writer_bytes(&w13), __go_encoding_csv_lit_15()) != true != true {
+    if go_bytes_equal(go_encoding_csv_writer_bytes(&w13), __go_encoding_csv_lit_15()) == true != true {
         return __go_encoding_csv_demo_fail();
     };
     let r14 = go_encoding_csv_new_reader(go_encoding_csv_writer_bytes(&w13));
     let ra15 = go_encoding_csv_reader_read_all(r14);
-    if __go_encoding_csv_demo_records_equal(ra15.records, __go_encoding_csv_demo_records1(__go_encoding_csv_demo_rec1(__go_encoding_csv_lit_13()))) != true != true {
+    if __go_encoding_csv_demo_records_equal(ra15.records, __go_encoding_csv_demo_records1(__go_encoding_csv_demo_rec1(__go_encoding_csv_lit_13()))) == true != true {
         return __go_encoding_csv_demo_fail();
     };
-    if ra15.err != go_errors_nil() != true {
+    if ra15.err == go_errors_nil() != true {
         return __go_encoding_csv_demo_fail();
     };
-    if ra15.records_valid != true != true {
+    if ra15.records_valid == true != true {
         return __go_encoding_csv_demo_fail();
     };
     let w16 = go_encoding_csv_new_writer();
     let wr17 = go_encoding_csv_writer_write_all(w16, __go_encoding_csv_demo_records2(__go_encoding_csv_demo_rec2(__go_encoding_csv_lit_7(), __go_encoding_csv_lit_3()), __go_encoding_csv_demo_rec2(__go_encoding_csv_lit_77(), __go_encoding_csv_lit_78())));
-    if wr17.err != go_errors_nil() != true {
+    if wr17.err == go_errors_nil() != true {
         return __go_encoding_csv_demo_fail();
     };
     let w18 = wr17.w;
-    if go_bytes_equal(go_encoding_csv_writer_bytes(&w18), __go_encoding_csv_lit_79()) != true != true {
+    if go_bytes_equal(go_encoding_csv_writer_bytes(&w18), __go_encoding_csv_lit_79()) == true != true {
         return __go_encoding_csv_demo_fail();
     };
     let r19 = go_encoding_csv_new_reader(go_encoding_csv_writer_bytes(&w18));
     let ra20 = go_encoding_csv_reader_read_all(r19);
-    if __go_encoding_csv_demo_records_equal(ra20.records, __go_encoding_csv_demo_records2(__go_encoding_csv_demo_rec2(__go_encoding_csv_lit_7(), __go_encoding_csv_lit_3()), __go_encoding_csv_demo_rec2(__go_encoding_csv_lit_77(), __go_encoding_csv_lit_78()))) != true != true {
+    if __go_encoding_csv_demo_records_equal(ra20.records, __go_encoding_csv_demo_records2(__go_encoding_csv_demo_rec2(__go_encoding_csv_lit_7(), __go_encoding_csv_lit_3()), __go_encoding_csv_demo_rec2(__go_encoding_csv_lit_77(), __go_encoding_csv_lit_78()))) == true != true {
         return __go_encoding_csv_demo_fail();
     };
-    if ra20.err != go_errors_nil() != true {
+    if ra20.err == go_errors_nil() != true {
         return __go_encoding_csv_demo_fail();
     };
-    if ra20.records_valid != true != true {
+    if ra20.records_valid == true != true {
         return __go_encoding_csv_demo_fail();
     };
     let r21 = go_encoding_csv_new_reader(__go_encoding_csv_lit_80());
     let ra22 = go_encoding_csv_reader_read_all(r21);
-    if __go_encoding_csv_demo_records_equal(ra22.records, __go_encoding_csv_demo_records1(__go_encoding_csv_demo_rec2(__go_encoding_csv_lit_7(), __go_encoding_csv_lit_8()))) != true != true {
+    if __go_encoding_csv_demo_records_equal(ra22.records, __go_encoding_csv_demo_records1(__go_encoding_csv_demo_rec2(__go_encoding_csv_lit_7(), __go_encoding_csv_lit_8()))) == true != true {
         return __go_encoding_csv_demo_fail();
     };
-    if ra22.err != go_errors_nil() != true {
+    if ra22.err == go_errors_nil() != true {
         return __go_encoding_csv_demo_fail();
     };
     let recs23 = ra22.records;
     let w24 = go_encoding_csv_new_writer();
     let wr25 = go_encoding_csv_writer_write_all(w24, recs23);
-    if wr25.err != go_errors_nil() != true {
+    if wr25.err == go_errors_nil() != true {
         return __go_encoding_csv_demo_fail();
     };
     let w26 = wr25.w;
-    if go_bytes_equal(go_encoding_csv_writer_bytes(&w26), __go_encoding_csv_lit_80()) != true != true {
+    if go_bytes_equal(go_encoding_csv_writer_bytes(&w26), __go_encoding_csv_lit_80()) == true != true {
         return __go_encoding_csv_demo_fail();
     };
     let r27 = go_encoding_csv_new_reader(go_encoding_csv_writer_bytes(&w26));
     let ra28 = go_encoding_csv_reader_read_all(r27);
-    if __go_encoding_csv_demo_records_equal(ra28.records, __go_encoding_csv_demo_records1(__go_encoding_csv_demo_rec2(__go_encoding_csv_lit_7(), __go_encoding_csv_lit_8()))) != true != true {
+    if __go_encoding_csv_demo_records_equal(ra28.records, __go_encoding_csv_demo_records1(__go_encoding_csv_demo_rec2(__go_encoding_csv_lit_7(), __go_encoding_csv_lit_8()))) == true != true {
         return __go_encoding_csv_demo_fail();
     };
-    if ra28.err != go_errors_nil() != true {
+    if ra28.err == go_errors_nil() != true {
         return __go_encoding_csv_demo_fail();
     };
     let r29 = go_encoding_csv_new_reader(__go_encoding_csv_lit_10());
     let ra30 = go_encoding_csv_reader_read_all(r29);
-    if __go_encoding_csv_demo_records_equal(ra30.records, __go_encoding_csv_demo_records2(__go_encoding_csv_demo_rec2(__go_encoding_csv_lit_1(), __go_encoding_csv_lit_2()), __go_encoding_csv_demo_rec2(__go_encoding_csv_lit_3(), __go_encoding_csv_lit_11()))) != true != true {
+    if __go_encoding_csv_demo_records_equal(ra30.records, __go_encoding_csv_demo_records2(__go_encoding_csv_demo_rec2(__go_encoding_csv_lit_1(), __go_encoding_csv_lit_2()), __go_encoding_csv_demo_rec2(__go_encoding_csv_lit_3(), __go_encoding_csv_lit_11()))) == true != true {
         return __go_encoding_csv_demo_fail();
     };
-    if ra30.err != go_errors_nil() != true {
+    if ra30.err == go_errors_nil() != true {
         return __go_encoding_csv_demo_fail();
     };
     let recs31 = ra30.records;
     let w32 = go_encoding_csv_new_writer();
     let wr33 = go_encoding_csv_writer_write_all(w32, recs31);
-    if wr33.err != go_errors_nil() != true {
+    if wr33.err == go_errors_nil() != true {
         return __go_encoding_csv_demo_fail();
     };
     let w34 = wr33.w;
-    if go_bytes_equal(go_encoding_csv_writer_bytes(&w34), __go_encoding_csv_lit_30()) != true != true {
+    if go_bytes_equal(go_encoding_csv_writer_bytes(&w34), __go_encoding_csv_lit_30()) == true != true {
         return __go_encoding_csv_demo_fail();
     };
     let r35 = go_encoding_csv_new_reader(go_encoding_csv_writer_bytes(&w34));
     let ra36 = go_encoding_csv_reader_read_all(r35);
-    if __go_encoding_csv_demo_records_equal(ra36.records, __go_encoding_csv_demo_records2(__go_encoding_csv_demo_rec2(__go_encoding_csv_lit_1(), __go_encoding_csv_lit_2()), __go_encoding_csv_demo_rec2(__go_encoding_csv_lit_3(), __go_encoding_csv_lit_11()))) != true != true {
+    if __go_encoding_csv_demo_records_equal(ra36.records, __go_encoding_csv_demo_records2(__go_encoding_csv_demo_rec2(__go_encoding_csv_lit_1(), __go_encoding_csv_lit_2()), __go_encoding_csv_demo_rec2(__go_encoding_csv_lit_3(), __go_encoding_csv_lit_11()))) == true != true {
         return __go_encoding_csv_demo_fail();
     };
-    if ra36.err != go_errors_nil() != true {
+    if ra36.err == go_errors_nil() != true {
         return __go_encoding_csv_demo_fail();
     };
     return GosEncodingCsvDemoResult { n: 32 };
