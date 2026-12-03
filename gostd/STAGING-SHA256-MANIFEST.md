@@ -145,13 +145,13 @@ cdf109ed54bf94971831cb7afd85e60244af3ba68121059c66b0046c298d479b  gostd/fnv.sla
 517391ca1cdd2aa114ee5740d7aed60a84f9d5418220a0850e6a00bee84a94aa  gostd/io.sla
 6bbf4c505ca124c4b44069befe23a25f473683f0f46bb991a49d537990ef7b12  gostd/log.sla
 afa892be0abe81d87abf3ccedc5e93312b80e98fb8e8a044c36359358ec37f3c  gostd/maps.sla
-537ff6a7ac57c37871a997dbc9285ecf0b3f3f6d76d4c62c80cd9fe287fa3106  gostd/math.sla
+b3dd5d5df672e78da0ffbb4b89d3064229a304794e4deda8e4d58575e9d59c3c  gostd/math.sla
 a7febd5b6c2429b185065601d5ef4d26508a8206b911936e4cec60f7803a3e3a  gostd/path.sla
 019d7190ee7427b29217dc193944acc066c4981eaa3ef9118b14c0ac6020323e  gostd/regexp.sla
 82e7463f500d08380527e2b70b3d1bb419f3113f95e32a3182b6991ed456aa97  gostd/runtime.sla
 b9e989dfdec7618e1154a6ff234c50e61a9e2e63f71f972f0dd0e9bba60b35e9  gostd/slices.sla
 cc292904c2705743455fffdb697b5a4fe79336181720c17c28fdfa0e872bfe78  gostd/sort.sla
-b337ae901a5cc3dcd72fb2303db3715a0300d990ac799b6f79350e4beca2d529  gostd/strconv.sla
+319b6fe1428a11dc795f691ddbdd4ec46ba7c4dfe14d305fae952a36b3296fa5  gostd/strconv.sla
 8515f69b88f2bd03dec7bed41bdacf4f54d8dcdedf3629e4f6d2c5903ea874e7  gostd/strings.sla
 c5ea34568236dcf566621086a40ce74242c6d0290bb94094b78cb0bdb857fb58  gostd/sync.sla
 c5c165da086df557f285035388ed39f11ea83626be630e83df2a0fb2d70bfc14  gostd/sync_atomic.sla
@@ -247,3 +247,4 @@ Updated 2026-12-03 ~04:3x CST per Muse ruling 28899 (math/rand MANIFEST record f
 Updated 2026-12-03 ~05:5x CST per Muse ruling 29045 (strconv fidelity fix batch, same terms as net/netip; standing rule: push directly on completion, no release wait): replaced the gostd/strconv.sla entry line (FormatInt(-123) void-append no-op fixed to functional return+rebind; ParseUint rejects leading + and _ when base!=0; Unquote rune-count tracked in-loop per compiler-defect workaround; probe 167/167 vs Go 1.27.2); counts unchanged at 150 entries. Pushed to gosa main in the same commit as the corrected strconv file.
 Updated 2026-12-03 ~07:0x CST per Muse relay 29221 (splice86 fix batch, same terms as net/netip; standing rule: push directly on completion, no release wait): replaced the gostd/strings.sla, gostd/bytes.sla and gostd/encoding_json_jsontext.gsa entry lines (4 __go_utf8_append rebinds: strings.sla:615, bytes.sla:571, jsontext 3144/3147 — segment-3 void->Vec<u8> change broke if-branch typing at splice scale, splice86 check rc=1 TypeMismatch); MANIFEST entries unchanged; counts unchanged at 150 entries. Pushed to gosa main in the same commit as the corrected files.
 Updated 2026-12-03 ~10:40 CST per Muse relay 29290 (text/tabwriter batch, same terms as net/netip; standing rule: push directly on completion, no release wait): added gostd/text_tabwriter.gsa and gostd/MANIFEST-text_tabwriter.md; gosla 85/180.
+Updated 2026-12-03 ~11:50 CST per Muse ruling 29143(2)/29574 (math bit-cast backfill, same terms as net/netip; standing rule: push directly on completion, no release wait): replaced the gostd/math.sla entry line (go_math_float64frombits / go_math_float64bits implemented in pure SLA from frexp/ldexp; NaN payloads collapse to canonical 0x7FF8000000000000, documented) and the gostd/strconv.sla entry line (ParseFloat hex-float path now calls __go_sc_underscore_ok_hex -- 0x__1p0 etc. rejected; hex exponent underscores skipped; underflow to zero is no longer a range error; __go_sc_shortest rebuild via __go_sc_scale10; probe 121/127 vs Go 1.27.2 with 6 known shortest/conversion deviations at extremes, probe_fix3 re-run 167/167 on the real runtime path); counts unchanged at 152 entries. Pushed to gosa main in the same commit as the corrected files.

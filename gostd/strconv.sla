@@ -381,9 +381,9 @@ fn __go_sc_underscore_ok(s: Vec<u8>, lo: i64, hi: i64, is_float: bool) -> bool {
                 // decimal floats: the char after '_'
                 // must be a decimal digit -- 'e' is not
                 // one, so Go rejects "1.5_e3" (and
-                // "1e_5" via prev_digit). Hex floats
-                // never reach this checker (the hex path
-                // has its own scanner, no underscore_ok).
+                // "1e_5" via prev_digit). Hex floats use
+                // __go_sc_underscore_ok_hex instead (the
+                // hex path has its own scanner).
                 if nx > 9 { return false; };
             };
             prev_digit = false;
@@ -403,6 +403,52 @@ fn __go_sc_underscore_ok(s: Vec<u8>, lo: i64, hi: i64, is_float: bool) -> bool {
                 };
             } else {
                 if __go_sc_digit_val(c) < 0 { return false; };
+                prev_digit = true;
+            };
+        };
+        i = i + 1;
+    }
+    return true;
+}
+
+// Go's underscoreOK for hex floats (0x<mant>[.<frac>]p<exp>):
+// an underscore must sit between two hex digits, or right
+// after the 0x prefix; '.', 'p'/'P', '+'/'-' are separators
+// (an underscore must follow a digit, never a separator).
+// Unlike the decimal checker, the char after '_' must be a
+// HEX digit (digit_val 0..15), so "0x1_a" is legal but
+// "0x1_p0" is not. The main scanner still rejects other
+// syntax errors (bad exponent letters, missing p digits);
+// this checker only rules on underscore placement. It is
+// called at the top of __go_sc_parse_hex_float, before the
+// scan (the hex scanner skips '_' silently, so without
+// this call "0x__1p0" would be accepted).
+fn __go_sc_underscore_ok_hex(s: Vec<u8>, lo: i64, hi: i64) -> bool {
+    let i = lo;
+    let prev_digit = false;
+    if lo >= 2 {
+        // the 0x prefix right before lo counts as a
+        // digit-side anchor (so "0x_1p0" is legal).
+        if s[lo - 2] as i64 == 48 {
+            let pc = s[lo - 1] as i64;
+            if pc == 120 || pc == 88 { prev_digit = true; };
+        };
+    };
+    while i < hi {
+        let c = s[i] as i64;
+        if c == 95 {
+            if !prev_digit { return false; };
+            if i + 1 >= hi { return false; };
+            let nx = __go_sc_digit_val(s[i + 1] as i64);
+            if nx < 0 { return false; };
+            if nx > 15 { return false; };
+            prev_digit = false;
+        } else {
+            if c == 46 || c == 112 || c == 80 || c == 43 || c == 45 {
+                prev_digit = false;
+            } else {
+                if __go_sc_digit_val(c) < 0 { return false; };
+                if __go_sc_digit_val(c) > 15 { return false; };
                 prev_digit = true;
             };
         };
@@ -1185,12 +1231,13 @@ fn __go_sc_shortest(v: f64) -> GoShortest {
             i = i + 1;
         }
         let scale = e + 1 - len(digits) as i64;
-        let cand = m as f64;
-        if scale >= 0 {
-            cand = cand * __go_sc_pow10f(scale);
-        } else {
-            cand = cand / __go_sc_pow10f(0 - scale);
-        };
+        // rebuild via __go_sc_scale10 (not a single
+        // pow10f call): the split at |e10| > 308 keeps
+        // the rebuild finite for tiny values, where a
+        // single pow10f(324) overflows to +Inf and the
+        // check could never pass. For |scale| <= 308
+        // this is the same computation as before.
+        let cand = __go_sc_scale10(m, scale).v;
         if cand == a {
             // strip trailing zeros (keep at least 1)
             let last = len(digits) - 1;
@@ -1640,17 +1687,22 @@ fn __go_sc_scale10(m: u64, e10: i64) -> GoScaled {
         v = v / __go_sc_pow10f(308);
         let rest = ae - 308;
         if rest > 308 {
-            return GoScaled { v: 0.0, range_err: true };
+            // Underflow to zero is NOT a range error in
+            // Go (only overflow to +/-Inf is): ParseFloat
+            // returns 0 with a nil error here.
+            return GoScaled { v: 0.0, range_err: false };
         };
         v = v / __go_sc_pow10f(rest);
         if v == 0.0 {
-            return GoScaled { v: 0.0, range_err: true };
+            // underflow to zero: value 0, no error (Go).
+            return GoScaled { v: 0.0, range_err: false };
         };
         return GoScaled { v: v, range_err: false };
     };
     v = v / __go_sc_pow10f(ae);
     if v == 0.0 {
-        return GoScaled { v: 0.0, range_err: true };
+        // underflow to zero: value 0, no error (Go).
+        return GoScaled { v: 0.0, range_err: false };
     };
     return GoScaled { v: v, range_err: false };
 }
@@ -1787,6 +1839,10 @@ fn go_strconv_parse_float(s: Vec<u8>, bit_size: i64) -> GoConvF64 {
 // both cases and flags the divergence in NOTES.
 fn __go_sc_parse_hex_float(s: Vec<u8>, i0: i64, neg: bool) -> GoConvF64 {
     let syn = GoConvF64 { v: 0.0, err: __go_sc_num_error(__go_sc_fn_parse_float(), s, 0) };
+    // underscore placement (Go literal rules) -- the
+    // scanner below skips '_' silently, so this check
+    // must run first ("0x__1p0" is a syntax error).
+    if !__go_sc_underscore_ok_hex(s, i0, len(s)) { return syn; };
     let mant = 0 as u64;
     let kept = 0;
     let frac_hex = 0;
@@ -1835,6 +1891,7 @@ fn __go_sc_parse_hex_float(s: Vec<u8>, i0: i64, neg: bool) -> GoConvF64 {
             let ev = 0;
             let eany = false;
             while j < len(s) {
+                if s[j] as i64 == 95 { j = j + 1; continue; };
                 let d = __go_sc_digit_val(s[j] as i64);
                 if d < 0 { break; };
                 if d > 9 { break; };
@@ -1870,9 +1927,12 @@ fn __go_sc_parse_hex_float(s: Vec<u8>, i0: i64, neg: bool) -> GoConvF64 {
         }
         if v == 0.0 {
             if mant != 0 {
+                // Underflow to zero is NOT a range error
+                // in Go (only overflow to +/-Inf is):
+                // value 0 (signed) with a nil error.
                 let zv = 0.0;
                 if neg { zv = (0.0 - 1.0) * 0.0; };
-                return GoConvF64 { v: zv, err: __go_sc_num_error(__go_sc_fn_parse_float(), s, 1) };
+                return GoConvF64 { v: zv, err: go_errors_nil() };
             };
         };
     };
