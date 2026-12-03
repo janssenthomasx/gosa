@@ -167,6 +167,8 @@ a07824cd07130a2e9d24eb6bfa2a2be9446b785c8903e5c184fc7f89dc46e220  gostd/encoding
 05c6f2305faa00576b47938577d97ce70582ce97ba6827a8b9a47fa645ca2b4b  gostd/MANIFEST-net_netip.md
 e8419e0e31848924863db32696a2d4ddb85f6cbbb442958c3887fc10b07a4fb5  gostd/math_rand.gsa
 cebe1dfcdfe12f12fa64e696692e5e522552998c1bc19e6fd7c32c4e2e3d9133  gostd/MANIFEST-math_rand.md
+b7669d03f1f7d417982d14c0149d39d247f50f483b4fb0f539e355ef1c83e70f  gostd/text_tabwriter.gsa
+624c2d2f6bc852b9a7c9f8afd57cffccb3f164d50d85f51c421ba72ffe0eed35  gostd/MANIFEST-text_tabwriter.md
 02ed3b50622a6cdb4804729eabe87dbff841e48836abd05e178fcd8c3b09c633  gostd/MANIFEST-log.md
 06f737957440c0c6d4a0a3681dd73ddfc9681682826ac69567e635a6aedf0d54  gostd/MANIFEST-maps.md
 c31a5d76fb506295b5a507a7451812c57977fbcf38c83dc36279341cb0fede08  gostd/MANIFEST-regexp.md
@@ -244,3 +246,4 @@ Updated 2026-12-03 ~04:2x CST per Muse relay 23214 (math/rand batch, same terms 
 Updated 2026-12-03 ~04:3x CST per Muse ruling 28899 (math/rand MANIFEST record fix, same terms as net/netip; standing rule: push directly on completion, no release wait): replaced the MANIFEST-math_rand.md entry line (systematic re-run PASSED rc=0, pid 3178115, GATE GREEN — was recorded as RESULT PENDING); the .gsa entry unchanged; counts unchanged at 150 entries. Pushed to gosa main in the same commit as the corrected MANIFEST.
 Updated 2026-12-03 ~05:5x CST per Muse ruling 29045 (strconv fidelity fix batch, same terms as net/netip; standing rule: push directly on completion, no release wait): replaced the gostd/strconv.sla entry line (FormatInt(-123) void-append no-op fixed to functional return+rebind; ParseUint rejects leading + and _ when base!=0; Unquote rune-count tracked in-loop per compiler-defect workaround; probe 167/167 vs Go 1.27.2); counts unchanged at 150 entries. Pushed to gosa main in the same commit as the corrected strconv file.
 Updated 2026-12-03 ~07:0x CST per Muse relay 29221 (splice86 fix batch, same terms as net/netip; standing rule: push directly on completion, no release wait): replaced the gostd/strings.sla, gostd/bytes.sla and gostd/encoding_json_jsontext.gsa entry lines (4 __go_utf8_append rebinds: strings.sla:615, bytes.sla:571, jsontext 3144/3147 — segment-3 void->Vec<u8> change broke if-branch typing at splice scale, splice86 check rc=1 TypeMismatch); MANIFEST entries unchanged; counts unchanged at 150 entries. Pushed to gosa main in the same commit as the corrected files.
+Updated 2026-12-03 ~10:40 CST per Muse relay 29290 (text/tabwriter batch, same terms as net/netip; standing rule: push directly on completion, no release wait): added gostd/text_tabwriter.gsa and gostd/MANIFEST-text_tabwriter.md; gosla 85/180.

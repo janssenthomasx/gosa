@@ -1,0 +1,1924 @@
+// text/tabwriter — Go 1.27.2 text/tabwriter transliteration (task 170, splice 88).
+//
+// Port of Go's text/tabwriter (601 lines) to the gosla corpus. The Writer
+// aligns tab-terminated cells into columns; see the Go source for the
+// algorithm. Public API: go_tabwriter_writer_init, go_tabwriter_new_writer,
+// go_tabwriter_writer_write, go_tabwriter_writer_flush, the six flag
+// constants, GO_TABWRITER_ESCAPE.
+//
+// SINK (deviation G2, census recommendation): the output sink is a
+// Vec<u8> held in the writer (csv precedent), NOT a GosIoWriter — the
+// landed GosIoWriter has only DISCARD/MULTI/OFFSET kinds and silently
+// drops unknown kinds, so it cannot carry an arbitrary writer. The sink
+// append is infallible, so write0 never fails through this sink: Go's
+// short-write branch (io.ErrShortWrite, target id 900014) and the osError
+// panic path are unreachable here. The error is still threaded through
+// every internal function (faithful structure) so a future fallible sink
+// can plug in without restructuring.
+//
+// DEFER/RECOVER (G1, Muse 29183 disposition): the gosla emitter has zero
+// defer/recover support, so handlePanic is HAND-MODELED. Go's Write and
+// Flush defer handlePanic(&err, op); the model is: the public Write/Flush
+// fns thread the error by return value instead of by panic. On a write
+// error, Flush resets the writer first (Go's handlePanic resets on
+// "Flush"), Write does not (Go's handlePanic does not reset on "Write").
+// The panic message itself is modeled by __go_tabwriter_panic_message,
+// which builds the exact Go string by direct byte concatenation (Sprintf
+// with GosVal args double-frees; see its note), and the two panic
+// tests are checked as modeled equivalence in the demos (the sink never
+// fails, so no real panic can fire).
+//
+// DROPPED: dump() is debug-only (uses the print builtin) and is not in
+// the public API; it is not ported. The benchmark functions are not
+// ported (they measure allocation, not behavior).
+//
+// CAPACITY (deviation): Go's addLine reuses slice capacity and
+// preallocates the new line from the previous line's capacity. SLA has
+// no cap() and no capacity model, so addLine always appends a fresh
+// empty line and the preallocation is skipped. Contents are identical;
+// only allocation differs, which is unobservable in SLA.
+//
+// SLICE SHAPES (writer-phase probes, all verified first-hand):
+// - SLA has no `[:n]` / `[0:]` reslice syntax and no `switch`; Go
+//   switches lower to if/else chains and Go slices to copy-loop helpers
+//   (__go_tabwriter_slice_u8 / __go_tabwriter_slice_i64).
+// - SLA has no bitwise `&` / `|`; flag tests are arithmetic:
+//   __go_tabwriter_flag_set(flags, bit) = (flags / bit) % 2 == 1, and
+//   clearing a bit subtracts it. The census claim "reslice is proven
+//   (csv)" was WRONG — csv.gsa contains zero `[:` uses.
+// - Fixed arrays use `[u8; 8]`, NOT `[8]u8` (a syntax error). Array
+//   literals do NOT coerce to Vec<u8>; byte literals are push sequences.
+//   BUT a fixed-array FIELD inside a by-value struct segfaults on copy
+//   (gdb: the 8-byte copy used the array value 0x2e2e... as a pointer),
+//   so padbytes is a Vec<u8> (8 pushes in Init), not `[u8; 8]`.
+// - Cells are stored FLAT (cells: Vec<Cell> + line_cells: Vec<i64> +
+//   cur_line_n), NOT as lines: Vec<Vec<Cell>>. The nested Vec lost and
+//   corrupted inner-Vec headers across by-value struct returns in the
+//   large program (gdb: Cell copy from 0x0; a pushed cell vanished
+//   between terminate_cell and add_line), segfaulting/panicking the
+//   multi-newline case. Flat top-level Vecs do not exhibit this.
+//   Access via __go_tabwriter_line_len / __go_tabwriter_line_cell.
+//   Direct field mutation on by-value params is proven
+//   (b.cell.htab = ..., b.padbytes.push(...)).
+// - All Vec-mutating helpers are FUNCTIONAL (return Vec, rebind at the
+//   call site) per the segment-3 strconv finding: void helpers pushing
+//   onto a by-value Vec param are complete no-ops.
+//
+// PANICS (live ids, next free per the queue): 77657 Init negative
+// minwidth/tabwidth/padding (Go: panic("negative minwidth, tabwidth,
+// or padding")); 77658 writePadding "internal error" (Go: panic
+// ("internal error") when the computed padding count is negative).
+// No new target ids: the only error the sink could produce is
+// io.ErrShortWrite (900014), unreachable here.
+//
+// ERROR MODEL: errors are *GosError (csv precedent), never the bare
+// error-handle word, so this file is identical under the splice "std"
+// transform (which rewrites that word to *GosError) and in the
+// mini-splice. The file contains no bare error-handle token and no
+// tilde character anywhere.
+
+// ---------- flags (Go: const FilterHTML = 1, StripEscape = 2, AlignRight = 4,
+// DiscardEmptyColumns = 8, TabIndent = 16, Debug = 32) ----------
+const GO_TABWRITER_FILTER_HTML: i64 = 1;
+const GO_TABWRITER_STRIP_ESCAPE: i64 = 2;
+const GO_TABWRITER_ALIGN_RIGHT: i64 = 4;
+const GO_TABWRITER_DISCARD_EMPTY_COLUMNS: i64 = 8;
+const GO_TABWRITER_TAB_INDENT: i64 = 16;
+const GO_TABWRITER_DEBUG: i64 = 32;
+// Go: const Escape = '\xff' (a byte value; kept as i64 to match the i64
+// flag-const precedent — byte comparisons use the 255u8 literal).
+const GO_TABWRITER_ESCAPE: i64 = 255;
+
+struct GosTabwriterCell {
+    size: i64,
+    width: i64,
+    htab: i64,
+}
+
+struct GosTabwriterWriter {
+    out: Vec<u8>,
+    minwidth: i64,
+    tabwidth: i64,
+    padding: i64,
+    padbytes: Vec<u8>,
+    flags: i64,
+    buf: Vec<u8>,
+    pos: i64,
+    cell: GosTabwriterCell,
+    end_char: u8,
+    // FLAT cell store (replaces lines: Vec<Vec<Cell>>). The nested Vec
+    // lost/corrupted inner-Vec headers across by-value struct returns in
+    // the large program (gdb: Cell copy from 0x0; AL-PRE0: a pushed cell
+    // vanished between terminate_cell and add_line). Flat top-level Vecs
+    // do not exhibit this. cells holds all lines' cells concatenated;
+    // line_cells[i] is the cell count of line i; cur_line_n is the cell
+    // count of the current (last) line, pushed onto line_cells by add_line.
+    cells: Vec<GosTabwriterCell>,
+    line_cells: Vec<i64>,
+    cur_line_n: i64,
+    widths: Vec<i64>,
+}
+
+struct GosTabwriterWrite0Result {
+    w: GosTabwriterWriter,
+    err: *GosError,
+}
+
+struct GosTabwriterWriteNResult {
+    w: GosTabwriterWriter,
+    err: *GosError,
+}
+
+struct GosTabwriterWritePaddingResult {
+    w: GosTabwriterWriter,
+    err: *GosError,
+}
+
+struct GosTabwriterWriteLinesResult {
+    w: GosTabwriterWriter,
+    pos: i64,
+    err: *GosError,
+}
+
+struct GosTabwriterFormatResult {
+    w: GosTabwriterWriter,
+    pos: i64,
+    err: *GosError,
+}
+
+struct GosTabwriterWriteResult {
+    w: GosTabwriterWriter,
+    n: i64,
+    err: *GosError,
+}
+
+struct GosTabwriterFlushResult {
+    w: GosTabwriterWriter,
+    err: *GosError,
+}
+
+struct GosTabwriterFlushNoDefersResult {
+    w: GosTabwriterWriter,
+    err: *GosError,
+}
+
+// ---------- helpers ----------
+
+// Flag test without bitwise ops: flags >= 0 and bit a power of two.
+fn __go_tabwriter_flag_set(flags: i64, bit: i64) -> bool {
+    return (flags / bit) % 2 == 1;
+}
+
+// Flat-store accessors: line i starts at the sum of line_cells[0..i].
+fn __go_tabwriter_line_start(b: GosTabwriterWriter, i: i64) -> i64 {
+    let s = 0;
+    let k = 0;
+    while k < i {
+        s = s + b.line_cells[k];
+        k = k + 1;
+    }
+    return s;
+}
+
+fn __go_tabwriter_line_len(b: GosTabwriterWriter, i: i64) -> i64 {
+    return b.line_cells[i];
+}
+
+fn __go_tabwriter_line_cell(b: GosTabwriterWriter, i: i64, j: i64) -> GosTabwriterCell {
+    return b.cells[__go_tabwriter_line_start(b, i) + j];
+}
+
+// Functional byte-append (segment-3 shape): returns the extended Vec.
+fn __go_tabwriter_append_bytes(out: Vec<u8>, src: Vec<u8>) -> Vec<u8> {
+    let i = 0;
+    while i < len(src) {
+        out.push(src[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+// Copy-loop byte slice (no `[:n]` syntax in SLA).
+fn __go_tabwriter_slice_u8(v: Vec<u8>, lo: i64, hi: i64) -> Vec<u8> {
+    let out = Vec::new();
+    let i = lo;
+    while i < hi {
+        out.push(v[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+// Copy-loop i64 slice (widths stack pop).
+fn __go_tabwriter_slice_i64(v: Vec<i64>, lo: i64, hi: i64) -> Vec<i64> {
+    let out = Vec::new();
+    let i = lo;
+    while i < hi {
+        out.push(v[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+// Byte equality (SLA has no Vec<u8> ==).
+fn __go_tabwriter_bytes_equal(a: Vec<u8>, b: Vec<u8>) -> bool {
+    if len(a) != len(b) {
+        return false;
+    };
+    let i = 0;
+    while i < len(a) {
+        if a[i] != b[i] {
+            return false;
+        };
+        i = i + 1;
+    }
+    return true;
+}
+
+// Module byte literals (Go: var newline, tabs, vbar, hbar).
+fn __go_tabwriter_newline() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(10u8);
+    return v;
+}
+
+fn __go_tabwriter_tabs() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(9u8);
+    v.push(9u8);
+    v.push(9u8);
+    v.push(9u8);
+    v.push(9u8);
+    v.push(9u8);
+    v.push(9u8);
+    v.push(9u8);
+    return v;
+}
+
+fn __go_tabwriter_vbar() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(124u8);
+    return v;
+}
+
+fn __go_tabwriter_hbar() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(45u8);
+    v.push(45u8);
+    v.push(45u8);
+    v.push(10u8);
+    return v;
+}
+
+// padbytes as a byte Vec (Go: b.padbytes[0:]).
+// NOTE: padbytes was a fixed `[u8; 8]` array field; gdb proved the
+// compiler segfaults copying it when the Writer is passed by value
+// (faulting copy used the array VALUE 0x2e2e... as a source pointer).
+// It is a Vec<u8> now (same contents, 8 copies of padchar).
+fn __go_tabwriter_padbytes_vec(b: GosTabwriterWriter) -> Vec<u8> {
+    return b.padbytes.clone();
+}
+
+// ---------- Writer methods (Go order) ----------
+
+// addLine: Go grows the slice or reuses capacity; cap is not modeled in
+// SLA, so always append a fresh empty line. The !flushed preallocation
+// only affects capacity, not contents; skipped for the same reason.
+fn __go_tabwriter_add_line(b: GosTabwriterWriter, flushed: bool) -> GosTabwriterWriter {
+    b.line_cells.push(b.cur_line_n);
+    b.cur_line_n = 0;
+    return b;
+}
+
+fn __go_tabwriter_reset(b: GosTabwriterWriter) -> GosTabwriterWriter {
+    b.buf = Vec::new();
+    b.pos = 0;
+    b.cell = GosTabwriterCell { size: 0, width: 0, htab: 0 };
+    b.end_char = 0u8;
+    b.cells = Vec::new();
+    b.line_cells = Vec::new();
+    b.cur_line_n = 0;
+    b.widths = Vec::new();
+    // NOTE: do NOT call add_line here. In the flat store the current line
+    // is implicit (line_cells holds CLOSED lines only; the current line's
+    // count is cur_line_n, so the line count is len(line_cells)+1). An
+    // add_line here would push a spurious empty line and break the count.
+    return b;
+}
+
+// Init: Go's first parameter is the output writer; here the sink is the
+// `out` Vec, passed in and held by the returned writer.
+fn go_tabwriter_writer_init(out: Vec<u8>, minwidth: i64, tabwidth: i64, padding: i64, padchar: u8, flags: i64) -> GosTabwriterWriter {
+    if minwidth < 0 || tabwidth < 0 || padding < 0 {
+        panic(77657);
+    };
+    let b = GosTabwriterWriter { out: out, minwidth: minwidth, tabwidth: tabwidth, padding: padding, padbytes: Vec::new(), flags: flags, buf: Vec::new(), pos: 0, cell: GosTabwriterCell { size: 0, width: 0, htab: 0 }, end_char: 0u8, cells: Vec::new(), line_cells: Vec::new(), cur_line_n: 0, widths: Vec::new() };
+    let i = 0;
+    while i < 8 {
+        b.padbytes.push(padchar);
+        i = i + 1;
+    }
+    if padchar == 9u8 {
+        // tab padding enforces left-alignment
+        if __go_tabwriter_flag_set(flags, GO_TABWRITER_ALIGN_RIGHT) {
+            flags = flags - GO_TABWRITER_ALIGN_RIGHT;
+        };
+    };
+    b.flags = flags;
+    b = __go_tabwriter_reset(b);
+    return b;
+}
+
+// dump() is debug-only and not in the public API; not ported.
+
+// write0: the sink append always writes all bytes and never errors
+// (csv precedent), so Go's short-write branch (io.ErrShortWrite 900014)
+// and the osError panic are unreachable through this sink.
+fn __go_tabwriter_write0(b: GosTabwriterWriter, buf: Vec<u8>) -> GosTabwriterWrite0Result {
+    b.out = __go_tabwriter_append_bytes(b.out, buf);
+    return GosTabwriterWrite0Result { w: b, err: go_errors_nil() };
+}
+
+fn __go_tabwriter_write_n(b: GosTabwriterWriter, src: Vec<u8>, n: i64) -> GosTabwriterWriteNResult {
+    let m = n;
+    while m > len(src) {
+        let r = __go_tabwriter_write0(b, src);
+        b = r.w;
+        if r.err != go_errors_nil() {
+            return GosTabwriterWriteNResult { w: b, err: r.err };
+        };
+        m = m - len(src);
+    }
+    let tail = __go_tabwriter_slice_u8(src, 0, m);
+    let r2 = __go_tabwriter_write0(b, tail);
+    return GosTabwriterWriteNResult { w: r2.w, err: r2.err };
+}
+
+fn __go_tabwriter_write_padding(b: GosTabwriterWriter, textw: i64, cellw: i64, use_tabs: bool) -> GosTabwriterWritePaddingResult {
+    if b.padbytes[0] == 9u8 || use_tabs {
+        // padding is done with tabs
+        if b.tabwidth == 0 {
+            // tabs have no width - can't do any padding
+            return GosTabwriterWritePaddingResult { w: b, err: go_errors_nil() };
+        };
+        // make cellw the smallest multiple of b.tabwidth
+        let cw = (cellw + b.tabwidth - 1) / b.tabwidth * b.tabwidth;
+        let n = cw - textw;
+        if n < 0 {
+            panic(77658);
+        };
+        let r = __go_tabwriter_write_n(b, __go_tabwriter_tabs(), (n + b.tabwidth - 1) / b.tabwidth);
+        return GosTabwriterWritePaddingResult { w: r.w, err: r.err };
+    };
+    // padding is done with non-tab characters
+    let src = __go_tabwriter_padbytes_vec(b);
+    let r2 = __go_tabwriter_write_n(b, src, cellw - textw);
+    return GosTabwriterWritePaddingResult { w: r2.w, err: r2.err };
+}
+
+fn __go_tabwriter_write_lines(b: GosTabwriterWriter, pos0: i64, line0: i64, line1: i64) -> GosTabwriterWriteLinesResult {
+    let pos = pos0;
+    let i = line0;
+    while i < line1 {
+        // if TabIndent is set, use tabs to pad leading empty cells
+        let use_tabs = __go_tabwriter_flag_set(b.flags, GO_TABWRITER_TAB_INDENT);
+        let j = 0;
+        while j < __go_tabwriter_line_len(b, i) {
+            let c = __go_tabwriter_line_cell(b, i, j);
+            if j > 0 && __go_tabwriter_flag_set(b.flags, GO_TABWRITER_DEBUG) {
+                // indicate column break
+                let r = __go_tabwriter_write0(b, __go_tabwriter_vbar());
+                b = r.w;
+                if r.err != go_errors_nil() {
+                    return GosTabwriterWriteLinesResult { w: b, pos: pos, err: r.err };
+                };
+            };
+            if c.size == 0 {
+                // empty cell
+                if j < len(b.widths) {
+                    let r2 = __go_tabwriter_write_padding(b, c.width, b.widths[j], use_tabs);
+                    b = r2.w;
+                    if r2.err != go_errors_nil() {
+                        return GosTabwriterWriteLinesResult { w: b, pos: pos, err: r2.err };
+                    };
+                };
+            } else {
+                // non-empty cell
+                use_tabs = false;
+                if !__go_tabwriter_flag_set(b.flags, GO_TABWRITER_ALIGN_RIGHT) {
+                    // align left
+                    let seg = __go_tabwriter_slice_u8(b.buf, pos, pos + c.size);
+                    let r3 = __go_tabwriter_write0(b, seg);
+                    b = r3.w;
+                    if r3.err != go_errors_nil() {
+                        return GosTabwriterWriteLinesResult { w: b, pos: pos, err: r3.err };
+                    };
+                    pos = pos + c.size;
+                    if j < len(b.widths) {
+                        let r4 = __go_tabwriter_write_padding(b, c.width, b.widths[j], false);
+                        b = r4.w;
+                        if r4.err != go_errors_nil() {
+                            return GosTabwriterWriteLinesResult { w: b, pos: pos, err: r4.err };
+                        };
+                    };
+                } else {
+                    // align right
+                    if j < len(b.widths) {
+                        let r5 = __go_tabwriter_write_padding(b, c.width, b.widths[j], false);
+                        b = r5.w;
+                        if r5.err != go_errors_nil() {
+                            return GosTabwriterWriteLinesResult { w: b, pos: pos, err: r5.err };
+                        };
+                    };
+                    let seg2 = __go_tabwriter_slice_u8(b.buf, pos, pos + c.size);
+                    let r6 = __go_tabwriter_write0(b, seg2);
+                    b = r6.w;
+                    if r6.err != go_errors_nil() {
+                        return GosTabwriterWriteLinesResult { w: b, pos: pos, err: r6.err };
+                    };
+                    pos = pos + c.size;
+                };
+            };
+            j = j + 1;
+        }
+        if i + 1 == len(b.line_cells) {
+            // last buffered line - we don't have a newline, so just write
+            // any outstanding buffered data. Go writes b.buf[pos:] (ALL
+            // remaining bytes), NOT b.buf[pos:pos+b.cell.size] — b.cell was
+            // already reset to size 0 by terminateCell, so the cell-size
+            // form writes nothing and drops the trailing text.
+            let seg3 = __go_tabwriter_slice_u8(b.buf, pos, len(b.buf));
+            let r7 = __go_tabwriter_write0(b, seg3);
+            b = r7.w;
+            if r7.err != go_errors_nil() {
+                return GosTabwriterWriteLinesResult { w: b, pos: pos, err: r7.err };
+            };
+            pos = len(b.buf);
+        } else {
+            // not the last line - write newline
+            let r8 = __go_tabwriter_write0(b, __go_tabwriter_newline());
+            b = r8.w;
+            if r8.err != go_errors_nil() {
+                return GosTabwriterWriteLinesResult { w: b, pos: pos, err: r8.err };
+            };
+        };
+        i = i + 1;
+    }
+    return GosTabwriterWriteLinesResult { w: b, pos: pos, err: go_errors_nil() };
+}
+
+// format: recursive (proven via jsontext). The Go for-loop's `continue`
+// (column >= len(line)-1) and inner `break` are lowered to an if-guard
+// and a `done` flag — SLA has no continue/break in this shape.
+fn __go_tabwriter_format(b: GosTabwriterWriter, pos0: i64, line0: i64, line1: i64) -> GosTabwriterFormatResult {
+    let pos = pos0;
+    let column = len(b.widths);
+    let this = line0;
+    while this < line1 {
+        // NOTE: len() is unsigned — `len(line) - 1` underflows to a huge
+        // value when the line is empty (0 cells). Use `line_len > column+1`
+        // (== column < len(line)-1 in signed arithmetic) instead.
+        if __go_tabwriter_line_len(b, this) > column + 1 {            // cell exists in this column => this line has more cells
+            // than the previous line (the last cell per line is ignored
+            // because cells are tab-terminated; the last cell per line
+            // describes the text before the newline/formfeed and does
+            // not belong to a column)
+            // print unprinted lines until beginning of block
+            let r1 = __go_tabwriter_write_lines(b, pos, line0, this);
+            b = r1.w;
+            pos = r1.pos;
+            if r1.err != go_errors_nil() {
+                return GosTabwriterFormatResult { w: b, pos: pos, err: r1.err };
+            };
+            line0 = this;
+            // column block begin
+            let width = b.minwidth;
+            let discardable = true;
+            let done = false;
+            while this < line1 && !done {
+                // Same unsigned-len note as above: `line_len <= column+1`
+                // == column >= len(line)-1 in signed arithmetic.
+                if __go_tabwriter_line_len(b, this) <= column + 1 {
+                    done = true;
+                } else {
+                    // cell exists in this column
+                    let c = __go_tabwriter_line_cell(b, this, column);
+                    // update width
+                    let w = c.width + b.padding;
+                    if w > width {
+                        width = w;
+                    };
+                    // update discardable
+                    if c.width > 0 || c.htab != 0 {
+                        discardable = false;
+                    };
+                    this = this + 1;
+                };
+            }
+            // column block end
+            // discard empty columns if necessary
+            if discardable && __go_tabwriter_flag_set(b.flags, GO_TABWRITER_DISCARD_EMPTY_COLUMNS) {
+                width = 0;
+            };
+            // format and print all columns to the right of this column
+            // (we know the widths of this column and all columns to the left)
+            b.widths.push(width);
+            let r2 = __go_tabwriter_format(b, pos, line0, this);
+            b = r2.w;
+            pos = r2.pos;
+            if r2.err != go_errors_nil() {
+                return GosTabwriterFormatResult { w: b, pos: pos, err: r2.err };
+            };
+            b.widths = __go_tabwriter_slice_i64(b.widths, 0, len(b.widths) - 1);
+            line0 = this;
+        };
+        this = this + 1;
+    }
+    // print unprinted lines until end
+    let r3 = __go_tabwriter_write_lines(b, pos, line0, line1);
+    return GosTabwriterFormatResult { w: r3.w, pos: r3.pos, err: r3.err };
+}
+
+// Append text to current cell.
+fn __go_tabwriter_append(b: GosTabwriterWriter, text: Vec<u8>) -> GosTabwriterWriter {
+    b.buf = __go_tabwriter_append_bytes(b.buf, text);
+    b.cell.size = b.cell.size + len(text);
+    return b;
+}
+
+// Update the cell width.
+fn __go_tabwriter_update_width(b: GosTabwriterWriter) -> GosTabwriterWriter {
+    let rest = __go_tabwriter_slice_u8(b.buf, b.pos, len(b.buf));
+    b.cell.width = b.cell.width + go_utf8_rune_count(rest);
+    b.pos = len(b.buf);
+    return b;
+}
+
+// Start escaped mode.
+fn __go_tabwriter_start_escape(b: GosTabwriterWriter, ch: u8) -> GosTabwriterWriter {
+    if ch == 255u8 {
+        b.end_char = 255u8;
+    } else if ch == 60u8 {
+        b.end_char = 62u8;
+    } else if ch == 38u8 {
+        b.end_char = 59u8;
+    };
+    return b;
+}
+
+// Terminate escaped mode. If the escaped text was an HTML tag, its width
+// is assumed to be zero for formatting purposes; if it was an HTML entity,
+// its width is assumed to be one. In all other cases, the width is the
+// unicode width of the text.
+fn __go_tabwriter_end_escape(b: GosTabwriterWriter) -> GosTabwriterWriter {
+    if b.end_char == 255u8 {
+        b = __go_tabwriter_update_width(b);
+        if !__go_tabwriter_flag_set(b.flags, GO_TABWRITER_STRIP_ESCAPE) {
+            b.cell.width = b.cell.width - 2;
+        };
+    } else if b.end_char == 59u8 {
+        b.cell.width = b.cell.width + 1;
+    };
+    b.pos = len(b.buf);
+    b.end_char = 0u8;
+    return b;
+}
+
+// Terminate the current cell by adding it to the list of cells of the
+// current line. Returns the number of cells in that line.
+fn __go_tabwriter_terminate_cell(b: GosTabwriterWriter, htab: bool) -> GosTabwriterWriter {
+    b.cell.htab = 0;
+    if htab { b.cell.htab = 1; };
+    b.cells.push(b.cell);
+    b.cur_line_n = b.cur_line_n + 1;
+    b.cell = GosTabwriterCell { size: 0, width: 0, htab: 0 };
+    return b;
+}
+
+// Combined terminate-cell + add-line for Write's '\n'/'\f' path.
+// Workaround: calling add_line as a separate by-value call right after
+// terminate_cell's return hands add_line a STALE Writer (its lines[0]
+// reads len 0 though Write just saw len 1 — WR-TC1 vs AL-PRE0). Both
+// mutations are inlined here so there is a single by-value pass/return.
+fn __go_tabwriter_terminate_cell_add_line(b: GosTabwriterWriter, htab: bool, flushed: bool) -> GosTabwriterWriter {
+    b.cell.htab = 0;
+    if htab { b.cell.htab = 1; };
+    b.cells.push(b.cell);
+    b.cur_line_n = b.cur_line_n + 1;
+    b.cell = GosTabwriterCell { size: 0, width: 0, htab: 0 };
+    b.line_cells.push(b.cur_line_n);
+    b.cur_line_n = 0;
+    return b;
+}
+
+// handlePanic is HAND-MODELED (see the header): the public Write/Flush
+// thread errors by return value. The panic message is built by
+// Panic message: Go's handlePanic builds "tabwriter: panic during %s (%v)"
+// via fmt.Sprintf. The string is built here by direct byte concatenation
+// instead: go_fmt_sprintf with GosVal string args double-frees (the
+// Vec<GosVal> by-value copy shares the inner Vec<u8> buffers; probe3
+// aborts "free(): invalid pointer" inside Sprintf, while Sprintf with no
+// args works). The panic string is plain bytes, so fmt is not needed.
+fn __go_tabwriter_panic_message(op: Vec<u8>) -> Vec<u8> {
+    let msg = Vec::new();
+    // "tabwriter: panic during "
+    msg.push(116u8);
+    msg.push(97u8);
+    msg.push(98u8);
+    msg.push(119u8);
+    msg.push(114u8);
+    msg.push(105u8);
+    msg.push(116u8);
+    msg.push(101u8);
+    msg.push(114u8);
+    msg.push(58u8);
+    msg.push(32u8);
+    msg.push(112u8);
+    msg.push(97u8);
+    msg.push(110u8);
+    msg.push(105u8);
+    msg.push(99u8);
+    msg.push(32u8);
+    msg.push(100u8);
+    msg.push(117u8);
+    msg.push(114u8);
+    msg.push(105u8);
+    msg.push(110u8);
+    msg.push(103u8);
+    msg.push(32u8);
+    msg = __go_tabwriter_append_bytes(msg, op);
+    // " ("
+    msg.push(32u8);
+    msg.push(40u8);
+    // "cannot write"
+    msg.push(99u8);
+    msg.push(97u8);
+    msg.push(110u8);
+    msg.push(110u8);
+    msg.push(111u8);
+    msg.push(116u8);
+    msg.push(32u8);
+    msg.push(119u8);
+    msg.push(114u8);
+    msg.push(105u8);
+    msg.push(116u8);
+    msg.push(101u8);
+    // ")"
+    msg.push(41u8);
+    return msg;
+}
+
+// flushNoDefers is like flush, but without a deferred handlePanic call.
+// On a format error it returns WITHOUT resetting (Go's panic would abort
+// before reset; the public flush resets on error, mirroring handlePanic).
+fn __go_tabwriter_flush_no_defers(b: GosTabwriterWriter) -> GosTabwriterFlushNoDefersResult {
+    // add current cell if not empty
+    if b.cell.size > 0 {
+        if b.end_char != 0u8 {
+            // inside escape - terminate it even if incomplete
+            b = __go_tabwriter_end_escape(b);
+        };
+        let r = __go_tabwriter_terminate_cell(b, false);
+        b = r;
+    };
+    // Seal the current line for formatting: its cell count lives in
+    // cur_line_n until add_line records it; format needs every line
+    // present in line_cells. (reset() below clears this again.)
+    b.line_cells.push(b.cur_line_n);
+    // format contents of buffer
+    let r2 = __go_tabwriter_format(b, 0, 0, len(b.line_cells));
+    b = r2.w;
+    if r2.err != go_errors_nil() {
+        return GosTabwriterFlushNoDefersResult { w: b, err: r2.err };
+    };
+    b = __go_tabwriter_reset(b);
+    return GosTabwriterFlushNoDefersResult { w: b, err: go_errors_nil() };
+}
+
+// Flush: modeled handlePanic for op "Flush" — on error, reset the writer
+// (Go's handlePanic resets on Flush), then return the error.
+fn go_tabwriter_writer_flush(b: GosTabwriterWriter) -> GosTabwriterFlushResult {
+    let r = __go_tabwriter_flush_no_defers(b);
+    b = r.w;
+    if r.err != go_errors_nil() {
+        b = __go_tabwriter_reset(b);
+        return GosTabwriterFlushResult { w: b, err: r.err };
+    };
+    return GosTabwriterFlushResult { w: b, err: go_errors_nil() };
+}
+
+// Write: modeled handlePanic for op "Write" — on error, return the error
+// with the writer NOT reset (Go's handlePanic does not reset on Write)
+// and n at the current segment cursor (Go's named return n).
+fn go_tabwriter_writer_write(b: GosTabwriterWriter, buf: Vec<u8>) -> GosTabwriterWriteResult {
+    let n = 0;
+    let i = 0;
+    while i < len(buf) {
+        let ch = buf[i];
+        if b.end_char == 0u8 {
+            // outside escape
+            if ch == 9u8 || ch == 11u8 || ch == 10u8 || ch == 12u8 {
+                // end of cell
+                let seg = __go_tabwriter_slice_u8(buf, n, i);
+                b = __go_tabwriter_append(b, seg);
+                b = __go_tabwriter_update_width(b);
+                n = i + 1;
+                let ncells = 0;
+                if ch == 10u8 || ch == 12u8 {
+                    // terminate line: combined call (see the workaround note
+                    // on __go_tabwriter_terminate_cell_add_line).
+                    b = __go_tabwriter_terminate_cell_add_line(b, ch == 9u8, ch == 12u8);
+                    // ncells counts the cells of the just-terminated line,
+                    // which is now the last entry of line_cells.
+                    ncells = b.line_cells[len(b.line_cells) - 1];
+                    if ch == 12u8 || ncells == 1 {
+                        // A '\f' always forces a flush. Otherwise, if the
+                        // previous line has only one cell which does not
+                        // have an impact on the formatting of the following
+                        // lines (the last cell per line is ignored by
+                        // format()), thus we can flush the Writer contents.
+                        let r2 = __go_tabwriter_flush_no_defers(b);
+                        b = r2.w;
+                        if r2.err != go_errors_nil() {
+                            return GosTabwriterWriteResult { w: b, n: i + 1, err: r2.err };
+                        };
+                        if ch == 12u8 && __go_tabwriter_flag_set(b.flags, GO_TABWRITER_DEBUG) {
+                            // indicate section break
+                            let r3 = __go_tabwriter_write0(b, __go_tabwriter_hbar());
+                            b = r3.w;
+                            if r3.err != go_errors_nil() {
+                                return GosTabwriterWriteResult { w: b, n: i + 1, err: r3.err };
+                            };
+                        };
+                    };
+                } else {
+                    // '\t'/'\v': terminate the cell only (no new line).
+                    b = __go_tabwriter_terminate_cell(b, ch == 9u8);
+                };
+            } else if ch as i64 == GO_TABWRITER_ESCAPE {
+                // start of escaped sequence
+                let seg2 = __go_tabwriter_slice_u8(buf, n, i);
+                b = __go_tabwriter_append(b, seg2);
+                b = __go_tabwriter_update_width(b);
+                n = i;
+                if __go_tabwriter_flag_set(b.flags, GO_TABWRITER_STRIP_ESCAPE) {
+                    n = n + 1;
+                };
+                b = __go_tabwriter_start_escape(b, 255u8);
+            } else if ch == 60u8 || ch == 38u8 {
+                // possibly an html tag/entity
+                if __go_tabwriter_flag_set(b.flags, GO_TABWRITER_FILTER_HTML) {
+                    // begin of tag/entity
+                    let seg3 = __go_tabwriter_slice_u8(buf, n, i);
+                    b = __go_tabwriter_append(b, seg3);
+                    b = __go_tabwriter_update_width(b);
+                    n = i;
+                    b = __go_tabwriter_start_escape(b, ch);
+                };
+            };
+        } else {
+            // inside escape
+            if ch == b.end_char {
+                // end of tag/entity
+                let j = i + 1;
+                if ch == 255u8 && __go_tabwriter_flag_set(b.flags, GO_TABWRITER_STRIP_ESCAPE) {
+                    j = i;
+                };
+                let seg4 = __go_tabwriter_slice_u8(buf, n, j);
+                b = __go_tabwriter_append(b, seg4);
+                n = i + 1;
+                b = __go_tabwriter_end_escape(b);
+            };
+        };
+        i = i + 1;
+    }
+    // append leftover text
+    let tail = __go_tabwriter_slice_u8(buf, n, len(buf));
+    b = __go_tabwriter_append(b, tail);
+    return GosTabwriterWriteResult { w: b, n: len(buf), err: go_errors_nil() };
+}
+
+// NewWriter allocates and initializes a new Writer.
+fn go_tabwriter_new_writer(out: Vec<u8>, minwidth: i64, tabwidth: i64, padding: i64, padchar: u8, flags: i64) -> GosTabwriterWriter {
+    return go_tabwriter_writer_init(out, minwidth, tabwidth, padding, padchar, flags);
+}
+
+// ---------- demos (generated) ----------
+
+// Demo check helper: runs one table case in all three Go modes
+// (all at once, byte-by-byte, Fibonacci slices) against the
+// expected bytes baked in from the Go test table. Returns 3 on
+// success, -1 on any mismatch.
+fn __go_tabwriter_demo_check(minwidth: i64, tabwidth: i64, padding: i64, padchar: u8, flags: i64, src: Vec<u8>, exp: Vec<u8>) -> i64 {
+    let b0 = go_tabwriter_new_writer(Vec::new(), minwidth, tabwidth, padding, padchar, flags);
+    let r0 = go_tabwriter_writer_write(b0, src);
+    b0 = r0.w;
+    let f0 = go_tabwriter_writer_flush(b0);
+    b0 = f0.w;
+    if !__go_tabwriter_bytes_equal(b0.out, exp) { return -1; };
+    let b1 = go_tabwriter_new_writer(Vec::new(), minwidth, tabwidth, padding, padchar, flags);
+    let i = 0;
+    while i < len(src) {
+        let one = Vec::new();
+        one.push(src[i]);
+        let r1 = go_tabwriter_writer_write(b1, one);
+        b1 = r1.w;
+        i = i + 1;
+    }
+    let f1 = go_tabwriter_writer_flush(b1);
+    b1 = f1.w;
+    if !__go_tabwriter_bytes_equal(b1.out, exp) { return -1; };
+    let b2 = go_tabwriter_new_writer(Vec::new(), minwidth, tabwidth, padding, padchar, flags);
+    let i2 = 0;
+    let d = 0;
+    while i2 < len(src) {
+        let end = i2 + d;
+        if end > len(src) { end = len(src); };
+        let chunk = __go_tabwriter_slice_u8(src, i2, end);
+        let r2 = go_tabwriter_writer_write(b2, chunk);
+        b2 = r2.w;
+        i2 = i2 + d;
+        d = d + 1;
+        if i2 + d > len(src) { d = len(src) - i2; };
+    }
+    let f2 = go_tabwriter_writer_flush(b2);
+    b2 = f2.w;
+    if !__go_tabwriter_bytes_equal(b2.out, exp) { return -1; };
+    return 3;
+}
+
+// Demo runner: returns the total check count (164 expected), or -1.
+fn __go_tabwriter_demo_run_all() -> i64 {
+    let total = 0;
+    let c0 = __go_tabwriter_demo_case_00();
+    if c0 < 0 { return -1; };
+    total = total + c0;
+    let c1 = __go_tabwriter_demo_case_01();
+    if c1 < 0 { return -1; };
+    total = total + c1;
+    let c2 = __go_tabwriter_demo_case_02();
+    if c2 < 0 { return -1; };
+    total = total + c2;
+    let c3 = __go_tabwriter_demo_case_03();
+    if c3 < 0 { return -1; };
+    total = total + c3;
+    let c4 = __go_tabwriter_demo_case_04();
+    if c4 < 0 { return -1; };
+    total = total + c4;
+    let c5 = __go_tabwriter_demo_case_05();
+    if c5 < 0 { return -1; };
+    total = total + c5;
+    let c6 = __go_tabwriter_demo_case_06();
+    if c6 < 0 { return -1; };
+    total = total + c6;
+    let c7 = __go_tabwriter_demo_case_07();
+    if c7 < 0 { return -1; };
+    total = total + c7;
+    let c8 = __go_tabwriter_demo_case_08();
+    if c8 < 0 { return -1; };
+    total = total + c8;
+    let c9 = __go_tabwriter_demo_case_09();
+    if c9 < 0 { return -1; };
+    total = total + c9;
+    let c10 = __go_tabwriter_demo_case_10();
+    if c10 < 0 { return -1; };
+    total = total + c10;
+    let c11 = __go_tabwriter_demo_case_11();
+    if c11 < 0 { return -1; };
+    total = total + c11;
+    let c12 = __go_tabwriter_demo_case_12();
+    if c12 < 0 { return -1; };
+    total = total + c12;
+    let c13 = __go_tabwriter_demo_case_13();
+    if c13 < 0 { return -1; };
+    total = total + c13;
+    let c14 = __go_tabwriter_demo_case_14();
+    if c14 < 0 { return -1; };
+    total = total + c14;
+    let c15 = __go_tabwriter_demo_case_15();
+    if c15 < 0 { return -1; };
+    total = total + c15;
+    let c16 = __go_tabwriter_demo_case_16();
+    if c16 < 0 { return -1; };
+    total = total + c16;
+    let c17 = __go_tabwriter_demo_case_17();
+    if c17 < 0 { return -1; };
+    total = total + c17;
+    let c18 = __go_tabwriter_demo_case_18();
+    if c18 < 0 { return -1; };
+    total = total + c18;
+    let c19 = __go_tabwriter_demo_case_19();
+    if c19 < 0 { return -1; };
+    total = total + c19;
+    let c20 = __go_tabwriter_demo_case_20();
+    if c20 < 0 { return -1; };
+    total = total + c20;
+    let c21 = __go_tabwriter_demo_case_21();
+    if c21 < 0 { return -1; };
+    total = total + c21;
+    let c22 = __go_tabwriter_demo_case_22();
+    if c22 < 0 { return -1; };
+    total = total + c22;
+    let c23 = __go_tabwriter_demo_case_23();
+    if c23 < 0 { return -1; };
+    total = total + c23;
+    let c24 = __go_tabwriter_demo_case_24();
+    if c24 < 0 { return -1; };
+    total = total + c24;
+    let c25 = __go_tabwriter_demo_case_25();
+    if c25 < 0 { return -1; };
+    total = total + c25;
+    let c26 = __go_tabwriter_demo_case_26();
+    if c26 < 0 { return -1; };
+    total = total + c26;
+    let c27 = __go_tabwriter_demo_case_27();
+    if c27 < 0 { return -1; };
+    total = total + c27;
+    let c28 = __go_tabwriter_demo_case_28();
+    if c28 < 0 { return -1; };
+    total = total + c28;
+    let c29 = __go_tabwriter_demo_case_29();
+    if c29 < 0 { return -1; };
+    total = total + c29;
+    let c30 = __go_tabwriter_demo_case_30();
+    if c30 < 0 { return -1; };
+    total = total + c30;
+    let c31 = __go_tabwriter_demo_case_31();
+    if c31 < 0 { return -1; };
+    total = total + c31;
+    let c32 = __go_tabwriter_demo_case_32();
+    if c32 < 0 { return -1; };
+    total = total + c32;
+    let c33 = __go_tabwriter_demo_case_33();
+    if c33 < 0 { return -1; };
+    total = total + c33;
+    let c34 = __go_tabwriter_demo_case_34();
+    if c34 < 0 { return -1; };
+    total = total + c34;
+    let c35 = __go_tabwriter_demo_case_35();
+    if c35 < 0 { return -1; };
+    total = total + c35;
+    let c36 = __go_tabwriter_demo_case_36();
+    if c36 < 0 { return -1; };
+    total = total + c36;
+    let c37 = __go_tabwriter_demo_case_37();
+    if c37 < 0 { return -1; };
+    total = total + c37;
+    let c38 = __go_tabwriter_demo_case_38();
+    if c38 < 0 { return -1; };
+    total = total + c38;
+    let c39 = __go_tabwriter_demo_case_39();
+    if c39 < 0 { return -1; };
+    total = total + c39;
+    let c40 = __go_tabwriter_demo_case_40();
+    if c40 < 0 { return -1; };
+    total = total + c40;
+    let c41 = __go_tabwriter_demo_case_41();
+    if c41 < 0 { return -1; };
+    total = total + c41;
+    let c42 = __go_tabwriter_demo_case_42();
+    if c42 < 0 { return -1; };
+    total = total + c42;
+    let c43 = __go_tabwriter_demo_case_43();
+    if c43 < 0 { return -1; };
+    total = total + c43;
+    let c44 = __go_tabwriter_demo_case_44();
+    if c44 < 0 { return -1; };
+    total = total + c44;
+    let c45 = __go_tabwriter_demo_case_45();
+    if c45 < 0 { return -1; };
+    total = total + c45;
+    let c46 = __go_tabwriter_demo_case_46();
+    if c46 < 0 { return -1; };
+    total = total + c46;
+    let c47 = __go_tabwriter_demo_case_47();
+    if c47 < 0 { return -1; };
+    total = total + c47;
+    let c48 = __go_tabwriter_demo_case_48();
+    if c48 < 0 { return -1; };
+    total = total + c48;
+    let c49 = __go_tabwriter_demo_case_49();
+    if c49 < 0 { return -1; };
+    total = total + c49;
+    let c50 = __go_tabwriter_demo_case_50();
+    if c50 < 0 { return -1; };
+    total = total + c50;
+    let c51 = __go_tabwriter_demo_case_51();
+    if c51 < 0 { return -1; };
+    total = total + c51;
+    let c52 = __go_tabwriter_demo_case_52();
+    if c52 < 0 { return -1; };
+    total = total + c52;
+    let e_examplewriter_init = __go_tabwriter_demo_example_examplewriter_init();
+    if e_examplewriter_init < 0 { return -1; };
+    total = total + e_examplewriter_init;
+    let e_example_elastic = __go_tabwriter_demo_example_example_elastic();
+    if e_example_elastic < 0 { return -1; };
+    total = total + e_example_elastic;
+    let e_example_trailingtab = __go_tabwriter_demo_example_example_trailingtab();
+    if e_example_trailingtab < 0 { return -1; };
+    total = total + e_example_trailingtab;
+    let p1 = __go_tabwriter_demo_panic_flush();
+    if p1 < 0 { return -1; };
+    total = total + p1;
+    let p2 = __go_tabwriter_demo_panic_write();
+    if p2 < 0 { return -1; };
+    total = total + p2;
+    return total;
+}
+
+fn __go_tabwriter_demo_case_00() -> i64 {
+    // case 0 1a (8, 0, 1, 46, flags 0)
+    let src = Vec::new();
+    let exp = Vec::new();
+    return __go_tabwriter_demo_check(8, 0, 1, 46u8, 0, src, exp);
+}
+
+fn __go_tabwriter_demo_case_01() -> i64 {
+    // case 1 1a debug (8, 0, 1, 46, flags 32)
+    let src = Vec::new();
+    let exp = Vec::new();
+    return __go_tabwriter_demo_check(8, 0, 1, 46u8, 32, src, exp);
+}
+
+fn __go_tabwriter_demo_case_02() -> i64 {
+    // case 2 1b esc stripped (8, 0, 1, 46, flags 2)
+    let src = Vec::new();
+    src.push(255u8); src.push(255u8);
+    let exp = Vec::new();
+    return __go_tabwriter_demo_check(8, 0, 1, 46u8, 2, src, exp);
+}
+
+fn __go_tabwriter_demo_case_03() -> i64 {
+    // case 3 1b esc (8, 0, 1, 46, flags 0)
+    let src = Vec::new();
+    src.push(255u8); src.push(255u8);
+    let exp = Vec::new();
+    exp.push(255u8); exp.push(255u8);
+    return __go_tabwriter_demo_check(8, 0, 1, 46u8, 0, src, exp);
+}
+
+fn __go_tabwriter_demo_case_04() -> i64 {
+    // case 4 1c esc stripped (8, 0, 1, 46, flags 2)
+    let src = Vec::new();
+    src.push(255u8); src.push(9u8); src.push(255u8);
+    let exp = Vec::new();
+    exp.push(9u8);
+    return __go_tabwriter_demo_check(8, 0, 1, 46u8, 2, src, exp);
+}
+
+fn __go_tabwriter_demo_case_05() -> i64 {
+    // case 5 1c esc (8, 0, 1, 46, flags 0)
+    let src = Vec::new();
+    src.push(255u8); src.push(9u8); src.push(255u8);
+    let exp = Vec::new();
+    exp.push(255u8); exp.push(9u8); exp.push(255u8);
+    return __go_tabwriter_demo_check(8, 0, 1, 46u8, 0, src, exp);
+}
+
+fn __go_tabwriter_demo_case_06() -> i64 {
+    // case 6 1d esc stripped (8, 0, 1, 46, flags 2)
+    let src = Vec::new();
+    src.push(255u8); src.push(34u8); src.push(102u8); src.push(111u8); src.push(111u8); src.push(9u8); src.push(10u8); src.push(9u8); src.push(98u8); src.push(97u8);
+    src.push(114u8); src.push(34u8); src.push(255u8);
+    let exp = Vec::new();
+    exp.push(34u8); exp.push(102u8); exp.push(111u8); exp.push(111u8); exp.push(9u8); exp.push(10u8); exp.push(9u8); exp.push(98u8); exp.push(97u8); exp.push(114u8);
+    exp.push(34u8);
+    return __go_tabwriter_demo_check(8, 0, 1, 46u8, 2, src, exp);
+}
+
+fn __go_tabwriter_demo_case_07() -> i64 {
+    // case 7 1d esc (8, 0, 1, 46, flags 0)
+    let src = Vec::new();
+    src.push(255u8); src.push(34u8); src.push(102u8); src.push(111u8); src.push(111u8); src.push(9u8); src.push(10u8); src.push(9u8); src.push(98u8); src.push(97u8);
+    src.push(114u8); src.push(34u8); src.push(255u8);
+    let exp = Vec::new();
+    exp.push(255u8); exp.push(34u8); exp.push(102u8); exp.push(111u8); exp.push(111u8); exp.push(9u8); exp.push(10u8); exp.push(9u8); exp.push(98u8); exp.push(97u8);
+    exp.push(114u8); exp.push(34u8); exp.push(255u8);
+    return __go_tabwriter_demo_check(8, 0, 1, 46u8, 0, src, exp);
+}
+
+fn __go_tabwriter_demo_case_08() -> i64 {
+    // case 8 1e esc stripped (8, 0, 1, 46, flags 2)
+    let src = Vec::new();
+    src.push(97u8); src.push(98u8); src.push(99u8); src.push(255u8); src.push(9u8); src.push(100u8); src.push(101u8); src.push(102u8);
+    let exp = Vec::new();
+    exp.push(97u8); exp.push(98u8); exp.push(99u8); exp.push(9u8); exp.push(100u8); exp.push(101u8); exp.push(102u8);
+    return __go_tabwriter_demo_check(8, 0, 1, 46u8, 2, src, exp);
+}
+
+fn __go_tabwriter_demo_case_09() -> i64 {
+    // case 9 1e esc (8, 0, 1, 46, flags 0)
+    let src = Vec::new();
+    src.push(97u8); src.push(98u8); src.push(99u8); src.push(255u8); src.push(9u8); src.push(100u8); src.push(101u8); src.push(102u8);
+    let exp = Vec::new();
+    exp.push(97u8); exp.push(98u8); exp.push(99u8); exp.push(255u8); exp.push(9u8); exp.push(100u8); exp.push(101u8); exp.push(102u8);
+    return __go_tabwriter_demo_check(8, 0, 1, 46u8, 0, src, exp);
+}
+
+fn __go_tabwriter_demo_case_10() -> i64 {
+    // case 10 2 (8, 0, 1, 46, flags 0)
+    let src = Vec::new();
+    src.push(10u8); src.push(10u8); src.push(10u8);
+    let exp = Vec::new();
+    exp.push(10u8); exp.push(10u8); exp.push(10u8);
+    return __go_tabwriter_demo_check(8, 0, 1, 46u8, 0, src, exp);
+}
+
+fn __go_tabwriter_demo_case_11() -> i64 {
+    // case 11 3 (8, 0, 1, 46, flags 0)
+    let src = Vec::new();
+    src.push(97u8); src.push(10u8); src.push(98u8); src.push(10u8); src.push(99u8);
+    let exp = Vec::new();
+    exp.push(97u8); exp.push(10u8); exp.push(98u8); exp.push(10u8); exp.push(99u8);
+    return __go_tabwriter_demo_check(8, 0, 1, 46u8, 0, src, exp);
+}
+
+fn __go_tabwriter_demo_case_12() -> i64 {
+    // case 12 4a (8, 0, 1, 46, flags 0)
+    let src = Vec::new();
+    src.push(9u8);
+    let exp = Vec::new();
+    return __go_tabwriter_demo_check(8, 0, 1, 46u8, 0, src, exp);
+}
+
+fn __go_tabwriter_demo_case_13() -> i64 {
+    // case 13 4b (8, 0, 1, 46, flags 4)
+    let src = Vec::new();
+    src.push(9u8);
+    let exp = Vec::new();
+    return __go_tabwriter_demo_check(8, 0, 1, 46u8, 4, src, exp);
+}
+
+fn __go_tabwriter_demo_case_14() -> i64 {
+    // case 14 5 (8, 0, 1, 46, flags 0)
+    let src = Vec::new();
+    src.push(42u8); src.push(9u8); src.push(42u8);
+    let exp = Vec::new();
+    exp.push(42u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(42u8);
+    return __go_tabwriter_demo_check(8, 0, 1, 46u8, 0, src, exp);
+}
+
+fn __go_tabwriter_demo_case_15() -> i64 {
+    // case 15 5b (8, 0, 1, 46, flags 0)
+    let src = Vec::new();
+    src.push(42u8); src.push(9u8); src.push(42u8); src.push(10u8);
+    let exp = Vec::new();
+    exp.push(42u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(42u8); exp.push(10u8);
+    return __go_tabwriter_demo_check(8, 0, 1, 46u8, 0, src, exp);
+}
+
+fn __go_tabwriter_demo_case_16() -> i64 {
+    // case 16 5c (8, 0, 1, 46, flags 0)
+    let src = Vec::new();
+    src.push(42u8); src.push(9u8); src.push(42u8); src.push(9u8);
+    let exp = Vec::new();
+    exp.push(42u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(42u8);
+    return __go_tabwriter_demo_check(8, 0, 1, 46u8, 0, src, exp);
+}
+
+fn __go_tabwriter_demo_case_17() -> i64 {
+    // case 17 5c debug (8, 0, 1, 46, flags 32)
+    let src = Vec::new();
+    src.push(42u8); src.push(9u8); src.push(42u8); src.push(9u8);
+    let exp = Vec::new();
+    exp.push(42u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(124u8); exp.push(42u8);
+    return __go_tabwriter_demo_check(8, 0, 1, 46u8, 32, src, exp);
+}
+
+fn __go_tabwriter_demo_case_18() -> i64 {
+    // case 18 5d (8, 0, 1, 46, flags 4)
+    let src = Vec::new();
+    src.push(42u8); src.push(9u8); src.push(42u8); src.push(9u8);
+    let exp = Vec::new();
+    exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(42u8); exp.push(42u8);
+    return __go_tabwriter_demo_check(8, 0, 1, 46u8, 4, src, exp);
+}
+
+fn __go_tabwriter_demo_case_19() -> i64 {
+    // case 19 6 (8, 0, 1, 46, flags 0)
+    let src = Vec::new();
+    src.push(9u8); src.push(10u8);
+    let exp = Vec::new();
+    exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(10u8);
+    return __go_tabwriter_demo_check(8, 0, 1, 46u8, 0, src, exp);
+}
+
+fn __go_tabwriter_demo_case_20() -> i64 {
+    // case 20 7a (8, 0, 1, 46, flags 0)
+    let src = Vec::new();
+    src.push(97u8); src.push(41u8); src.push(32u8); src.push(102u8); src.push(111u8); src.push(111u8);
+    let exp = Vec::new();
+    exp.push(97u8); exp.push(41u8); exp.push(32u8); exp.push(102u8); exp.push(111u8); exp.push(111u8);
+    return __go_tabwriter_demo_check(8, 0, 1, 46u8, 0, src, exp);
+}
+
+fn __go_tabwriter_demo_case_21() -> i64 {
+    // case 21 7b (8, 0, 1, 32, flags 0)
+    let src = Vec::new();
+    src.push(98u8); src.push(41u8); src.push(32u8); src.push(102u8); src.push(111u8); src.push(111u8); src.push(9u8); src.push(98u8); src.push(97u8); src.push(114u8);
+    let exp = Vec::new();
+    exp.push(98u8); exp.push(41u8); exp.push(32u8); exp.push(102u8); exp.push(111u8); exp.push(111u8); exp.push(32u8); exp.push(32u8); exp.push(98u8); exp.push(97u8);
+    exp.push(114u8);
+    return __go_tabwriter_demo_check(8, 0, 1, 32u8, 0, src, exp);
+}
+
+fn __go_tabwriter_demo_case_22() -> i64 {
+    // case 22 7c (8, 0, 1, 46, flags 0)
+    let src = Vec::new();
+    src.push(99u8); src.push(41u8); src.push(32u8); src.push(102u8); src.push(111u8); src.push(111u8); src.push(9u8); src.push(98u8); src.push(97u8); src.push(114u8);
+    src.push(9u8);
+    let exp = Vec::new();
+    exp.push(99u8); exp.push(41u8); exp.push(32u8); exp.push(102u8); exp.push(111u8); exp.push(111u8); exp.push(46u8); exp.push(46u8); exp.push(98u8); exp.push(97u8);
+    exp.push(114u8);
+    return __go_tabwriter_demo_check(8, 0, 1, 46u8, 0, src, exp);
+}
+
+fn __go_tabwriter_demo_case_23() -> i64 {
+    // case 23 7d (8, 0, 1, 46, flags 0)
+    let src = Vec::new();
+    src.push(100u8); src.push(41u8); src.push(32u8); src.push(102u8); src.push(111u8); src.push(111u8); src.push(9u8); src.push(98u8); src.push(97u8); src.push(114u8);
+    src.push(10u8);
+    let exp = Vec::new();
+    exp.push(100u8); exp.push(41u8); exp.push(32u8); exp.push(102u8); exp.push(111u8); exp.push(111u8); exp.push(46u8); exp.push(46u8); exp.push(98u8); exp.push(97u8);
+    exp.push(114u8); exp.push(10u8);
+    return __go_tabwriter_demo_check(8, 0, 1, 46u8, 0, src, exp);
+}
+
+fn __go_tabwriter_demo_case_24() -> i64 {
+    // case 24 7e (8, 0, 1, 46, flags 0)
+    let src = Vec::new();
+    src.push(101u8); src.push(41u8); src.push(32u8); src.push(102u8); src.push(111u8); src.push(111u8); src.push(9u8); src.push(98u8); src.push(97u8); src.push(114u8);
+    src.push(9u8); src.push(10u8);
+    let exp = Vec::new();
+    exp.push(101u8); exp.push(41u8); exp.push(32u8); exp.push(102u8); exp.push(111u8); exp.push(111u8); exp.push(46u8); exp.push(46u8); exp.push(98u8); exp.push(97u8);
+    exp.push(114u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(10u8);
+    return __go_tabwriter_demo_check(8, 0, 1, 46u8, 0, src, exp);
+}
+
+fn __go_tabwriter_demo_case_25() -> i64 {
+    // case 25 7f (8, 0, 1, 46, flags 1)
+    let src = Vec::new();
+    src.push(102u8); src.push(41u8); src.push(32u8); src.push(102u8); src.push(38u8); src.push(108u8); src.push(116u8); src.push(59u8); src.push(111u8); src.push(9u8);
+    src.push(60u8); src.push(98u8); src.push(62u8); src.push(98u8); src.push(97u8); src.push(114u8); src.push(60u8); src.push(47u8); src.push(98u8); src.push(62u8);
+    src.push(9u8); src.push(10u8);
+    let exp = Vec::new();
+    exp.push(102u8); exp.push(41u8); exp.push(32u8); exp.push(102u8); exp.push(38u8); exp.push(108u8); exp.push(116u8); exp.push(59u8); exp.push(111u8); exp.push(46u8);
+    exp.push(46u8); exp.push(60u8); exp.push(98u8); exp.push(62u8); exp.push(98u8); exp.push(97u8); exp.push(114u8); exp.push(60u8); exp.push(47u8); exp.push(98u8);
+    exp.push(62u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(10u8);
+    return __go_tabwriter_demo_check(8, 0, 1, 46u8, 1, src, exp);
+}
+
+fn __go_tabwriter_demo_case_26() -> i64 {
+    // case 26 7g (8, 0, 1, 46, flags 1)
+    let src = Vec::new();
+    src.push(103u8); src.push(41u8); src.push(32u8); src.push(102u8); src.push(38u8); src.push(108u8); src.push(116u8); src.push(59u8); src.push(111u8); src.push(9u8);
+    src.push(60u8); src.push(98u8); src.push(62u8); src.push(98u8); src.push(97u8); src.push(114u8); src.push(60u8); src.push(47u8); src.push(98u8); src.push(62u8);
+    src.push(9u8); src.push(32u8); src.push(110u8); src.push(111u8); src.push(110u8); src.push(45u8); src.push(116u8); src.push(101u8); src.push(114u8); src.push(109u8);
+    src.push(105u8); src.push(110u8); src.push(97u8); src.push(116u8); src.push(101u8); src.push(100u8); src.push(32u8); src.push(101u8); src.push(110u8); src.push(116u8);
+    src.push(105u8); src.push(116u8); src.push(121u8); src.push(32u8); src.push(38u8); src.push(97u8); src.push(109u8); src.push(112u8);
+    let exp = Vec::new();
+    exp.push(103u8); exp.push(41u8); exp.push(32u8); exp.push(102u8); exp.push(38u8); exp.push(108u8); exp.push(116u8); exp.push(59u8); exp.push(111u8); exp.push(46u8);
+    exp.push(46u8); exp.push(60u8); exp.push(98u8); exp.push(62u8); exp.push(98u8); exp.push(97u8); exp.push(114u8); exp.push(60u8); exp.push(47u8); exp.push(98u8);
+    exp.push(62u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(32u8); exp.push(110u8); exp.push(111u8); exp.push(110u8);
+    exp.push(45u8); exp.push(116u8); exp.push(101u8); exp.push(114u8); exp.push(109u8); exp.push(105u8); exp.push(110u8); exp.push(97u8); exp.push(116u8); exp.push(101u8);
+    exp.push(100u8); exp.push(32u8); exp.push(101u8); exp.push(110u8); exp.push(116u8); exp.push(105u8); exp.push(116u8); exp.push(121u8); exp.push(32u8); exp.push(38u8);
+    exp.push(97u8); exp.push(109u8); exp.push(112u8);
+    return __go_tabwriter_demo_check(8, 0, 1, 46u8, 1, src, exp);
+}
+
+fn __go_tabwriter_demo_case_27() -> i64 {
+    // case 27 7g debug (8, 0, 1, 46, flags 33)
+    let src = Vec::new();
+    src.push(103u8); src.push(41u8); src.push(32u8); src.push(102u8); src.push(38u8); src.push(108u8); src.push(116u8); src.push(59u8); src.push(111u8); src.push(9u8);
+    src.push(60u8); src.push(98u8); src.push(62u8); src.push(98u8); src.push(97u8); src.push(114u8); src.push(60u8); src.push(47u8); src.push(98u8); src.push(62u8);
+    src.push(9u8); src.push(32u8); src.push(110u8); src.push(111u8); src.push(110u8); src.push(45u8); src.push(116u8); src.push(101u8); src.push(114u8); src.push(109u8);
+    src.push(105u8); src.push(110u8); src.push(97u8); src.push(116u8); src.push(101u8); src.push(100u8); src.push(32u8); src.push(101u8); src.push(110u8); src.push(116u8);
+    src.push(105u8); src.push(116u8); src.push(121u8); src.push(32u8); src.push(38u8); src.push(97u8); src.push(109u8); src.push(112u8);
+    let exp = Vec::new();
+    exp.push(103u8); exp.push(41u8); exp.push(32u8); exp.push(102u8); exp.push(38u8); exp.push(108u8); exp.push(116u8); exp.push(59u8); exp.push(111u8); exp.push(46u8);
+    exp.push(46u8); exp.push(124u8); exp.push(60u8); exp.push(98u8); exp.push(62u8); exp.push(98u8); exp.push(97u8); exp.push(114u8); exp.push(60u8); exp.push(47u8);
+    exp.push(98u8); exp.push(62u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(124u8); exp.push(32u8); exp.push(110u8);
+    exp.push(111u8); exp.push(110u8); exp.push(45u8); exp.push(116u8); exp.push(101u8); exp.push(114u8); exp.push(109u8); exp.push(105u8); exp.push(110u8); exp.push(97u8);
+    exp.push(116u8); exp.push(101u8); exp.push(100u8); exp.push(32u8); exp.push(101u8); exp.push(110u8); exp.push(116u8); exp.push(105u8); exp.push(116u8); exp.push(121u8);
+    exp.push(32u8); exp.push(38u8); exp.push(97u8); exp.push(109u8); exp.push(112u8);
+    return __go_tabwriter_demo_check(8, 0, 1, 46u8, 33, src, exp);
+}
+
+fn __go_tabwriter_demo_case_28() -> i64 {
+    // case 28 8 (8, 0, 1, 42, flags 0)
+    let src = Vec::new();
+    src.push(72u8); src.push(101u8); src.push(108u8); src.push(108u8); src.push(111u8); src.push(44u8); src.push(32u8); src.push(119u8); src.push(111u8); src.push(114u8);
+    src.push(108u8); src.push(100u8); src.push(33u8); src.push(10u8);
+    let exp = Vec::new();
+    exp.push(72u8); exp.push(101u8); exp.push(108u8); exp.push(108u8); exp.push(111u8); exp.push(44u8); exp.push(32u8); exp.push(119u8); exp.push(111u8); exp.push(114u8);
+    exp.push(108u8); exp.push(100u8); exp.push(33u8); exp.push(10u8);
+    return __go_tabwriter_demo_check(8, 0, 1, 42u8, 0, src, exp);
+}
+
+fn __go_tabwriter_demo_case_29() -> i64 {
+    // case 29 9a (1, 0, 0, 46, flags 0)
+    let src = Vec::new();
+    src.push(49u8); src.push(9u8); src.push(50u8); src.push(9u8); src.push(51u8); src.push(9u8); src.push(52u8); src.push(10u8); src.push(49u8); src.push(49u8);
+    src.push(9u8); src.push(50u8); src.push(50u8); src.push(50u8); src.push(9u8); src.push(51u8); src.push(51u8); src.push(51u8); src.push(51u8); src.push(9u8);
+    src.push(52u8); src.push(52u8); src.push(52u8); src.push(52u8); src.push(52u8); src.push(10u8);
+    let exp = Vec::new();
+    exp.push(49u8); exp.push(46u8); exp.push(50u8); exp.push(46u8); exp.push(46u8); exp.push(51u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(52u8);
+    exp.push(10u8); exp.push(49u8); exp.push(49u8); exp.push(50u8); exp.push(50u8); exp.push(50u8); exp.push(51u8); exp.push(51u8); exp.push(51u8); exp.push(51u8);
+    exp.push(52u8); exp.push(52u8); exp.push(52u8); exp.push(52u8); exp.push(52u8); exp.push(10u8);
+    return __go_tabwriter_demo_check(1, 0, 0, 46u8, 0, src, exp);
+}
+
+fn __go_tabwriter_demo_case_30() -> i64 {
+    // case 30 9b (1, 0, 0, 46, flags 1)
+    let src = Vec::new();
+    src.push(49u8); src.push(9u8); src.push(50u8); src.push(60u8); src.push(33u8); src.push(45u8); src.push(45u8); src.push(45u8); src.push(12u8); src.push(45u8);
+    src.push(45u8); src.push(45u8); src.push(62u8); src.push(9u8); src.push(51u8); src.push(9u8); src.push(52u8); src.push(10u8); src.push(49u8); src.push(49u8);
+    src.push(9u8); src.push(50u8); src.push(50u8); src.push(50u8); src.push(9u8); src.push(51u8); src.push(51u8); src.push(51u8); src.push(51u8); src.push(9u8);
+    src.push(52u8); src.push(52u8); src.push(52u8); src.push(52u8); src.push(52u8); src.push(10u8);
+    let exp = Vec::new();
+    exp.push(49u8); exp.push(46u8); exp.push(50u8); exp.push(60u8); exp.push(33u8); exp.push(45u8); exp.push(45u8); exp.push(45u8); exp.push(12u8); exp.push(45u8);
+    exp.push(45u8); exp.push(45u8); exp.push(62u8); exp.push(46u8); exp.push(46u8); exp.push(51u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(52u8);
+    exp.push(10u8); exp.push(49u8); exp.push(49u8); exp.push(50u8); exp.push(50u8); exp.push(50u8); exp.push(51u8); exp.push(51u8); exp.push(51u8); exp.push(51u8);
+    exp.push(52u8); exp.push(52u8); exp.push(52u8); exp.push(52u8); exp.push(52u8); exp.push(10u8);
+    return __go_tabwriter_demo_check(1, 0, 0, 46u8, 1, src, exp);
+}
+
+fn __go_tabwriter_demo_case_31() -> i64 {
+    // case 31 9c (1, 0, 0, 46, flags 0)
+    let src = Vec::new();
+    src.push(49u8); src.push(9u8); src.push(50u8); src.push(9u8); src.push(51u8); src.push(9u8); src.push(52u8); src.push(12u8); src.push(49u8); src.push(49u8);
+    src.push(9u8); src.push(50u8); src.push(50u8); src.push(50u8); src.push(9u8); src.push(51u8); src.push(51u8); src.push(51u8); src.push(51u8); src.push(9u8);
+    src.push(52u8); src.push(52u8); src.push(52u8); src.push(52u8); src.push(52u8); src.push(10u8);
+    let exp = Vec::new();
+    exp.push(49u8); exp.push(50u8); exp.push(51u8); exp.push(52u8); exp.push(10u8); exp.push(49u8); exp.push(49u8); exp.push(50u8); exp.push(50u8); exp.push(50u8);
+    exp.push(51u8); exp.push(51u8); exp.push(51u8); exp.push(51u8); exp.push(52u8); exp.push(52u8); exp.push(52u8); exp.push(52u8); exp.push(52u8); exp.push(10u8);
+    return __go_tabwriter_demo_check(1, 0, 0, 46u8, 0, src, exp);
+}
+
+fn __go_tabwriter_demo_case_32() -> i64 {
+    // case 32 9c debug (1, 0, 0, 46, flags 32)
+    let src = Vec::new();
+    src.push(49u8); src.push(9u8); src.push(50u8); src.push(9u8); src.push(51u8); src.push(9u8); src.push(52u8); src.push(12u8); src.push(49u8); src.push(49u8);
+    src.push(9u8); src.push(50u8); src.push(50u8); src.push(50u8); src.push(9u8); src.push(51u8); src.push(51u8); src.push(51u8); src.push(51u8); src.push(9u8);
+    src.push(52u8); src.push(52u8); src.push(52u8); src.push(52u8); src.push(52u8); src.push(10u8);
+    let exp = Vec::new();
+    exp.push(49u8); exp.push(124u8); exp.push(50u8); exp.push(124u8); exp.push(51u8); exp.push(124u8); exp.push(52u8); exp.push(10u8); exp.push(45u8); exp.push(45u8);
+    exp.push(45u8); exp.push(10u8); exp.push(49u8); exp.push(49u8); exp.push(124u8); exp.push(50u8); exp.push(50u8); exp.push(50u8); exp.push(124u8); exp.push(51u8);
+    exp.push(51u8); exp.push(51u8); exp.push(51u8); exp.push(124u8); exp.push(52u8); exp.push(52u8); exp.push(52u8); exp.push(52u8); exp.push(52u8); exp.push(10u8);
+    return __go_tabwriter_demo_check(1, 0, 0, 46u8, 32, src, exp);
+}
+
+fn __go_tabwriter_demo_case_33() -> i64 {
+    // case 33 10a (5, 0, 0, 46, flags 0)
+    let src = Vec::new();
+    src.push(49u8); src.push(9u8); src.push(50u8); src.push(9u8); src.push(51u8); src.push(9u8); src.push(52u8); src.push(10u8);
+    let exp = Vec::new();
+    exp.push(49u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(50u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(46u8);
+    exp.push(51u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(52u8); exp.push(10u8);
+    return __go_tabwriter_demo_check(5, 0, 0, 46u8, 0, src, exp);
+}
+
+fn __go_tabwriter_demo_case_34() -> i64 {
+    // case 34 10b (5, 0, 0, 46, flags 0)
+    let src = Vec::new();
+    src.push(49u8); src.push(9u8); src.push(50u8); src.push(9u8); src.push(51u8); src.push(9u8); src.push(52u8); src.push(9u8); src.push(10u8);
+    let exp = Vec::new();
+    exp.push(49u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(50u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(46u8);
+    exp.push(51u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(52u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(46u8);
+    exp.push(10u8);
+    return __go_tabwriter_demo_check(5, 0, 0, 46u8, 0, src, exp);
+}
+
+fn __go_tabwriter_demo_case_35() -> i64 {
+    // case 35 11 (8, 0, 1, 46, flags 0)
+    let src = Vec::new();
+    src.push(230u8); src.push(156u8); src.push(172u8); src.push(9u8); src.push(98u8); src.push(9u8); src.push(99u8); src.push(10u8); src.push(97u8); src.push(97u8);
+    src.push(9u8); src.push(230u8); src.push(156u8); src.push(172u8); src.push(230u8); src.push(156u8); src.push(172u8); src.push(230u8); src.push(156u8); src.push(172u8);
+    src.push(9u8); src.push(99u8); src.push(99u8); src.push(99u8); src.push(99u8); src.push(9u8); src.push(100u8); src.push(100u8); src.push(100u8); src.push(100u8);
+    src.push(100u8); src.push(10u8); src.push(97u8); src.push(97u8); src.push(97u8); src.push(9u8); src.push(98u8); src.push(98u8); src.push(98u8); src.push(98u8);
+    src.push(10u8);
+    let exp = Vec::new();
+    exp.push(230u8); exp.push(156u8); exp.push(172u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(46u8);
+    exp.push(98u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(99u8); exp.push(10u8);
+    exp.push(97u8); exp.push(97u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(230u8); exp.push(156u8);
+    exp.push(172u8); exp.push(230u8); exp.push(156u8); exp.push(172u8); exp.push(230u8); exp.push(156u8); exp.push(172u8); exp.push(46u8); exp.push(46u8); exp.push(46u8);
+    exp.push(46u8); exp.push(46u8); exp.push(99u8); exp.push(99u8); exp.push(99u8); exp.push(99u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(46u8);
+    exp.push(100u8); exp.push(100u8); exp.push(100u8); exp.push(100u8); exp.push(100u8); exp.push(10u8); exp.push(97u8); exp.push(97u8); exp.push(97u8); exp.push(46u8);
+    exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(98u8); exp.push(98u8); exp.push(98u8); exp.push(98u8); exp.push(10u8);
+    return __go_tabwriter_demo_check(8, 0, 1, 46u8, 0, src, exp);
+}
+
+fn __go_tabwriter_demo_case_36() -> i64 {
+    // case 36 12a (8, 0, 1, 32, flags 4)
+    let src = Vec::new();
+    src.push(97u8); src.push(9u8); src.push(195u8); src.push(168u8); src.push(9u8); src.push(99u8); src.push(9u8); src.push(10u8); src.push(97u8); src.push(97u8);
+    src.push(9u8); src.push(195u8); src.push(168u8); src.push(195u8); src.push(168u8); src.push(195u8); src.push(168u8); src.push(9u8); src.push(99u8); src.push(99u8);
+    src.push(99u8); src.push(99u8); src.push(9u8); src.push(100u8); src.push(100u8); src.push(100u8); src.push(100u8); src.push(100u8); src.push(9u8); src.push(10u8);
+    src.push(97u8); src.push(97u8); src.push(97u8); src.push(9u8); src.push(195u8); src.push(168u8); src.push(195u8); src.push(168u8); src.push(195u8); src.push(168u8);
+    src.push(195u8); src.push(168u8); src.push(9u8); src.push(10u8);
+    let exp = Vec::new();
+    exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(97u8); exp.push(32u8); exp.push(32u8);
+    exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(195u8); exp.push(168u8); exp.push(32u8); exp.push(32u8); exp.push(32u8);
+    exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(99u8); exp.push(10u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(32u8);
+    exp.push(32u8); exp.push(32u8); exp.push(97u8); exp.push(97u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(195u8);
+    exp.push(168u8); exp.push(195u8); exp.push(168u8); exp.push(195u8); exp.push(168u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(99u8);
+    exp.push(99u8); exp.push(99u8); exp.push(99u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(100u8); exp.push(100u8); exp.push(100u8); exp.push(100u8);
+    exp.push(100u8); exp.push(10u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(97u8); exp.push(97u8); exp.push(97u8);
+    exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(195u8); exp.push(168u8); exp.push(195u8); exp.push(168u8); exp.push(195u8); exp.push(168u8);
+    exp.push(195u8); exp.push(168u8); exp.push(10u8);
+    return __go_tabwriter_demo_check(8, 0, 1, 32u8, 4, src, exp);
+}
+
+fn __go_tabwriter_demo_case_37() -> i64 {
+    // case 37 12b (2, 0, 0, 32, flags 0)
+    let src = Vec::new();
+    src.push(97u8); src.push(9u8); src.push(98u8); src.push(9u8); src.push(99u8); src.push(10u8); src.push(97u8); src.push(97u8); src.push(9u8); src.push(98u8);
+    src.push(98u8); src.push(98u8); src.push(9u8); src.push(99u8); src.push(99u8); src.push(99u8); src.push(99u8); src.push(10u8); src.push(97u8); src.push(97u8);
+    src.push(97u8); src.push(9u8); src.push(98u8); src.push(98u8); src.push(98u8); src.push(98u8); src.push(10u8);
+    let exp = Vec::new();
+    exp.push(97u8); exp.push(32u8); exp.push(32u8); exp.push(98u8); exp.push(32u8); exp.push(32u8); exp.push(99u8); exp.push(10u8); exp.push(97u8); exp.push(97u8);
+    exp.push(32u8); exp.push(98u8); exp.push(98u8); exp.push(98u8); exp.push(99u8); exp.push(99u8); exp.push(99u8); exp.push(99u8); exp.push(10u8); exp.push(97u8);
+    exp.push(97u8); exp.push(97u8); exp.push(98u8); exp.push(98u8); exp.push(98u8); exp.push(98u8); exp.push(10u8);
+    return __go_tabwriter_demo_check(2, 0, 0, 32u8, 0, src, exp);
+}
+
+fn __go_tabwriter_demo_case_38() -> i64 {
+    // case 38 12c (8, 0, 1, 95, flags 0)
+    let src = Vec::new();
+    src.push(97u8); src.push(9u8); src.push(98u8); src.push(9u8); src.push(99u8); src.push(10u8); src.push(97u8); src.push(97u8); src.push(9u8); src.push(98u8);
+    src.push(98u8); src.push(98u8); src.push(9u8); src.push(99u8); src.push(99u8); src.push(99u8); src.push(99u8); src.push(10u8); src.push(97u8); src.push(97u8);
+    src.push(97u8); src.push(9u8); src.push(98u8); src.push(98u8); src.push(98u8); src.push(98u8); src.push(10u8);
+    let exp = Vec::new();
+    exp.push(97u8); exp.push(95u8); exp.push(95u8); exp.push(95u8); exp.push(95u8); exp.push(95u8); exp.push(95u8); exp.push(95u8); exp.push(98u8); exp.push(95u8);
+    exp.push(95u8); exp.push(95u8); exp.push(95u8); exp.push(95u8); exp.push(95u8); exp.push(95u8); exp.push(99u8); exp.push(10u8); exp.push(97u8); exp.push(97u8);
+    exp.push(95u8); exp.push(95u8); exp.push(95u8); exp.push(95u8); exp.push(95u8); exp.push(95u8); exp.push(98u8); exp.push(98u8); exp.push(98u8); exp.push(95u8);
+    exp.push(95u8); exp.push(95u8); exp.push(95u8); exp.push(95u8); exp.push(99u8); exp.push(99u8); exp.push(99u8); exp.push(99u8); exp.push(10u8); exp.push(97u8);
+    exp.push(97u8); exp.push(97u8); exp.push(95u8); exp.push(95u8); exp.push(95u8); exp.push(95u8); exp.push(95u8); exp.push(98u8); exp.push(98u8); exp.push(98u8);
+    exp.push(98u8); exp.push(10u8);
+    return __go_tabwriter_demo_check(8, 0, 1, 95u8, 0, src, exp);
+}
+
+fn __go_tabwriter_demo_case_39() -> i64 {
+    // case 39 13a (4, 0, 1, 45, flags 0)
+    let src = Vec::new();
+    src.push(52u8); src.push(52u8); src.push(52u8); src.push(52u8); src.push(9u8); src.push(230u8); src.push(151u8); src.push(165u8); src.push(230u8); src.push(156u8);
+    src.push(172u8); src.push(232u8); src.push(170u8); src.push(158u8); src.push(9u8); src.push(50u8); src.push(50u8); src.push(9u8); src.push(49u8); src.push(9u8);
+    src.push(51u8); src.push(51u8); src.push(51u8); src.push(10u8); src.push(57u8); src.push(57u8); src.push(57u8); src.push(57u8); src.push(57u8); src.push(57u8);
+    src.push(57u8); src.push(57u8); src.push(57u8); src.push(9u8); src.push(50u8); src.push(50u8); src.push(10u8); src.push(55u8); src.push(9u8); src.push(50u8);
+    src.push(50u8); src.push(10u8); src.push(9u8); src.push(9u8); src.push(9u8); src.push(56u8); src.push(56u8); src.push(56u8); src.push(56u8); src.push(56u8);
+    src.push(56u8); src.push(56u8); src.push(56u8); src.push(10u8); src.push(10u8); src.push(54u8); src.push(54u8); src.push(54u8); src.push(54u8); src.push(54u8);
+    src.push(54u8); src.push(9u8); src.push(54u8); src.push(54u8); src.push(54u8); src.push(54u8); src.push(54u8); src.push(54u8); src.push(9u8); src.push(54u8);
+    src.push(54u8); src.push(54u8); src.push(54u8); src.push(54u8); src.push(54u8); src.push(9u8); src.push(52u8); src.push(52u8); src.push(52u8); src.push(52u8);
+    src.push(10u8); src.push(49u8); src.push(9u8); src.push(49u8); src.push(9u8); src.push(57u8); src.push(57u8); src.push(57u8); src.push(57u8); src.push(57u8);
+    src.push(57u8); src.push(57u8); src.push(57u8); src.push(57u8); src.push(9u8); src.push(48u8); src.push(48u8); src.push(48u8); src.push(48u8); src.push(48u8);
+    src.push(48u8); src.push(48u8); src.push(48u8); src.push(48u8); src.push(48u8); src.push(10u8);
+    let exp = Vec::new();
+    exp.push(52u8); exp.push(52u8); exp.push(52u8); exp.push(52u8); exp.push(45u8); exp.push(45u8); exp.push(45u8); exp.push(45u8); exp.push(45u8); exp.push(45u8);
+    exp.push(230u8); exp.push(151u8); exp.push(165u8); exp.push(230u8); exp.push(156u8); exp.push(172u8); exp.push(232u8); exp.push(170u8); exp.push(158u8); exp.push(45u8);
+    exp.push(50u8); exp.push(50u8); exp.push(45u8); exp.push(45u8); exp.push(49u8); exp.push(45u8); exp.push(45u8); exp.push(45u8); exp.push(51u8); exp.push(51u8);
+    exp.push(51u8); exp.push(10u8); exp.push(57u8); exp.push(57u8); exp.push(57u8); exp.push(57u8); exp.push(57u8); exp.push(57u8); exp.push(57u8); exp.push(57u8);
+    exp.push(57u8); exp.push(45u8); exp.push(50u8); exp.push(50u8); exp.push(10u8); exp.push(55u8); exp.push(45u8); exp.push(45u8); exp.push(45u8); exp.push(45u8);
+    exp.push(45u8); exp.push(45u8); exp.push(45u8); exp.push(45u8); exp.push(45u8); exp.push(50u8); exp.push(50u8); exp.push(10u8); exp.push(45u8); exp.push(45u8);
+    exp.push(45u8); exp.push(45u8); exp.push(45u8); exp.push(45u8); exp.push(45u8); exp.push(45u8); exp.push(45u8); exp.push(45u8); exp.push(45u8); exp.push(45u8);
+    exp.push(45u8); exp.push(45u8); exp.push(45u8); exp.push(45u8); exp.push(45u8); exp.push(45u8); exp.push(56u8); exp.push(56u8); exp.push(56u8); exp.push(56u8);
+    exp.push(56u8); exp.push(56u8); exp.push(56u8); exp.push(56u8); exp.push(10u8); exp.push(10u8); exp.push(54u8); exp.push(54u8); exp.push(54u8); exp.push(54u8);
+    exp.push(54u8); exp.push(54u8); exp.push(45u8); exp.push(54u8); exp.push(54u8); exp.push(54u8); exp.push(54u8); exp.push(54u8); exp.push(54u8); exp.push(45u8);
+    exp.push(54u8); exp.push(54u8); exp.push(54u8); exp.push(54u8); exp.push(54u8); exp.push(54u8); exp.push(45u8); exp.push(45u8); exp.push(45u8); exp.push(45u8);
+    exp.push(52u8); exp.push(52u8); exp.push(52u8); exp.push(52u8); exp.push(10u8); exp.push(49u8); exp.push(45u8); exp.push(45u8); exp.push(45u8); exp.push(45u8);
+    exp.push(45u8); exp.push(45u8); exp.push(49u8); exp.push(45u8); exp.push(45u8); exp.push(45u8); exp.push(45u8); exp.push(45u8); exp.push(45u8); exp.push(57u8);
+    exp.push(57u8); exp.push(57u8); exp.push(57u8); exp.push(57u8); exp.push(57u8); exp.push(57u8); exp.push(57u8); exp.push(57u8); exp.push(45u8); exp.push(48u8);
+    exp.push(48u8); exp.push(48u8); exp.push(48u8); exp.push(48u8); exp.push(48u8); exp.push(48u8); exp.push(48u8); exp.push(48u8); exp.push(48u8); exp.push(10u8);
+    return __go_tabwriter_demo_check(4, 0, 1, 45u8, 0, src, exp);
+}
+
+fn __go_tabwriter_demo_case_40() -> i64 {
+    // case 40 13b (4, 0, 3, 46, flags 0)
+    let src = Vec::new();
+    src.push(52u8); src.push(52u8); src.push(52u8); src.push(52u8); src.push(9u8); src.push(51u8); src.push(51u8); src.push(51u8); src.push(9u8); src.push(50u8);
+    src.push(50u8); src.push(9u8); src.push(49u8); src.push(9u8); src.push(51u8); src.push(51u8); src.push(51u8); src.push(10u8); src.push(57u8); src.push(57u8);
+    src.push(57u8); src.push(57u8); src.push(57u8); src.push(57u8); src.push(57u8); src.push(57u8); src.push(57u8); src.push(9u8); src.push(50u8); src.push(50u8);
+    src.push(10u8); src.push(55u8); src.push(9u8); src.push(50u8); src.push(50u8); src.push(10u8); src.push(9u8); src.push(9u8); src.push(9u8); src.push(56u8);
+    src.push(56u8); src.push(56u8); src.push(56u8); src.push(56u8); src.push(56u8); src.push(56u8); src.push(56u8); src.push(10u8); src.push(10u8); src.push(54u8);
+    src.push(54u8); src.push(54u8); src.push(54u8); src.push(54u8); src.push(54u8); src.push(9u8); src.push(54u8); src.push(54u8); src.push(54u8); src.push(54u8);
+    src.push(54u8); src.push(54u8); src.push(9u8); src.push(54u8); src.push(54u8); src.push(54u8); src.push(54u8); src.push(54u8); src.push(54u8); src.push(9u8);
+    src.push(52u8); src.push(52u8); src.push(52u8); src.push(52u8); src.push(10u8); src.push(49u8); src.push(9u8); src.push(49u8); src.push(9u8); src.push(57u8);
+    src.push(57u8); src.push(57u8); src.push(57u8); src.push(57u8); src.push(57u8); src.push(57u8); src.push(57u8); src.push(57u8); src.push(9u8); src.push(48u8);
+    src.push(48u8); src.push(48u8); src.push(48u8); src.push(48u8); src.push(48u8); src.push(48u8); src.push(48u8); src.push(48u8); src.push(48u8); src.push(10u8);
+    let exp = Vec::new();
+    exp.push(52u8); exp.push(52u8); exp.push(52u8); exp.push(52u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(46u8);
+    exp.push(46u8); exp.push(46u8); exp.push(51u8); exp.push(51u8); exp.push(51u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(50u8); exp.push(50u8);
+    exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(49u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(51u8); exp.push(51u8); exp.push(51u8);
+    exp.push(10u8); exp.push(57u8); exp.push(57u8); exp.push(57u8); exp.push(57u8); exp.push(57u8); exp.push(57u8); exp.push(57u8); exp.push(57u8); exp.push(57u8);
+    exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(50u8); exp.push(50u8); exp.push(10u8); exp.push(55u8); exp.push(46u8); exp.push(46u8); exp.push(46u8);
+    exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(50u8); exp.push(50u8);
+    exp.push(10u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(46u8);
+    exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(46u8);
+    exp.push(46u8); exp.push(56u8); exp.push(56u8); exp.push(56u8); exp.push(56u8); exp.push(56u8); exp.push(56u8); exp.push(56u8); exp.push(56u8); exp.push(10u8);
+    exp.push(10u8); exp.push(54u8); exp.push(54u8); exp.push(54u8); exp.push(54u8); exp.push(54u8); exp.push(54u8); exp.push(46u8); exp.push(46u8); exp.push(46u8);
+    exp.push(54u8); exp.push(54u8); exp.push(54u8); exp.push(54u8); exp.push(54u8); exp.push(54u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(54u8);
+    exp.push(54u8); exp.push(54u8); exp.push(54u8); exp.push(54u8); exp.push(54u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(46u8);
+    exp.push(46u8); exp.push(52u8); exp.push(52u8); exp.push(52u8); exp.push(52u8); exp.push(10u8); exp.push(49u8); exp.push(46u8); exp.push(46u8); exp.push(46u8);
+    exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(49u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(46u8);
+    exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(57u8); exp.push(57u8); exp.push(57u8); exp.push(57u8); exp.push(57u8); exp.push(57u8);
+    exp.push(57u8); exp.push(57u8); exp.push(57u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(48u8); exp.push(48u8); exp.push(48u8); exp.push(48u8);
+    exp.push(48u8); exp.push(48u8); exp.push(48u8); exp.push(48u8); exp.push(48u8); exp.push(48u8); exp.push(10u8);
+    return __go_tabwriter_demo_check(4, 0, 3, 46u8, 0, src, exp);
+}
+
+fn __go_tabwriter_demo_case_41() -> i64 {
+    // case 41 13c (8, 8, 1, 9, flags 1)
+    let src = Vec::new();
+    src.push(52u8); src.push(52u8); src.push(52u8); src.push(52u8); src.push(9u8); src.push(51u8); src.push(51u8); src.push(51u8); src.push(9u8); src.push(50u8);
+    src.push(50u8); src.push(9u8); src.push(49u8); src.push(9u8); src.push(51u8); src.push(51u8); src.push(51u8); src.push(10u8); src.push(57u8); src.push(57u8);
+    src.push(57u8); src.push(57u8); src.push(57u8); src.push(57u8); src.push(57u8); src.push(57u8); src.push(57u8); src.push(9u8); src.push(50u8); src.push(50u8);
+    src.push(10u8); src.push(55u8); src.push(9u8); src.push(50u8); src.push(50u8); src.push(10u8); src.push(9u8); src.push(9u8); src.push(9u8); src.push(56u8);
+    src.push(56u8); src.push(56u8); src.push(56u8); src.push(56u8); src.push(56u8); src.push(56u8); src.push(56u8); src.push(10u8); src.push(10u8); src.push(54u8);
+    src.push(54u8); src.push(54u8); src.push(54u8); src.push(54u8); src.push(54u8); src.push(9u8); src.push(54u8); src.push(54u8); src.push(54u8); src.push(54u8);
+    src.push(54u8); src.push(54u8); src.push(9u8); src.push(54u8); src.push(54u8); src.push(54u8); src.push(54u8); src.push(54u8); src.push(54u8); src.push(9u8);
+    src.push(52u8); src.push(52u8); src.push(52u8); src.push(52u8); src.push(10u8); src.push(49u8); src.push(9u8); src.push(49u8); src.push(9u8); src.push(60u8);
+    src.push(102u8); src.push(111u8); src.push(110u8); src.push(116u8); src.push(32u8); src.push(99u8); src.push(111u8); src.push(108u8); src.push(111u8); src.push(114u8);
+    src.push(61u8); src.push(114u8); src.push(101u8); src.push(100u8); src.push(32u8); src.push(97u8); src.push(116u8); src.push(116u8); src.push(114u8); src.push(61u8);
+    src.push(230u8); src.push(151u8); src.push(165u8); src.push(230u8); src.push(156u8); src.push(172u8); src.push(232u8); src.push(170u8); src.push(158u8); src.push(62u8);
+    src.push(57u8); src.push(57u8); src.push(57u8); src.push(57u8); src.push(57u8); src.push(57u8); src.push(57u8); src.push(57u8); src.push(57u8); src.push(60u8);
+    src.push(47u8); src.push(102u8); src.push(111u8); src.push(110u8); src.push(116u8); src.push(62u8); src.push(9u8); src.push(48u8); src.push(48u8); src.push(48u8);
+    src.push(48u8); src.push(48u8); src.push(48u8); src.push(48u8); src.push(48u8); src.push(48u8); src.push(48u8); src.push(10u8);
+    let exp = Vec::new();
+    exp.push(52u8); exp.push(52u8); exp.push(52u8); exp.push(52u8); exp.push(9u8); exp.push(9u8); exp.push(51u8); exp.push(51u8); exp.push(51u8); exp.push(9u8);
+    exp.push(50u8); exp.push(50u8); exp.push(9u8); exp.push(49u8); exp.push(9u8); exp.push(51u8); exp.push(51u8); exp.push(51u8); exp.push(10u8); exp.push(57u8);
+    exp.push(57u8); exp.push(57u8); exp.push(57u8); exp.push(57u8); exp.push(57u8); exp.push(57u8); exp.push(57u8); exp.push(57u8); exp.push(9u8); exp.push(50u8);
+    exp.push(50u8); exp.push(10u8); exp.push(55u8); exp.push(9u8); exp.push(9u8); exp.push(50u8); exp.push(50u8); exp.push(10u8); exp.push(9u8); exp.push(9u8);
+    exp.push(9u8); exp.push(9u8); exp.push(56u8); exp.push(56u8); exp.push(56u8); exp.push(56u8); exp.push(56u8); exp.push(56u8); exp.push(56u8); exp.push(56u8);
+    exp.push(10u8); exp.push(10u8); exp.push(54u8); exp.push(54u8); exp.push(54u8); exp.push(54u8); exp.push(54u8); exp.push(54u8); exp.push(9u8); exp.push(54u8);
+    exp.push(54u8); exp.push(54u8); exp.push(54u8); exp.push(54u8); exp.push(54u8); exp.push(9u8); exp.push(54u8); exp.push(54u8); exp.push(54u8); exp.push(54u8);
+    exp.push(54u8); exp.push(54u8); exp.push(9u8); exp.push(9u8); exp.push(52u8); exp.push(52u8); exp.push(52u8); exp.push(52u8); exp.push(10u8); exp.push(49u8);
+    exp.push(9u8); exp.push(49u8); exp.push(9u8); exp.push(60u8); exp.push(102u8); exp.push(111u8); exp.push(110u8); exp.push(116u8); exp.push(32u8); exp.push(99u8);
+    exp.push(111u8); exp.push(108u8); exp.push(111u8); exp.push(114u8); exp.push(61u8); exp.push(114u8); exp.push(101u8); exp.push(100u8); exp.push(32u8); exp.push(97u8);
+    exp.push(116u8); exp.push(116u8); exp.push(114u8); exp.push(61u8); exp.push(230u8); exp.push(151u8); exp.push(165u8); exp.push(230u8); exp.push(156u8); exp.push(172u8);
+    exp.push(232u8); exp.push(170u8); exp.push(158u8); exp.push(62u8); exp.push(57u8); exp.push(57u8); exp.push(57u8); exp.push(57u8); exp.push(57u8); exp.push(57u8);
+    exp.push(57u8); exp.push(57u8); exp.push(57u8); exp.push(60u8); exp.push(47u8); exp.push(102u8); exp.push(111u8); exp.push(110u8); exp.push(116u8); exp.push(62u8);
+    exp.push(9u8); exp.push(48u8); exp.push(48u8); exp.push(48u8); exp.push(48u8); exp.push(48u8); exp.push(48u8); exp.push(48u8); exp.push(48u8); exp.push(48u8);
+    exp.push(48u8); exp.push(10u8);
+    return __go_tabwriter_demo_check(8, 8, 1, 9u8, 1, src, exp);
+}
+
+fn __go_tabwriter_demo_case_42() -> i64 {
+    // case 42 14 (1, 0, 2, 32, flags 4)
+    let src = Vec::new();
+    src.push(46u8); src.push(48u8); src.push(9u8); src.push(46u8); src.push(51u8); src.push(9u8); src.push(50u8); src.push(46u8); src.push(52u8); src.push(9u8);
+    src.push(45u8); src.push(53u8); src.push(46u8); src.push(49u8); src.push(9u8); src.push(10u8); src.push(50u8); src.push(51u8); src.push(46u8); src.push(48u8);
+    src.push(9u8); src.push(49u8); src.push(50u8); src.push(51u8); src.push(52u8); src.push(53u8); src.push(54u8); src.push(55u8); src.push(56u8); src.push(46u8);
+    src.push(57u8); src.push(9u8); src.push(50u8); src.push(46u8); src.push(52u8); src.push(9u8); src.push(45u8); src.push(57u8); src.push(56u8); src.push(57u8);
+    src.push(46u8); src.push(52u8); src.push(9u8); src.push(10u8); src.push(53u8); src.push(46u8); src.push(49u8); src.push(9u8); src.push(49u8); src.push(50u8);
+    src.push(46u8); src.push(48u8); src.push(9u8); src.push(50u8); src.push(46u8); src.push(52u8); src.push(9u8); src.push(45u8); src.push(55u8); src.push(46u8);
+    src.push(48u8); src.push(9u8); src.push(10u8); src.push(46u8); src.push(48u8); src.push(9u8); src.push(48u8); src.push(46u8); src.push(48u8); src.push(9u8);
+    src.push(51u8); src.push(51u8); src.push(50u8); src.push(46u8); src.push(48u8); src.push(9u8); src.push(56u8); src.push(57u8); src.push(48u8); src.push(56u8);
+    src.push(46u8); src.push(48u8); src.push(9u8); src.push(10u8); src.push(46u8); src.push(48u8); src.push(9u8); src.push(45u8); src.push(46u8); src.push(51u8);
+    src.push(9u8); src.push(52u8); src.push(53u8); src.push(54u8); src.push(46u8); src.push(52u8); src.push(9u8); src.push(50u8); src.push(50u8); src.push(46u8);
+    src.push(49u8); src.push(9u8); src.push(10u8); src.push(46u8); src.push(48u8); src.push(9u8); src.push(49u8); src.push(46u8); src.push(50u8); src.push(9u8);
+    src.push(52u8); src.push(52u8); src.push(46u8); src.push(52u8); src.push(9u8); src.push(45u8); src.push(49u8); src.push(51u8); src.push(46u8); src.push(51u8);
+    src.push(9u8); src.push(9u8);
+    let exp = Vec::new();
+    exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(46u8); exp.push(48u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(32u8);
+    exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(46u8); exp.push(51u8); exp.push(32u8); exp.push(32u8);
+    exp.push(32u8); exp.push(32u8); exp.push(50u8); exp.push(46u8); exp.push(52u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(45u8);
+    exp.push(53u8); exp.push(46u8); exp.push(49u8); exp.push(10u8); exp.push(32u8); exp.push(32u8); exp.push(50u8); exp.push(51u8); exp.push(46u8); exp.push(48u8);
+    exp.push(32u8); exp.push(32u8); exp.push(49u8); exp.push(50u8); exp.push(51u8); exp.push(52u8); exp.push(53u8); exp.push(54u8); exp.push(55u8); exp.push(56u8);
+    exp.push(46u8); exp.push(57u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(50u8); exp.push(46u8); exp.push(52u8); exp.push(32u8);
+    exp.push(32u8); exp.push(45u8); exp.push(57u8); exp.push(56u8); exp.push(57u8); exp.push(46u8); exp.push(52u8); exp.push(10u8); exp.push(32u8); exp.push(32u8);
+    exp.push(32u8); exp.push(53u8); exp.push(46u8); exp.push(49u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(32u8);
+    exp.push(32u8); exp.push(32u8); exp.push(49u8); exp.push(50u8); exp.push(46u8); exp.push(48u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(32u8);
+    exp.push(50u8); exp.push(46u8); exp.push(52u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(45u8); exp.push(55u8); exp.push(46u8);
+    exp.push(48u8); exp.push(10u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(46u8); exp.push(48u8); exp.push(32u8); exp.push(32u8);
+    exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(48u8); exp.push(46u8); exp.push(48u8);
+    exp.push(32u8); exp.push(32u8); exp.push(51u8); exp.push(51u8); exp.push(50u8); exp.push(46u8); exp.push(48u8); exp.push(32u8); exp.push(32u8); exp.push(56u8);
+    exp.push(57u8); exp.push(48u8); exp.push(56u8); exp.push(46u8); exp.push(48u8); exp.push(10u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(32u8);
+    exp.push(46u8); exp.push(48u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(32u8);
+    exp.push(32u8); exp.push(45u8); exp.push(46u8); exp.push(51u8); exp.push(32u8); exp.push(32u8); exp.push(52u8); exp.push(53u8); exp.push(54u8); exp.push(46u8);
+    exp.push(52u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(50u8); exp.push(50u8); exp.push(46u8); exp.push(49u8); exp.push(10u8);
+    exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(46u8); exp.push(48u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(32u8);
+    exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(49u8); exp.push(46u8); exp.push(50u8); exp.push(32u8); exp.push(32u8);
+    exp.push(32u8); exp.push(52u8); exp.push(52u8); exp.push(46u8); exp.push(52u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(45u8); exp.push(49u8);
+    exp.push(51u8); exp.push(46u8); exp.push(51u8);
+    return __go_tabwriter_demo_check(1, 0, 2, 32u8, 4, src, exp);
+}
+
+fn __go_tabwriter_demo_case_43() -> i64 {
+    // case 43 14 debug (1, 0, 2, 32, flags 36)
+    let src = Vec::new();
+    src.push(46u8); src.push(48u8); src.push(9u8); src.push(46u8); src.push(51u8); src.push(9u8); src.push(50u8); src.push(46u8); src.push(52u8); src.push(9u8);
+    src.push(45u8); src.push(53u8); src.push(46u8); src.push(49u8); src.push(9u8); src.push(10u8); src.push(50u8); src.push(51u8); src.push(46u8); src.push(48u8);
+    src.push(9u8); src.push(49u8); src.push(50u8); src.push(51u8); src.push(52u8); src.push(53u8); src.push(54u8); src.push(55u8); src.push(56u8); src.push(46u8);
+    src.push(57u8); src.push(9u8); src.push(50u8); src.push(46u8); src.push(52u8); src.push(9u8); src.push(45u8); src.push(57u8); src.push(56u8); src.push(57u8);
+    src.push(46u8); src.push(52u8); src.push(9u8); src.push(10u8); src.push(53u8); src.push(46u8); src.push(49u8); src.push(9u8); src.push(49u8); src.push(50u8);
+    src.push(46u8); src.push(48u8); src.push(9u8); src.push(50u8); src.push(46u8); src.push(52u8); src.push(9u8); src.push(45u8); src.push(55u8); src.push(46u8);
+    src.push(48u8); src.push(9u8); src.push(10u8); src.push(46u8); src.push(48u8); src.push(9u8); src.push(48u8); src.push(46u8); src.push(48u8); src.push(9u8);
+    src.push(51u8); src.push(51u8); src.push(50u8); src.push(46u8); src.push(48u8); src.push(9u8); src.push(56u8); src.push(57u8); src.push(48u8); src.push(56u8);
+    src.push(46u8); src.push(48u8); src.push(9u8); src.push(10u8); src.push(46u8); src.push(48u8); src.push(9u8); src.push(45u8); src.push(46u8); src.push(51u8);
+    src.push(9u8); src.push(52u8); src.push(53u8); src.push(54u8); src.push(46u8); src.push(52u8); src.push(9u8); src.push(50u8); src.push(50u8); src.push(46u8);
+    src.push(49u8); src.push(9u8); src.push(10u8); src.push(46u8); src.push(48u8); src.push(9u8); src.push(49u8); src.push(46u8); src.push(50u8); src.push(9u8);
+    src.push(52u8); src.push(52u8); src.push(46u8); src.push(52u8); src.push(9u8); src.push(45u8); src.push(49u8); src.push(51u8); src.push(46u8); src.push(51u8);
+    src.push(9u8); src.push(9u8);
+    let exp = Vec::new();
+    exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(46u8); exp.push(48u8); exp.push(124u8); exp.push(32u8); exp.push(32u8); exp.push(32u8);
+    exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(46u8); exp.push(51u8); exp.push(124u8);
+    exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(50u8); exp.push(46u8); exp.push(52u8); exp.push(124u8); exp.push(32u8); exp.push(32u8);
+    exp.push(32u8); exp.push(32u8); exp.push(45u8); exp.push(53u8); exp.push(46u8); exp.push(49u8); exp.push(124u8); exp.push(10u8); exp.push(32u8); exp.push(32u8);
+    exp.push(50u8); exp.push(51u8); exp.push(46u8); exp.push(48u8); exp.push(124u8); exp.push(32u8); exp.push(32u8); exp.push(49u8); exp.push(50u8); exp.push(51u8);
+    exp.push(52u8); exp.push(53u8); exp.push(54u8); exp.push(55u8); exp.push(56u8); exp.push(46u8); exp.push(57u8); exp.push(124u8); exp.push(32u8); exp.push(32u8);
+    exp.push(32u8); exp.push(32u8); exp.push(50u8); exp.push(46u8); exp.push(52u8); exp.push(124u8); exp.push(32u8); exp.push(32u8); exp.push(45u8); exp.push(57u8);
+    exp.push(56u8); exp.push(57u8); exp.push(46u8); exp.push(52u8); exp.push(124u8); exp.push(10u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(53u8);
+    exp.push(46u8); exp.push(49u8); exp.push(124u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(32u8);
+    exp.push(32u8); exp.push(49u8); exp.push(50u8); exp.push(46u8); exp.push(48u8); exp.push(124u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(32u8);
+    exp.push(50u8); exp.push(46u8); exp.push(52u8); exp.push(124u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(45u8); exp.push(55u8);
+    exp.push(46u8); exp.push(48u8); exp.push(124u8); exp.push(10u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(46u8); exp.push(48u8);
+    exp.push(124u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(32u8);
+    exp.push(48u8); exp.push(46u8); exp.push(48u8); exp.push(124u8); exp.push(32u8); exp.push(32u8); exp.push(51u8); exp.push(51u8); exp.push(50u8); exp.push(46u8);
+    exp.push(48u8); exp.push(124u8); exp.push(32u8); exp.push(32u8); exp.push(56u8); exp.push(57u8); exp.push(48u8); exp.push(56u8); exp.push(46u8); exp.push(48u8);
+    exp.push(124u8); exp.push(10u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(46u8); exp.push(48u8); exp.push(124u8); exp.push(32u8);
+    exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(45u8); exp.push(46u8);
+    exp.push(51u8); exp.push(124u8); exp.push(32u8); exp.push(32u8); exp.push(52u8); exp.push(53u8); exp.push(54u8); exp.push(46u8); exp.push(52u8); exp.push(124u8);
+    exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(50u8); exp.push(50u8); exp.push(46u8); exp.push(49u8); exp.push(124u8); exp.push(10u8);
+    exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(46u8); exp.push(48u8); exp.push(124u8); exp.push(32u8); exp.push(32u8); exp.push(32u8);
+    exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(49u8); exp.push(46u8); exp.push(50u8); exp.push(124u8);
+    exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(52u8); exp.push(52u8); exp.push(46u8); exp.push(52u8); exp.push(124u8); exp.push(32u8); exp.push(32u8);
+    exp.push(32u8); exp.push(45u8); exp.push(49u8); exp.push(51u8); exp.push(46u8); exp.push(51u8); exp.push(124u8);
+    return __go_tabwriter_demo_check(1, 0, 2, 32u8, 36, src, exp);
+}
+
+fn __go_tabwriter_demo_case_44() -> i64 {
+    // case 44 15a (4, 0, 0, 46, flags 0)
+    let src = Vec::new();
+    src.push(97u8); src.push(9u8); src.push(9u8); src.push(98u8);
+    let exp = Vec::new();
+    exp.push(97u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(98u8);
+    return __go_tabwriter_demo_check(4, 0, 0, 46u8, 0, src, exp);
+}
+
+fn __go_tabwriter_demo_case_45() -> i64 {
+    // case 45 15b (4, 0, 0, 46, flags 8)
+    let src = Vec::new();
+    src.push(97u8); src.push(9u8); src.push(9u8); src.push(98u8);
+    let exp = Vec::new();
+    exp.push(97u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(98u8);
+    return __go_tabwriter_demo_check(4, 0, 0, 46u8, 8, src, exp);
+}
+
+fn __go_tabwriter_demo_case_46() -> i64 {
+    // case 46 15c (4, 0, 0, 46, flags 8)
+    let src = Vec::new();
+    src.push(97u8); src.push(11u8); src.push(11u8); src.push(98u8);
+    let exp = Vec::new();
+    exp.push(97u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(98u8);
+    return __go_tabwriter_demo_check(4, 0, 0, 46u8, 8, src, exp);
+}
+
+fn __go_tabwriter_demo_case_47() -> i64 {
+    // case 47 15d (4, 0, 0, 46, flags 12)
+    let src = Vec::new();
+    src.push(97u8); src.push(11u8); src.push(11u8); src.push(98u8);
+    let exp = Vec::new();
+    exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(97u8); exp.push(98u8);
+    return __go_tabwriter_demo_check(4, 0, 0, 46u8, 12, src, exp);
+}
+
+fn __go_tabwriter_demo_case_48() -> i64 {
+    // case 48 16a (100, 100, 0, 9, flags 0)
+    let src = Vec::new();
+    src.push(97u8); src.push(9u8); src.push(98u8); src.push(9u8); src.push(9u8); src.push(100u8); src.push(10u8); src.push(97u8); src.push(9u8); src.push(98u8);
+    src.push(9u8); src.push(9u8); src.push(100u8); src.push(9u8); src.push(101u8); src.push(10u8); src.push(97u8); src.push(10u8); src.push(97u8); src.push(9u8);
+    src.push(98u8); src.push(9u8); src.push(99u8); src.push(9u8); src.push(100u8); src.push(10u8); src.push(97u8); src.push(9u8); src.push(98u8); src.push(9u8);
+    src.push(99u8); src.push(9u8); src.push(100u8); src.push(9u8); src.push(101u8); src.push(10u8);
+    let exp = Vec::new();
+    exp.push(97u8); exp.push(9u8); exp.push(98u8); exp.push(9u8); exp.push(9u8); exp.push(100u8); exp.push(10u8); exp.push(97u8); exp.push(9u8); exp.push(98u8);
+    exp.push(9u8); exp.push(9u8); exp.push(100u8); exp.push(9u8); exp.push(101u8); exp.push(10u8); exp.push(97u8); exp.push(10u8); exp.push(97u8); exp.push(9u8);
+    exp.push(98u8); exp.push(9u8); exp.push(99u8); exp.push(9u8); exp.push(100u8); exp.push(10u8); exp.push(97u8); exp.push(9u8); exp.push(98u8); exp.push(9u8);
+    exp.push(99u8); exp.push(9u8); exp.push(100u8); exp.push(9u8); exp.push(101u8); exp.push(10u8);
+    return __go_tabwriter_demo_check(100, 100, 0, 9u8, 0, src, exp);
+}
+
+fn __go_tabwriter_demo_case_49() -> i64 {
+    // case 49 16b (100, 100, 0, 9, flags 8)
+    let src = Vec::new();
+    src.push(97u8); src.push(11u8); src.push(98u8); src.push(11u8); src.push(11u8); src.push(100u8); src.push(10u8); src.push(97u8); src.push(11u8); src.push(98u8);
+    src.push(11u8); src.push(11u8); src.push(100u8); src.push(11u8); src.push(101u8); src.push(10u8); src.push(97u8); src.push(10u8); src.push(97u8); src.push(11u8);
+    src.push(98u8); src.push(11u8); src.push(99u8); src.push(11u8); src.push(100u8); src.push(10u8); src.push(97u8); src.push(11u8); src.push(98u8); src.push(11u8);
+    src.push(99u8); src.push(11u8); src.push(100u8); src.push(11u8); src.push(101u8); src.push(10u8);
+    let exp = Vec::new();
+    exp.push(97u8); exp.push(9u8); exp.push(98u8); exp.push(9u8); exp.push(100u8); exp.push(10u8); exp.push(97u8); exp.push(9u8); exp.push(98u8); exp.push(9u8);
+    exp.push(100u8); exp.push(9u8); exp.push(101u8); exp.push(10u8); exp.push(97u8); exp.push(10u8); exp.push(97u8); exp.push(9u8); exp.push(98u8); exp.push(9u8);
+    exp.push(99u8); exp.push(9u8); exp.push(100u8); exp.push(10u8); exp.push(97u8); exp.push(9u8); exp.push(98u8); exp.push(9u8); exp.push(99u8); exp.push(9u8);
+    exp.push(100u8); exp.push(9u8); exp.push(101u8); exp.push(10u8);
+    return __go_tabwriter_demo_check(100, 100, 0, 9u8, 8, src, exp);
+}
+
+fn __go_tabwriter_demo_case_50() -> i64 {
+    // case 50 16b debug (100, 100, 0, 9, flags 40)
+    let src = Vec::new();
+    src.push(97u8); src.push(11u8); src.push(98u8); src.push(11u8); src.push(11u8); src.push(100u8); src.push(10u8); src.push(97u8); src.push(11u8); src.push(98u8);
+    src.push(11u8); src.push(11u8); src.push(100u8); src.push(11u8); src.push(101u8); src.push(10u8); src.push(97u8); src.push(10u8); src.push(97u8); src.push(11u8);
+    src.push(98u8); src.push(11u8); src.push(99u8); src.push(11u8); src.push(100u8); src.push(10u8); src.push(97u8); src.push(11u8); src.push(98u8); src.push(11u8);
+    src.push(99u8); src.push(11u8); src.push(100u8); src.push(11u8); src.push(101u8); src.push(10u8);
+    let exp = Vec::new();
+    exp.push(97u8); exp.push(9u8); exp.push(124u8); exp.push(98u8); exp.push(9u8); exp.push(124u8); exp.push(124u8); exp.push(100u8); exp.push(10u8); exp.push(97u8);
+    exp.push(9u8); exp.push(124u8); exp.push(98u8); exp.push(9u8); exp.push(124u8); exp.push(124u8); exp.push(100u8); exp.push(9u8); exp.push(124u8); exp.push(101u8);
+    exp.push(10u8); exp.push(97u8); exp.push(10u8); exp.push(97u8); exp.push(9u8); exp.push(124u8); exp.push(98u8); exp.push(9u8); exp.push(124u8); exp.push(99u8);
+    exp.push(9u8); exp.push(124u8); exp.push(100u8); exp.push(10u8); exp.push(97u8); exp.push(9u8); exp.push(124u8); exp.push(98u8); exp.push(9u8); exp.push(124u8);
+    exp.push(99u8); exp.push(9u8); exp.push(124u8); exp.push(100u8); exp.push(9u8); exp.push(124u8); exp.push(101u8); exp.push(10u8);
+    return __go_tabwriter_demo_check(100, 100, 0, 9u8, 40, src, exp);
+}
+
+fn __go_tabwriter_demo_case_51() -> i64 {
+    // case 51 16c (100, 100, 0, 9, flags 8)
+    let src = Vec::new();
+    src.push(97u8); src.push(9u8); src.push(98u8); src.push(9u8); src.push(9u8); src.push(100u8); src.push(10u8); src.push(97u8); src.push(9u8); src.push(98u8);
+    src.push(9u8); src.push(9u8); src.push(100u8); src.push(9u8); src.push(101u8); src.push(10u8); src.push(97u8); src.push(10u8); src.push(97u8); src.push(9u8);
+    src.push(98u8); src.push(9u8); src.push(99u8); src.push(9u8); src.push(100u8); src.push(10u8); src.push(97u8); src.push(9u8); src.push(98u8); src.push(9u8);
+    src.push(99u8); src.push(9u8); src.push(100u8); src.push(9u8); src.push(101u8); src.push(10u8);
+    let exp = Vec::new();
+    exp.push(97u8); exp.push(9u8); exp.push(98u8); exp.push(9u8); exp.push(9u8); exp.push(100u8); exp.push(10u8); exp.push(97u8); exp.push(9u8); exp.push(98u8);
+    exp.push(9u8); exp.push(9u8); exp.push(100u8); exp.push(9u8); exp.push(101u8); exp.push(10u8); exp.push(97u8); exp.push(10u8); exp.push(97u8); exp.push(9u8);
+    exp.push(98u8); exp.push(9u8); exp.push(99u8); exp.push(9u8); exp.push(100u8); exp.push(10u8); exp.push(97u8); exp.push(9u8); exp.push(98u8); exp.push(9u8);
+    exp.push(99u8); exp.push(9u8); exp.push(100u8); exp.push(9u8); exp.push(101u8); exp.push(10u8);
+    return __go_tabwriter_demo_check(100, 100, 0, 9u8, 8, src, exp);
+}
+
+fn __go_tabwriter_demo_case_52() -> i64 {
+    // case 52 16c debug (100, 100, 0, 9, flags 40)
+    let src = Vec::new();
+    src.push(97u8); src.push(9u8); src.push(98u8); src.push(9u8); src.push(9u8); src.push(100u8); src.push(10u8); src.push(97u8); src.push(9u8); src.push(98u8);
+    src.push(9u8); src.push(9u8); src.push(100u8); src.push(9u8); src.push(101u8); src.push(10u8); src.push(97u8); src.push(10u8); src.push(97u8); src.push(9u8);
+    src.push(98u8); src.push(9u8); src.push(99u8); src.push(9u8); src.push(100u8); src.push(10u8); src.push(97u8); src.push(9u8); src.push(98u8); src.push(9u8);
+    src.push(99u8); src.push(9u8); src.push(100u8); src.push(9u8); src.push(101u8); src.push(10u8);
+    let exp = Vec::new();
+    exp.push(97u8); exp.push(9u8); exp.push(124u8); exp.push(98u8); exp.push(9u8); exp.push(124u8); exp.push(9u8); exp.push(124u8); exp.push(100u8); exp.push(10u8);
+    exp.push(97u8); exp.push(9u8); exp.push(124u8); exp.push(98u8); exp.push(9u8); exp.push(124u8); exp.push(9u8); exp.push(124u8); exp.push(100u8); exp.push(9u8);
+    exp.push(124u8); exp.push(101u8); exp.push(10u8); exp.push(97u8); exp.push(10u8); exp.push(97u8); exp.push(9u8); exp.push(124u8); exp.push(98u8); exp.push(9u8);
+    exp.push(124u8); exp.push(99u8); exp.push(9u8); exp.push(124u8); exp.push(100u8); exp.push(10u8); exp.push(97u8); exp.push(9u8); exp.push(124u8); exp.push(98u8);
+    exp.push(9u8); exp.push(124u8); exp.push(99u8); exp.push(9u8); exp.push(124u8); exp.push(100u8); exp.push(9u8); exp.push(124u8); exp.push(101u8); exp.push(10u8);
+    return __go_tabwriter_demo_check(100, 100, 0, 9u8, 40, src, exp);
+}
+
+fn __go_tabwriter_demo_panic_flush() -> i64 {
+    // Modeled handlePanic(Flush): the sink never fails, so the
+    // panic cannot fire; the modeled message must equal Go's.
+    let op = Vec::new();
+    op.push(70u8); op.push(108u8); op.push(117u8); op.push(115u8); op.push(104u8);
+    let msg = __go_tabwriter_panic_message(op);
+    let exp = Vec::new();
+    exp.push(116u8); exp.push(97u8); exp.push(98u8); exp.push(119u8); exp.push(114u8); exp.push(105u8); exp.push(116u8); exp.push(101u8); exp.push(114u8); exp.push(58u8);
+    exp.push(32u8); exp.push(112u8); exp.push(97u8); exp.push(110u8); exp.push(105u8); exp.push(99u8); exp.push(32u8); exp.push(100u8); exp.push(117u8); exp.push(114u8);
+    exp.push(105u8); exp.push(110u8); exp.push(103u8); exp.push(32u8); exp.push(70u8); exp.push(108u8); exp.push(117u8); exp.push(115u8); exp.push(104u8); exp.push(32u8);
+    exp.push(40u8); exp.push(99u8); exp.push(97u8); exp.push(110u8); exp.push(110u8); exp.push(111u8); exp.push(116u8); exp.push(32u8); exp.push(119u8); exp.push(114u8);
+    exp.push(105u8); exp.push(116u8); exp.push(101u8); exp.push(41u8);
+    if !__go_tabwriter_bytes_equal(msg, exp) { return -1; };
+    return 1;
+}
+
+fn __go_tabwriter_demo_panic_write() -> i64 {
+    // Modeled handlePanic(Write): the sink never fails, so the
+    // panic cannot fire; the modeled message must equal Go's.
+    let op = Vec::new();
+    op.push(87u8); op.push(114u8); op.push(105u8); op.push(116u8); op.push(101u8);
+    let msg = __go_tabwriter_panic_message(op);
+    let exp = Vec::new();
+    exp.push(116u8); exp.push(97u8); exp.push(98u8); exp.push(119u8); exp.push(114u8); exp.push(105u8); exp.push(116u8); exp.push(101u8); exp.push(114u8); exp.push(58u8);
+    exp.push(32u8); exp.push(112u8); exp.push(97u8); exp.push(110u8); exp.push(105u8); exp.push(99u8); exp.push(32u8); exp.push(100u8); exp.push(117u8); exp.push(114u8);
+    exp.push(105u8); exp.push(110u8); exp.push(103u8); exp.push(32u8); exp.push(87u8); exp.push(114u8); exp.push(105u8); exp.push(116u8); exp.push(101u8); exp.push(32u8);
+    exp.push(40u8); exp.push(99u8); exp.push(97u8); exp.push(110u8); exp.push(110u8); exp.push(111u8); exp.push(116u8); exp.push(32u8); exp.push(119u8); exp.push(114u8);
+    exp.push(105u8); exp.push(116u8); exp.push(101u8); exp.push(41u8);
+    if !__go_tabwriter_bytes_equal(msg, exp) { return -1; };
+    return 1;
+}
+
+fn __go_tabwriter_demo_example_examplewriter_init() -> i64 {
+    // ExampleWriter_Init (in-memory sink; os.Stdout is a base gap)
+    let out = Vec::new();
+    let b0 = go_tabwriter_new_writer(Vec::new(), 0, 8, 0, 9u8, 0);
+    let inp0_0 = Vec::new();
+    inp0_0.push(97u8); inp0_0.push(9u8); inp0_0.push(98u8); inp0_0.push(9u8); inp0_0.push(99u8); inp0_0.push(9u8); inp0_0.push(100u8); inp0_0.push(9u8); inp0_0.push(46u8); inp0_0.push(10u8);
+    let rw0_0 = go_tabwriter_writer_write(b0, inp0_0);
+    b0 = rw0_0.w;
+    let inp0_1 = Vec::new();
+    inp0_1.push(49u8); inp0_1.push(50u8); inp0_1.push(51u8); inp0_1.push(9u8); inp0_1.push(49u8); inp0_1.push(50u8); inp0_1.push(51u8); inp0_1.push(52u8); inp0_1.push(53u8); inp0_1.push(9u8);
+    inp0_1.push(49u8); inp0_1.push(50u8); inp0_1.push(51u8); inp0_1.push(52u8); inp0_1.push(53u8); inp0_1.push(54u8); inp0_1.push(55u8); inp0_1.push(9u8); inp0_1.push(49u8); inp0_1.push(50u8);
+    inp0_1.push(51u8); inp0_1.push(52u8); inp0_1.push(53u8); inp0_1.push(54u8); inp0_1.push(55u8); inp0_1.push(56u8); inp0_1.push(57u8); inp0_1.push(9u8); inp0_1.push(46u8); inp0_1.push(10u8);
+    let rw0_1 = go_tabwriter_writer_write(b0, inp0_1);
+    b0 = rw0_1.w;
+    let inp0_2 = Vec::new();
+    inp0_2.push(10u8);
+    let rw0_2 = go_tabwriter_writer_write(b0, inp0_2);
+    b0 = rw0_2.w;
+    let fl0 = go_tabwriter_writer_flush(b0);
+    b0 = fl0.w;
+    out = __go_tabwriter_append_bytes(out, b0.out);
+    let b1 = go_tabwriter_new_writer(Vec::new(), 5, 0, 1, 32u8, 4);
+    let inp1_0 = Vec::new();
+    inp1_0.push(97u8); inp1_0.push(9u8); inp1_0.push(98u8); inp1_0.push(9u8); inp1_0.push(99u8); inp1_0.push(9u8); inp1_0.push(100u8); inp1_0.push(9u8); inp1_0.push(46u8); inp1_0.push(10u8);
+    let rw1_0 = go_tabwriter_writer_write(b1, inp1_0);
+    b1 = rw1_0.w;
+    let inp1_1 = Vec::new();
+    inp1_1.push(49u8); inp1_1.push(50u8); inp1_1.push(51u8); inp1_1.push(9u8); inp1_1.push(49u8); inp1_1.push(50u8); inp1_1.push(51u8); inp1_1.push(52u8); inp1_1.push(53u8); inp1_1.push(9u8);
+    inp1_1.push(49u8); inp1_1.push(50u8); inp1_1.push(51u8); inp1_1.push(52u8); inp1_1.push(53u8); inp1_1.push(54u8); inp1_1.push(55u8); inp1_1.push(9u8); inp1_1.push(49u8); inp1_1.push(50u8);
+    inp1_1.push(51u8); inp1_1.push(52u8); inp1_1.push(53u8); inp1_1.push(54u8); inp1_1.push(55u8); inp1_1.push(56u8); inp1_1.push(57u8); inp1_1.push(9u8); inp1_1.push(46u8); inp1_1.push(10u8);
+    let rw1_1 = go_tabwriter_writer_write(b1, inp1_1);
+    b1 = rw1_1.w;
+    let inp1_2 = Vec::new();
+    inp1_2.push(10u8);
+    let rw1_2 = go_tabwriter_writer_write(b1, inp1_2);
+    b1 = rw1_2.w;
+    let fl1 = go_tabwriter_writer_flush(b1);
+    b1 = fl1.w;
+    out = __go_tabwriter_append_bytes(out, b1.out);
+    let exp = Vec::new();
+    exp.push(97u8); exp.push(9u8); exp.push(98u8); exp.push(9u8); exp.push(99u8); exp.push(9u8); exp.push(100u8); exp.push(9u8); exp.push(9u8); exp.push(46u8);
+    exp.push(10u8); exp.push(49u8); exp.push(50u8); exp.push(51u8); exp.push(9u8); exp.push(49u8); exp.push(50u8); exp.push(51u8); exp.push(52u8); exp.push(53u8);
+    exp.push(9u8); exp.push(49u8); exp.push(50u8); exp.push(51u8); exp.push(52u8); exp.push(53u8); exp.push(54u8); exp.push(55u8); exp.push(9u8); exp.push(49u8);
+    exp.push(50u8); exp.push(51u8); exp.push(52u8); exp.push(53u8); exp.push(54u8); exp.push(55u8); exp.push(56u8); exp.push(57u8); exp.push(9u8); exp.push(46u8);
+    exp.push(10u8); exp.push(10u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(97u8); exp.push(32u8); exp.push(32u8); exp.push(32u8);
+    exp.push(32u8); exp.push(32u8); exp.push(98u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(32u8);
+    exp.push(99u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(32u8); exp.push(32u8);
+    exp.push(100u8); exp.push(46u8); exp.push(10u8); exp.push(32u8); exp.push(32u8); exp.push(49u8); exp.push(50u8); exp.push(51u8); exp.push(32u8); exp.push(49u8);
+    exp.push(50u8); exp.push(51u8); exp.push(52u8); exp.push(53u8); exp.push(32u8); exp.push(49u8); exp.push(50u8); exp.push(51u8); exp.push(52u8); exp.push(53u8);
+    exp.push(54u8); exp.push(55u8); exp.push(32u8); exp.push(49u8); exp.push(50u8); exp.push(51u8); exp.push(52u8); exp.push(53u8); exp.push(54u8); exp.push(55u8);
+    exp.push(56u8); exp.push(57u8); exp.push(46u8); exp.push(10u8); exp.push(10u8);
+    if !__go_tabwriter_bytes_equal(out, exp) { return -1; };
+    return 1;
+}
+
+fn __go_tabwriter_demo_example_example_elastic() -> i64 {
+    // Example_elastic (in-memory sink; os.Stdout is a base gap)
+    let out = Vec::new();
+    let b0 = go_tabwriter_new_writer(Vec::new(), 0, 0, 1, 46u8, 36);
+    let inp0_0 = Vec::new();
+    inp0_0.push(97u8); inp0_0.push(9u8); inp0_0.push(98u8); inp0_0.push(9u8); inp0_0.push(99u8); inp0_0.push(10u8);
+    let rw0_0 = go_tabwriter_writer_write(b0, inp0_0);
+    b0 = rw0_0.w;
+    let inp0_1 = Vec::new();
+    inp0_1.push(97u8); inp0_1.push(97u8); inp0_1.push(9u8); inp0_1.push(98u8); inp0_1.push(98u8); inp0_1.push(9u8); inp0_1.push(99u8); inp0_1.push(99u8); inp0_1.push(10u8);
+    let rw0_1 = go_tabwriter_writer_write(b0, inp0_1);
+    b0 = rw0_1.w;
+    let inp0_2 = Vec::new();
+    inp0_2.push(97u8); inp0_2.push(97u8); inp0_2.push(97u8); inp0_2.push(9u8); inp0_2.push(10u8);
+    let rw0_2 = go_tabwriter_writer_write(b0, inp0_2);
+    b0 = rw0_2.w;
+    let inp0_3 = Vec::new();
+    inp0_3.push(97u8); inp0_3.push(97u8); inp0_3.push(97u8); inp0_3.push(97u8); inp0_3.push(9u8); inp0_3.push(100u8); inp0_3.push(100u8); inp0_3.push(100u8); inp0_3.push(100u8); inp0_3.push(9u8);
+    inp0_3.push(101u8); inp0_3.push(101u8); inp0_3.push(101u8); inp0_3.push(101u8); inp0_3.push(10u8);
+    let rw0_3 = go_tabwriter_writer_write(b0, inp0_3);
+    b0 = rw0_3.w;
+    let fl0 = go_tabwriter_writer_flush(b0);
+    b0 = fl0.w;
+    out = __go_tabwriter_append_bytes(out, b0.out);
+    let exp = Vec::new();
+    exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(97u8); exp.push(124u8); exp.push(46u8); exp.push(46u8); exp.push(98u8); exp.push(124u8);
+    exp.push(99u8); exp.push(10u8); exp.push(46u8); exp.push(46u8); exp.push(46u8); exp.push(97u8); exp.push(97u8); exp.push(124u8); exp.push(46u8); exp.push(98u8);
+    exp.push(98u8); exp.push(124u8); exp.push(99u8); exp.push(99u8); exp.push(10u8); exp.push(46u8); exp.push(46u8); exp.push(97u8); exp.push(97u8); exp.push(97u8);
+    exp.push(124u8); exp.push(10u8); exp.push(46u8); exp.push(97u8); exp.push(97u8); exp.push(97u8); exp.push(97u8); exp.push(124u8); exp.push(46u8); exp.push(100u8);
+    exp.push(100u8); exp.push(100u8); exp.push(100u8); exp.push(124u8); exp.push(101u8); exp.push(101u8); exp.push(101u8); exp.push(101u8); exp.push(10u8);
+    if !__go_tabwriter_bytes_equal(out, exp) { return -1; };
+    return 1;
+}
+
+fn __go_tabwriter_demo_example_example_trailingtab() -> i64 {
+    // Example_trailingTab (in-memory sink; os.Stdout is a base gap)
+    let out = Vec::new();
+    let b0 = go_tabwriter_new_writer(Vec::new(), 0, 0, 3, 45u8, 36);
+    let inp0_0 = Vec::new();
+    inp0_0.push(97u8); inp0_0.push(9u8); inp0_0.push(98u8); inp0_0.push(9u8); inp0_0.push(97u8); inp0_0.push(108u8); inp0_0.push(105u8); inp0_0.push(103u8); inp0_0.push(110u8); inp0_0.push(101u8);
+    inp0_0.push(100u8); inp0_0.push(9u8); inp0_0.push(10u8);
+    let rw0_0 = go_tabwriter_writer_write(b0, inp0_0);
+    b0 = rw0_0.w;
+    let inp0_1 = Vec::new();
+    inp0_1.push(97u8); inp0_1.push(97u8); inp0_1.push(9u8); inp0_1.push(98u8); inp0_1.push(98u8); inp0_1.push(9u8); inp0_1.push(97u8); inp0_1.push(108u8); inp0_1.push(105u8); inp0_1.push(103u8);
+    inp0_1.push(110u8); inp0_1.push(101u8); inp0_1.push(100u8); inp0_1.push(9u8); inp0_1.push(10u8);
+    let rw0_1 = go_tabwriter_writer_write(b0, inp0_1);
+    b0 = rw0_1.w;
+    let inp0_2 = Vec::new();
+    inp0_2.push(97u8); inp0_2.push(97u8); inp0_2.push(97u8); inp0_2.push(9u8); inp0_2.push(98u8); inp0_2.push(98u8); inp0_2.push(98u8); inp0_2.push(9u8); inp0_2.push(117u8); inp0_2.push(110u8);
+    inp0_2.push(97u8); inp0_2.push(108u8); inp0_2.push(105u8); inp0_2.push(103u8); inp0_2.push(110u8); inp0_2.push(101u8); inp0_2.push(100u8); inp0_2.push(10u8);
+    let rw0_2 = go_tabwriter_writer_write(b0, inp0_2);
+    b0 = rw0_2.w;
+    let inp0_3 = Vec::new();
+    inp0_3.push(97u8); inp0_3.push(97u8); inp0_3.push(97u8); inp0_3.push(97u8); inp0_3.push(9u8); inp0_3.push(98u8); inp0_3.push(98u8); inp0_3.push(98u8); inp0_3.push(98u8); inp0_3.push(9u8);
+    inp0_3.push(97u8); inp0_3.push(108u8); inp0_3.push(105u8); inp0_3.push(103u8); inp0_3.push(110u8); inp0_3.push(101u8); inp0_3.push(100u8); inp0_3.push(9u8); inp0_3.push(10u8);
+    let rw0_3 = go_tabwriter_writer_write(b0, inp0_3);
+    b0 = rw0_3.w;
+    let fl0 = go_tabwriter_writer_flush(b0);
+    b0 = fl0.w;
+    out = __go_tabwriter_append_bytes(out, b0.out);
+    let exp = Vec::new();
+    exp.push(45u8); exp.push(45u8); exp.push(45u8); exp.push(45u8); exp.push(45u8); exp.push(45u8); exp.push(97u8); exp.push(124u8); exp.push(45u8); exp.push(45u8);
+    exp.push(45u8); exp.push(45u8); exp.push(45u8); exp.push(45u8); exp.push(98u8); exp.push(124u8); exp.push(45u8); exp.push(45u8); exp.push(45u8); exp.push(97u8);
+    exp.push(108u8); exp.push(105u8); exp.push(103u8); exp.push(110u8); exp.push(101u8); exp.push(100u8); exp.push(124u8); exp.push(10u8); exp.push(45u8); exp.push(45u8);
+    exp.push(45u8); exp.push(45u8); exp.push(45u8); exp.push(97u8); exp.push(97u8); exp.push(124u8); exp.push(45u8); exp.push(45u8); exp.push(45u8); exp.push(45u8);
+    exp.push(45u8); exp.push(98u8); exp.push(98u8); exp.push(124u8); exp.push(45u8); exp.push(45u8); exp.push(45u8); exp.push(97u8); exp.push(108u8); exp.push(105u8);
+    exp.push(103u8); exp.push(110u8); exp.push(101u8); exp.push(100u8); exp.push(124u8); exp.push(10u8); exp.push(45u8); exp.push(45u8); exp.push(45u8); exp.push(45u8);
+    exp.push(97u8); exp.push(97u8); exp.push(97u8); exp.push(124u8); exp.push(45u8); exp.push(45u8); exp.push(45u8); exp.push(45u8); exp.push(98u8); exp.push(98u8);
+    exp.push(98u8); exp.push(124u8); exp.push(117u8); exp.push(110u8); exp.push(97u8); exp.push(108u8); exp.push(105u8); exp.push(103u8); exp.push(110u8); exp.push(101u8);
+    exp.push(100u8); exp.push(10u8); exp.push(45u8); exp.push(45u8); exp.push(45u8); exp.push(97u8); exp.push(97u8); exp.push(97u8); exp.push(97u8); exp.push(124u8);
+    exp.push(45u8); exp.push(45u8); exp.push(45u8); exp.push(98u8); exp.push(98u8); exp.push(98u8); exp.push(98u8); exp.push(124u8); exp.push(45u8); exp.push(45u8);
+    exp.push(45u8); exp.push(97u8); exp.push(108u8); exp.push(105u8); exp.push(103u8); exp.push(110u8); exp.push(101u8); exp.push(100u8); exp.push(124u8); exp.push(10u8);
+    if !__go_tabwriter_bytes_equal(out, exp) { return -1; };
+    return 1;
+}
