@@ -171,7 +171,7 @@ fn go_errors_error_string(e: ptr) -> Vec<u8> {
     let out = Vec::new();
     if len((*__go_err_node(e)).kids) > 0 {
         if (*__go_err_node(e)).msg_wins {
-            out = __go_err_append(out, (*__go_err_node(e)).msg);
+            out = __go_err_append(out, (*__go_err_node(e)).msg.clone());
             return out;
         };
         let i = 0;
@@ -182,7 +182,7 @@ fn go_errors_error_string(e: ptr) -> Vec<u8> {
         }
         return out;
     };
-    out = __go_err_append(out, (*__go_err_node(e)).msg);
+    out = __go_err_append(out, (*__go_err_node(e)).msg.clone());
     return out;
 }
 
