@@ -1,0 +1,1980 @@
+// testing/iotest — Go 1.27.2 testing/iotest transliteration (task 170, splice 90).
+//
+// Port of Go's testing/iotest (357 non-test lines: reader.go 268, logger.go 54,
+// writer.go 35) to the gosla corpus. Public API: go_iotest_one_byte_reader,
+// go_iotest_half_reader, go_iotest_data_err_reader, go_iotest_timeout_reader,
+// go_iotest_err_reader, go_iotest_new_read_logger, go_iotest_new_write_logger,
+// go_iotest_truncate_writer, go_iotest_err_timeout, go_iotest_test_reader,
+// plus go_iotest_reader_from_handle, go_iotest_reader_from_section,
+// go_iotest_new_sink_writer, go_iotest_err_writer, go_iotest_reader_read,
+// go_iotest_reader_seek, go_iotest_reader_read_at, go_iotest_writer_write.
+//
+// READER MODEL: one struct GosIotestReader with a kind tag. Kind 0 wraps a
+// plain GosIoReader handle (pass-through to go_io_reader_read). Kind 7 holds
+// a GosSectionReader directly, so TestReader's Seek/ReadAt branches work on
+// it. Kinds 1-6 are the Go wrapper readers (OneByteReader, HalfReader,
+// DataErrReader, TimeoutReader, ErrReader, readLogger), each dispatching to
+// the inner handle. gostd has no interface assertions, so seekability is a
+// property of the reader kind (kind 7 only), not a runtime type test.
+//
+// EMPTY READS: a Read with max == 0 returns (0, nil) for kinds 0, 1, 2, 4,
+// 6, and for kind 7 when the section is not at EOF (at EOF it returns
+// (0, EOF), the strings.Reader rule). This is the bytes.Buffer rule the Go
+// tests rely on: every wrapper test reads an empty slice first and expects
+// (0, nil), and TestReader calls Read(nil) on a fresh reader when the
+// content is non-empty. DataErrReader (kind 3) has NO empty shortcut: like
+// Go it reads into its own 1024-byte buffer and never looks at p, so
+// Read(nil) on an empty source returns (0, EOF) and on a non-empty source
+// loops exactly as Go does (a caller bug in Go too, not papered over).
+//
+// SINK: writers capture into a Vec<u8> held in the writer (csv/tabwriter
+// precedent). The landed GosIoWriter has only DISCARD/MULTI/OFFSET kinds
+// and silently drops unknown kinds, so it cannot carry an arbitrary writer.
+//
+// TRUNCATE WRAP (snapshot): go_iotest_truncate_writer copies the wrapped
+// writer's out/err into the new struct; writes land in the truncate
+// writer's own out. Observably identical for the Go tests (Builder sink),
+// where only the truncate writer's content is inspected afterwards.
+//
+// LOGGERS: log output is captured as a Vec<u8> (log_out) in the logger
+// struct, NOT via go_log_printf. Two reasons, both first-hand: landed
+// log.sla's output path is the void-append family (go_strings_builder_write
+// is a no-op at runtime per the segment-3 proof, so log output into a
+// builder never lands), and go_fmt_sprintf with GosVal args double-frees
+// (tabwriter section 5.5). The log LINE FORMAT is faithful: log prefix +
+// message + newline. Lmsgprefix (flag 64) is accepted but does not move
+// the prefix after the message: Go's formatHeader moves it after the
+// date/time/file header fields only, so with no such fields set (the only
+// modeled cases) flag 64 output is byte-identical to flag 0, as the
+// oracle confirms (wl_msgprefix == wl_ok). Only flags 0 and 64 are
+// modeled; any other flag value panics 77659 (loud refusal: date/time/file
+// headers need a clock and file info SLA does not have). The logger
+// constructors take the std-log prefix and flags as plain parameters
+// because the port does not hold a GoLogger.
+//
+// ERROR MODEL: errors are *GosError throughout (tabwriter precedent); the
+// file contains no bare error-handle word and no tilde character. Error
+// messages are built by direct byte concatenation, never Sprintf with
+// GosVal args. Go %q of []byte is __go_iotest_quote; Go %x of []byte is
+// __go_iotest_hex; Go %v of an error is __go_iotest_err_str (nil prints
+// as "<nil>").
+//
+// TEST READER: go_iotest_test_reader mirrors Go exactly, including the
+// smallByteReader 1,2,3 read-size cycle, the "Read(%d bytes at offset %d):
+// %v" wrap of non-EOF errors, and the quirk in the ReadAt message where
+// the wanted value prints "-off" (a literal minus sign before the offset,
+// copied from Go's format string). The Seek/ReadAt branches run only for
+// kind 7 (section) readers.
+//
+// NOT PORTED: TestReader's io.ReadSeeker / io.ReaderAt interface assertions
+// as such (kind 7 is the seekable shape, see above); log date/time/file
+// headers (panic 77659); OneByteReader/HalfReader/etc. over a reader that
+// is itself an iotest wrapper is supported only through kind 0 handles
+// (wrap the inner handle first, then the iotest reader).
+//
+// PANICS (live ids): 77659 unsupported log flags in __go_iotest_log_line
+// (any flag value other than 0 or 64). Next free: 77660.
+// TARGET IDS (live): 900458 ErrTimeout ("timeout"). Next free: 900459.
+
+// ---------- kinds ----------
+const GO_IOTEST_READER_HANDLE: i64 = 0;
+const GO_IOTEST_READER_ONEBYTE: i64 = 1;
+const GO_IOTEST_READER_HALF: i64 = 2;
+const GO_IOTEST_READER_DATAERR: i64 = 3;
+const GO_IOTEST_READER_TIMEOUT: i64 = 4;
+const GO_IOTEST_READER_ERR: i64 = 5;
+const GO_IOTEST_READER_READLOGGER: i64 = 6;
+const GO_IOTEST_READER_SECTION: i64 = 7;
+
+const GO_IOTEST_WRITER_SINK: i64 = 1;
+const GO_IOTEST_WRITER_TRUNCATE: i64 = 2;
+const GO_IOTEST_WRITER_ERR: i64 = 3;
+
+// DataErrReader's internal buffer size (Go: r.data is [1024]byte).
+const GO_IOTEST_DATAERR_BUF: i64 = 1024;
+// ReadAll chunk size (Go io.ReadAll starts with a 512-byte buffer).
+const GO_IOTEST_READALL_BUF: i64 = 512;
+
+// ---------- structs ----------
+struct GosIotestReader {
+    kind: i64,
+    inner: GosIoReader,
+    section: GosSectionReader,
+    count: i64,
+    unread: Vec<u8>,
+    err: *GosError,
+    has_err: i64,
+    prefix: Vec<u8>,
+    log_prefix: Vec<u8>,
+    flag: i64,
+    log_out: Vec<u8>,
+}
+
+struct GosIotestWriter {
+    kind: i64,
+    out: Vec<u8>,
+    n: i64,
+    err: *GosError,
+    has_err: i64,
+}
+
+struct GosIotestWriteLogger {
+    prefix: Vec<u8>,
+    log_prefix: Vec<u8>,
+    flag: i64,
+    log_out: Vec<u8>,
+    w: GosIotestWriter,
+}
+
+struct GoIotestResult {
+    n: i64,
+    err: *GosError,
+}
+
+struct GoIotestBytes {
+    v: Vec<u8>,
+    err: *GosError,
+}
+
+struct GoIotestSmallState {
+    n: i64,
+    off: i64,
+}
+
+struct GoIotestSmallRead {
+    n: i64,
+    err: *GosError,
+    st: GoIotestSmallState,
+}
+
+// ---------- helpers ----------
+
+// Functional byte-append (segment-3 shape): returns the extended Vec.
+fn __go_iotest_append(dst: Vec<u8>, src: Vec<u8>) -> Vec<u8> {
+    let i = 0;
+    while i < len(src) {
+        dst.push(src[i]);
+        i = i + 1;
+    }
+    return dst;
+}
+
+// Append src into dst, indexing inside this helper: indexing a Vec
+// created in the caller's scope after a &Vec call reads stale bytes
+// (loop-Vec-index compiler defect; minim_loop_vec_push.gsa, tr24 q1).
+fn __go_iotest_append_to(dst: &Vec<u8>, src: Vec<u8>) -> void {
+    let i = 0;
+    while i < len(src) {
+        dst.push(src[i]);
+        i = i + 1;
+    }
+}
+
+// Copy-loop slice (SLA has no [:n] reslice syntax).
+fn __go_iotest_slice(v: Vec<u8>, lo: i64, hi: i64) -> Vec<u8> {
+    let out = Vec::new();
+    let i = lo;
+    while i < hi {
+        out.push(v[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+// Error to bytes: a nil error prints as "<nil>" (Go %v of a nil error).
+fn __go_iotest_err_str(e: *GosError) -> Vec<u8> {
+    if e == go_errors_nil() {
+        let out = Vec::new();
+        out.push(60u8);
+        out.push(110u8);
+        out.push(105u8);
+        out.push(108u8);
+        out.push(62u8);
+        return out;
+    };
+    return go_errors_error_string(e);
+}
+
+fn __go_iotest_is_eof(e: *GosError) -> bool {
+    return go_errors_is(e, go_io_eof());
+}
+
+fn __go_iotest_hex_digit(v: i64) -> u8 {
+    if v < 10 {
+        return (48 + v) as u8;
+    };
+    return (87 + v) as u8;
+}
+
+// Lowercase hex encode (Go %x of []byte).
+fn __go_iotest_hex(p: Vec<u8>) -> Vec<u8> {
+    let out = Vec::new();
+    let i = 0;
+    while i < len(p) {
+        let b = p[i] as i64;
+        out.push(__go_iotest_hex_digit(b / 16));
+        out.push(__go_iotest_hex_digit(b % 16));
+        i = i + 1;
+    }
+    return out;
+}
+
+// Go %q for []byte: double-quoted, Go escape rules, \xHH for the rest.
+// Printable ASCII passes through; the seven Go escapes (\a \b \f \n \r
+// \t \v) and \" \\ are named; every other byte is \xHH lowercase hex.
+fn __go_iotest_quote(p: Vec<u8>) -> Vec<u8> {
+    let out = Vec::new();
+    out.push(34u8);
+    let i = 0;
+    while i < len(p) {
+        let c = p[i];
+        if c == 34u8 {
+            out.push(92u8);
+            out.push(34u8);
+        } else if c == 92u8 {
+            out.push(92u8);
+            out.push(92u8);
+        } else if c == 7u8 {
+            out.push(92u8);
+            out.push(97u8);
+        } else if c == 8u8 {
+            out.push(92u8);
+            out.push(98u8);
+        } else if c == 12u8 {
+            out.push(92u8);
+            out.push(102u8);
+        } else if c == 10u8 {
+            out.push(92u8);
+            out.push(110u8);
+        } else if c == 13u8 {
+            out.push(92u8);
+            out.push(114u8);
+        } else if c == 9u8 {
+            out.push(92u8);
+            out.push(116u8);
+        } else if c == 11u8 {
+            out.push(92u8);
+            out.push(118u8);
+        } else if c >= 32u8 && c < 127u8 {
+            out.push(c);
+        } else {
+            out.push(92u8);
+            out.push(120u8);
+            let b = c as i64;
+            out.push(__go_iotest_hex_digit(b / 16));
+            out.push(__go_iotest_hex_digit(b % 16));
+        };
+        i = i + 1;
+    }
+    out.push(34u8);
+    return out;
+}
+
+// The log package's line format, hand-modeled: the std-log prefix goes
+// before the message, and a trailing newline is added when the line has
+// none. Only flags 0 and 64 are modeled; anything else panics 77659
+// (date/time/file headers need a clock and file info SLA does not have).
+// NOTE on Lmsgprefix (flag 64): Go's formatHeader moves the prefix after
+// the date/time/file header fields, NOT after the message — with no such
+// fields set (the only modeled cases) flag 64 output is byte-identical
+// to flag 0, as the oracle confirms (wl_msgprefix == wl_ok). The flag is
+// accepted and ignored, not treated as "prefix after message".
+fn __go_iotest_log_line(log_prefix: Vec<u8>, flag: i64, body: Vec<u8>) -> Vec<u8> {
+    if flag != 0 && flag != 64 {
+        panic(77659);
+    };
+    let line = Vec::new();
+    line = __go_iotest_append(line, log_prefix);
+    line = __go_iotest_append(line, body);
+    if len(line) == 0 {
+        line.push(10u8);
+        return line;
+    };
+    if line[len(line) - 1] != 10u8 {
+        line.push(10u8);
+    };
+    return line;
+}
+
+// A zero handle for kinds that never touch the inner reader (ErrReader,
+// section readers): a limit reader over empty bytes, which reads EOF.
+fn __go_iotest_dummy_handle() -> GosIoReader {
+    let empty = Vec::new();
+    return go_io_reader_from_limit(go_io_limit_reader(empty, 0));
+}
+
+// Go: var ErrTimeout = errors.New("timeout"), target id 900458.
+fn go_iotest_err_timeout() -> *GosError {
+    let msg = Vec::new();
+    msg.push(116u8);
+    msg.push(105u8);
+    msg.push(109u8);
+    msg.push(101u8);
+    msg.push(111u8);
+    msg.push(117u8);
+    msg.push(116u8);
+    return go_errors_new_with_id(msg, 900458);
+}
+
+// ---------- reader constructors ----------
+
+// Shared base: an empty section reader, zero count, no error, empty
+// prefixes and log. Callers override the fields their kind needs.
+fn __go_iotest_base_reader(kind: i64, inner: GosIoReader) -> GosIotestReader {
+    let empty = Vec::new();
+    return GosIotestReader { kind: kind, inner: inner, section: go_io_new_section_reader(empty, 0, 0), count: 0, unread: Vec::new(), err: go_errors_nil(), has_err: 0, prefix: Vec::new(), log_prefix: Vec::new(), flag: 0, log_out: Vec::new() };
+}
+
+fn go_iotest_reader_from_handle(r: GosIoReader) -> GosIotestReader {
+    return __go_iotest_base_reader(GO_IOTEST_READER_HANDLE, r);
+}
+
+fn go_iotest_reader_from_section(s: GosSectionReader) -> GosIotestReader {
+    let r = __go_iotest_base_reader(GO_IOTEST_READER_SECTION, __go_iotest_dummy_handle());
+    r.section = s;
+    return r;
+}
+
+fn go_iotest_one_byte_reader(r: GosIoReader) -> GosIotestReader {
+    return __go_iotest_base_reader(GO_IOTEST_READER_ONEBYTE, r);
+}
+
+fn go_iotest_half_reader(r: GosIoReader) -> GosIotestReader {
+    return __go_iotest_base_reader(GO_IOTEST_READER_HALF, r);
+}
+
+fn go_iotest_data_err_reader(r: GosIoReader) -> GosIotestReader {
+    return __go_iotest_base_reader(GO_IOTEST_READER_DATAERR, r);
+}
+
+fn go_iotest_timeout_reader(r: GosIoReader) -> GosIotestReader {
+    return __go_iotest_base_reader(GO_IOTEST_READER_TIMEOUT, r);
+}
+
+fn go_iotest_err_reader(err: *GosError) -> GosIotestReader {
+    let r = __go_iotest_base_reader(GO_IOTEST_READER_ERR, __go_iotest_dummy_handle());
+    r.err = err;
+    r.has_err = 1;
+    return r;
+}
+
+// Go: NewReadLogger(prefix string, r io.Reader) — the std-log prefix and
+// flags are extra parameters here because the port holds no GoLogger;
+// pass the values the Go test sets on the std logger (SetPrefix /
+// SetFlags) so the captured log lines match byte for byte.
+fn go_iotest_new_read_logger(prefix: Vec<u8>, log_prefix: Vec<u8>, flag: i64, r: GosIoReader) -> GosIotestReader {
+    let lr = __go_iotest_base_reader(GO_IOTEST_READER_READLOGGER, r);
+    lr.prefix = prefix;
+    lr.log_prefix = log_prefix;
+    lr.flag = flag;
+    return lr;
+}
+
+// ---------- reader Read ----------
+
+fn go_iotest_reader_read(r: &GosIotestReader, dst: &Vec<u8>, max: i64) -> GoIotestResult {
+    if r.kind == GO_IOTEST_READER_HANDLE {
+        if max == 0 {
+            return GoIotestResult { n: 0, err: go_errors_nil() };
+        };
+        let res = go_io_reader_read(&r.inner, dst, max);
+        return GoIotestResult { n: res.n, err: res.err };
+    } else if r.kind == GO_IOTEST_READER_SECTION {
+        if max == 0 {
+            // strings.Reader rule: an empty read at EOF is EOF, else nil.
+            if r.section.pos >= r.section.limit {
+                return GoIotestResult { n: 0, err: go_io_eof() };
+            };
+            return GoIotestResult { n: 0, err: go_errors_nil() };
+        };
+        let res = go_io_section_reader_read(&r.section, dst, max);
+        return GoIotestResult { n: res.n, err: res.err };
+    } else if r.kind == GO_IOTEST_READER_ONEBYTE {
+        if max == 0 {
+            return GoIotestResult { n: 0, err: go_errors_nil() };
+        };
+        let res = go_io_reader_read(&r.inner, dst, 1);
+        return GoIotestResult { n: res.n, err: res.err };
+    } else if r.kind == GO_IOTEST_READER_HALF {
+        if max == 0 {
+            return GoIotestResult { n: 0, err: go_errors_nil() };
+        };
+        let half = (max + 1) / 2;
+        let res = go_io_reader_read(&r.inner, dst, half);
+        return GoIotestResult { n: res.n, err: res.err };
+    } else if r.kind == GO_IOTEST_READER_DATAERR {
+        // Go reads into its own 1024-byte buffer until data or an error
+        // arrives, then copies at most len(p) bytes out. No empty-read
+        // shortcut: max == 0 on a non-empty source loops forever in Go
+        // too, and returns (0, EOF) on an empty source.
+        let n = 0;
+        let err = go_errors_nil();
+        let done = 0;
+        while done == 0 {
+            if len(r.unread) == 0 {
+                let tmp = Vec::new();
+                let res = go_io_reader_read(&r.inner, &tmp, GO_IOTEST_DATAERR_BUF);
+                r.unread = tmp;
+                err = res.err;
+            };
+            if n > 0 || err != go_errors_nil() {
+                done = 1;
+            } else {
+                let m = len(r.unread) as i64;
+                if m > max {
+                    m = max;
+                };
+                let i = 0;
+                while i < m {
+                    dst.push(r.unread[i]);
+                    i = i + 1;
+                }
+                n = m;
+                r.unread = __go_iotest_slice(r.unread, m, len(r.unread) as i64);
+            };
+        }
+        return GoIotestResult { n: n, err: err };
+    } else if r.kind == GO_IOTEST_READER_TIMEOUT {
+        r.count = r.count + 1;
+        if r.count == 2 {
+            return GoIotestResult { n: 0, err: go_iotest_err_timeout() };
+        };
+        if max == 0 {
+            return GoIotestResult { n: 0, err: go_errors_nil() };
+        };
+        let res = go_io_reader_read(&r.inner, dst, max);
+        return GoIotestResult { n: res.n, err: res.err };
+    } else if r.kind == GO_IOTEST_READER_ERR {
+        return GoIotestResult { n: 0, err: r.err };
+    } else if r.kind == GO_IOTEST_READER_READLOGGER {
+        // Read into a temp buffer first: the logged bytes are exactly the
+        // bytes read, and dst (an append target) is not indexed here.
+        let tmp = Vec::new();
+        let res = GoIotestResult { n: 0, err: go_errors_nil() };
+        if max != 0 {
+            let rr = go_io_reader_read(&r.inner, &tmp, max);
+            res = GoIotestResult { n: rr.n, err: rr.err };
+        };
+        // Copy tmp into dst via a helper (indexing inside the helper):
+        // the inline loop read stale bytes (tr23/tr24). Pass a
+        // slice-copy so tmp stays live for the hex below.
+        __go_iotest_append_to(dst, __go_iotest_slice(tmp, 0, len(tmp) as i64));
+        let body = __go_iotest_slice(r.prefix, 0, len(r.prefix) as i64);
+        body.push(32u8);
+        body = __go_iotest_append(body, __go_iotest_hex(tmp));
+        // Renew on error: go_errors_error_string CONSUMES the error's
+        // msg (moves it out of the node — errors.sla defect). Read the
+        // target id first, take the string, log a copy, and return a
+        // fresh error with the same message and target id.
+        let out_err = res.err;
+        if res.err != go_errors_nil() {
+            let tid = go_errors_target_id(res.err);
+            let estr = go_errors_error_string(res.err);
+            let estr_copy = __go_iotest_slice(estr, 0, len(estr) as i64);
+            body.push(58u8);
+            body.push(32u8);
+            body = __go_iotest_append(body, estr_copy);
+            out_err = go_errors_new_with_id(estr, tid);
+        };
+        let line = __go_iotest_log_line(__go_iotest_slice(r.log_prefix, 0, len(r.log_prefix) as i64), r.flag, body);
+        r.log_out = __go_iotest_append(r.log_out, line);
+        return GoIotestResult { n: res.n, err: out_err };
+    };
+    return GoIotestResult { n: 0, err: go_io_eof() };
+}
+
+// ---------- reader Seek / ReadAt (kind 7 only) ----------
+
+fn go_iotest_reader_seek(r: &GosIotestReader, offset: i64, whence: i64) -> GoIotestResult {
+    if r.kind == GO_IOTEST_READER_SECTION {
+        let res = go_io_section_reader_seek(&r.section, offset, whence);
+        return GoIotestResult { n: res.n, err: res.err };
+    };
+    // Unreachable from TestReader (kind 7 only); a loud plain error.
+    let m = Vec::new();
+    m.push(110u8);
+    m.push(111u8);
+    m.push(116u8);
+    m.push(32u8);
+    m.push(97u8);
+    m.push(32u8);
+    m.push(115u8);
+    m.push(101u8);
+    m.push(101u8);
+    m.push(107u8);
+    m.push(101u8);
+    m.push(114u8);
+    return GoIotestResult { n: 0, err: go_errors_new(m) };
+}
+
+fn go_iotest_reader_read_at(r: &GosIotestReader, dst: &Vec<u8>, max: i64, off: i64) -> GoIotestResult {
+    if r.kind == GO_IOTEST_READER_SECTION {
+        let res = go_io_section_reader_read_at(&r.section, dst, max, off);
+        return GoIotestResult { n: res.n, err: res.err };
+    };
+    return GoIotestResult { n: 0, err: go_io_eof() };
+}
+
+// ---------- writers ----------
+
+fn go_iotest_new_sink_writer() -> GosIotestWriter {
+    return GosIotestWriter { kind: GO_IOTEST_WRITER_SINK, out: Vec::new(), n: 0, err: go_errors_nil(), has_err: 0 };
+}
+
+fn go_iotest_err_writer(err: *GosError) -> GosIotestWriter {
+    let w = go_iotest_new_sink_writer();
+    w.kind = GO_IOTEST_WRITER_ERR;
+    w.err = err;
+    w.has_err = 1;
+    return w;
+}
+
+// Go: TruncateWriter(w io.Writer, n int64). Snapshot wrap: the wrapped
+// writer's out/err are copied here; writes land in this struct's out.
+// For the Go tests (Builder sink) only this struct's out is inspected.
+fn go_iotest_truncate_writer(w: GosIotestWriter, n: i64) -> GosIotestWriter {
+    return GosIotestWriter { kind: GO_IOTEST_WRITER_TRUNCATE, out: w.out, n: n, err: w.err, has_err: w.has_err };
+}
+
+fn go_iotest_writer_write(w: &GosIotestWriter, p: Vec<u8>) -> GoIotestResult {
+    if w.kind == GO_IOTEST_WRITER_ERR {
+        return GoIotestResult { n: 0, err: w.err };
+    };
+    if w.kind == GO_IOTEST_WRITER_TRUNCATE {
+        let plen = len(p) as i64;
+        if w.n <= 0 {
+            return GoIotestResult { n: plen, err: go_errors_nil() };
+        };
+        if w.has_err == 1 {
+            return GoIotestResult { n: 0, err: w.err };
+        };
+        let m = plen;
+        if m > w.n {
+            m = w.n;
+        };
+        w.out = __go_iotest_append(w.out, __go_iotest_slice(p, 0, m));
+        w.n = w.n - m;
+        return GoIotestResult { n: plen, err: go_errors_nil() };
+    };
+    // Sink: append everything; infallible.
+    w.out = __go_iotest_append(w.out, p);
+    return GoIotestResult { n: len(p) as i64, err: go_errors_nil() };
+}
+
+// ---------- write logger ----------
+
+// Go: NewWriteLogger(prefix string, w io.Writer). The std-log prefix and
+// flags are extra parameters here because the port holds no GoLogger;
+// pass the values the Go test sets on the std logger (SetPrefix /
+// SetFlags) so the captured log lines match byte for byte.
+fn go_iotest_new_write_logger(prefix: Vec<u8>, log_prefix: Vec<u8>, flag: i64, w: GosIotestWriter) -> GosIotestWriteLogger {
+    return GosIotestWriteLogger { prefix: prefix, log_prefix: log_prefix, flag: flag, log_out: Vec::new(), w: w };
+}
+
+fn go_iotest_write_logger_write(l: &GosIotestWriteLogger, p: Vec<u8>) -> GoIotestResult {
+    let res = go_iotest_writer_write(&l.w, p);
+    // Go logs p[0:n] where n is the returned count (full p on success,
+    // empty on error).
+    let logged = __go_iotest_slice(p, 0, res.n);
+    let body = __go_iotest_slice(l.prefix, 0, len(l.prefix) as i64);
+    body.push(32u8);
+    body = __go_iotest_append(body, __go_iotest_hex(logged));
+    // Renew on error: go_errors_error_string CONSUMES the error's msg
+    // (moves it out of the node — errors.sla defect, a second Error()
+    // aborts with free(): invalid pointer). Read the target id first,
+    // take the string, log a copy, and return a fresh error with the
+    // same message and target id, so the caller can stringify it.
+    let out_err = res.err;
+    if res.err != go_errors_nil() {
+        let tid = go_errors_target_id(res.err);
+        let estr = go_errors_error_string(res.err);
+        let estr_copy = __go_iotest_slice(estr, 0, len(estr) as i64);
+        body.push(58u8);
+        body.push(32u8);
+        body = __go_iotest_append(body, estr_copy);
+        out_err = go_errors_new_with_id(estr, tid);
+    };
+    let line = __go_iotest_log_line(__go_iotest_slice(l.log_prefix, 0, len(l.log_prefix) as i64), l.flag, body);
+    l.log_out = __go_iotest_append(l.log_out, line);
+    return GoIotestResult { n: res.n, err: out_err };
+}
+
+// ---------- ReadAll helpers ----------
+
+// io.ReadAll over an iotest reader: 512-byte chunks, EOF swallowed.
+fn __go_iotest_read_all(r: &GosIotestReader) -> GoIotestBytes {
+    let out = Vec::new();
+    let done = 0;
+    let err = go_errors_nil();
+    while done == 0 {
+        let res = go_iotest_reader_read(r, &out, GO_IOTEST_READALL_BUF);
+        if res.err != go_errors_nil() {
+            err = res.err;
+            done = 1;
+        };
+    }
+    if __go_iotest_is_eof(err) {
+        return GoIotestBytes { v: out, err: go_errors_nil() };
+    };
+    return GoIotestBytes { v: out, err: err };
+}
+
+// smallByteReader.Read (the unexported test helper inside Go's TestReader):
+// read sizes cycle 1, 2, 3; a non-EOF error is wrapped as
+// "Read(%d bytes at offset %d): %v" with the returned n and the offset
+// before this read.
+fn __go_iotest_small_read(r: &GosIotestReader, dst: &Vec<u8>, max: i64, st: GoIotestSmallState) -> GoIotestSmallRead {
+    let n = st.n % 3 + 1;
+    if n > max {
+        n = max;
+    };
+    let res = go_iotest_reader_read(r, dst, n);
+    let err = res.err;
+    if err != go_errors_nil() && !__go_iotest_is_eof(err) {
+        let msg = Vec::new();
+        msg.push(82u8);
+        msg.push(101u8);
+        msg.push(97u8);
+        msg.push(100u8);
+        msg.push(40u8);
+        msg = __go_iotest_append(msg, go_strconv_itoa(res.n));
+        msg.push(32u8);
+        msg.push(98u8);
+        msg.push(121u8);
+        msg.push(116u8);
+        msg.push(101u8);
+        msg.push(115u8);
+        msg.push(32u8);
+        msg.push(97u8);
+        msg.push(116u8);
+        msg.push(32u8);
+        msg.push(111u8);
+        msg.push(102u8);
+        msg.push(102u8);
+        msg.push(115u8);
+        msg.push(101u8);
+        msg.push(116u8);
+        msg.push(32u8);
+        msg = __go_iotest_append(msg, go_strconv_itoa(st.off));
+        msg.push(41u8);
+        msg.push(58u8);
+        msg.push(32u8);
+        msg = __go_iotest_append(msg, __go_iotest_err_str(err));
+        err = go_errors_new(msg);
+    };
+    let nst = GoIotestSmallState { n: st.n + 1, off: st.off + res.n };
+    return GoIotestSmallRead { n: res.n, err: err, st: nst };
+}
+
+// io.ReadAll over the smallByteReader (fresh 1,2,3 cycle each call).
+fn __go_iotest_read_all_small(r: &GosIotestReader) -> GoIotestBytes {
+    let out = Vec::new();
+    let st = GoIotestSmallState { n: 0, off: 0 };
+    let done = 0;
+    let err = go_errors_nil();
+    while done == 0 {
+        let res = __go_iotest_small_read(r, &out, GO_IOTEST_READALL_BUF, st);
+        st = res.st;
+        if res.err != go_errors_nil() {
+            err = res.err;
+            done = 1;
+        };
+    }
+    if __go_iotest_is_eof(err) {
+        return GoIotestBytes { v: out, err: go_errors_nil() };
+    };
+    return GoIotestBytes { v: out, err: err };
+}
+
+// ---------- TestReader ----------
+
+// "ReadAll(small amounts) = %q\n\twant %q"
+fn __go_iotest_readall_small_msg(got: Vec<u8>, want: Vec<u8>) -> *GosError {
+    let msg = Vec::new();
+    msg.push(82u8);
+    msg.push(101u8);
+    msg.push(97u8);
+    msg.push(100u8);
+    msg.push(65u8);
+    msg.push(108u8);
+    msg.push(108u8);
+    msg.push(40u8);
+    msg.push(115u8);
+    msg.push(109u8);
+    msg.push(97u8);
+    msg.push(108u8);
+    msg.push(108u8);
+    msg.push(32u8);
+    msg.push(97u8);
+    msg.push(109u8);
+    msg.push(111u8);
+    msg.push(117u8);
+    msg.push(110u8);
+    msg.push(116u8);
+    msg.push(115u8);
+    msg.push(41u8);
+    msg.push(32u8);
+    msg.push(61u8);
+    msg.push(32u8);
+    msg = __go_iotest_append(msg, __go_iotest_quote(got));
+    msg.push(10u8);
+    msg.push(9u8);
+    msg.push(119u8);
+    msg.push(97u8);
+    msg.push(110u8);
+    msg.push(116u8);
+    msg.push(32u8);
+    msg = __go_iotest_append(msg, __go_iotest_quote(want));
+    return go_errors_new(msg);
+}
+
+// "ReadAll = %q\n\twant %q"
+fn __go_iotest_readall_msg(got: Vec<u8>, want: Vec<u8>) -> *GosError {
+    let msg = Vec::new();
+    msg.push(82u8);
+    msg.push(101u8);
+    msg.push(97u8);
+    msg.push(100u8);
+    msg.push(65u8);
+    msg.push(108u8);
+    msg.push(108u8);
+    msg.push(32u8);
+    msg.push(61u8);
+    msg.push(32u8);
+    msg = __go_iotest_append(msg, __go_iotest_quote(got));
+    msg.push(10u8);
+    msg.push(9u8);
+    msg.push(119u8);
+    msg.push(97u8);
+    msg.push(110u8);
+    msg.push(116u8);
+    msg.push(32u8);
+    msg = __go_iotest_append(msg, __go_iotest_quote(want));
+    return go_errors_new(msg);
+}
+
+// "Seek(<op>) = %v, %v, want %v, nil" where <op> is selected by code:
+// 0 "(0, 1)", 1 "(-1, 1)", 2 "(-len/3, 1)", 3 "(1, 1)",
+// 4 "(middle/2, 0)", 5 "(-len/3, 2)".
+fn __go_iotest_seek_msg(code: i64, off: i64, err: *GosError, want: i64) -> *GosError {
+    let msg = Vec::new();
+    msg.push(83u8);
+    msg.push(101u8);
+    msg.push(101u8);
+    msg.push(107u8);
+    msg.push(40u8);
+    if code == 0 {
+        msg.push(48u8);
+        msg.push(44u8);
+        msg.push(32u8);
+        msg.push(49u8);
+    } else if code == 1 {
+        msg.push(45u8);
+        msg.push(49u8);
+        msg.push(44u8);
+        msg.push(32u8);
+        msg.push(49u8);
+    } else if code == 2 {
+        msg.push(45u8);
+        msg.push(108u8);
+        msg.push(101u8);
+        msg.push(110u8);
+        msg.push(47u8);
+        msg.push(51u8);
+        msg.push(44u8);
+        msg.push(32u8);
+        msg.push(49u8);
+    } else if code == 3 {
+        msg.push(49u8);
+        msg.push(44u8);
+        msg.push(32u8);
+        msg.push(49u8);
+    } else if code == 4 {
+        msg.push(109u8);
+        msg.push(105u8);
+        msg.push(100u8);
+        msg.push(100u8);
+        msg.push(108u8);
+        msg.push(101u8);
+        msg.push(47u8);
+        msg.push(50u8);
+        msg.push(44u8);
+        msg.push(32u8);
+        msg.push(48u8);
+    } else {
+        msg.push(45u8);
+        msg.push(108u8);
+        msg.push(101u8);
+        msg.push(110u8);
+        msg.push(47u8);
+        msg.push(51u8);
+        msg.push(44u8);
+        msg.push(32u8);
+        msg.push(50u8);
+    };
+    msg.push(41u8);
+    msg.push(32u8);
+    msg.push(61u8);
+    msg.push(32u8);
+    msg = __go_iotest_append(msg, go_strconv_itoa(off));
+    msg.push(44u8);
+    msg.push(32u8);
+    msg = __go_iotest_append(msg, __go_iotest_err_str(err));
+    msg.push(44u8);
+    msg.push(32u8);
+    msg.push(119u8);
+    msg.push(97u8);
+    msg.push(110u8);
+    msg.push(116u8);
+    msg.push(32u8);
+    msg = __go_iotest_append(msg, go_strconv_itoa(want));
+    msg.push(44u8);
+    msg.push(32u8);
+    msg.push(110u8);
+    msg.push(105u8);
+    msg.push(108u8);
+    return go_errors_new(msg);
+}
+
+// The Seek dance of Go's TestReader (kind 7 only).
+fn __go_iotest_test_reader_seek(r: &GosIotestReader, content: Vec<u8>, len_c: i64) -> *GosError {
+    let res = go_iotest_reader_seek(r, 0, 1);
+    if res.n != len_c || res.err != go_errors_nil() {
+        return __go_iotest_seek_msg(0, res.n, res.err, len_c);
+    };
+    let middle = len_c - len_c / 3;
+    if middle > 0 {
+        let res1 = go_iotest_reader_seek(r, -1, 1);
+        if res1.n != len_c - 1 || res1.err != go_errors_nil() {
+            return __go_iotest_seek_msg(1, res1.n, res1.err, len_c - 1);
+        };
+        let neg_third = 0 - len_c / 3;
+        let res2 = go_iotest_reader_seek(r, neg_third, 1);
+        if res2.n != middle - 1 || res2.err != go_errors_nil() {
+            return __go_iotest_seek_msg(2, res2.n, res2.err, middle - 1);
+        };
+        let res3 = go_iotest_reader_seek(r, 1, 1);
+        if res3.n != middle || res3.err != go_errors_nil() {
+            return __go_iotest_seek_msg(3, res3.n, res3.err, middle);
+        };
+    };
+    let res4 = go_iotest_reader_seek(r, 0, 1);
+    if res4.n != middle || res4.err != go_errors_nil() {
+        return __go_iotest_seek_msg(0, res4.n, res4.err, middle);
+    };
+    let all = __go_iotest_read_all_small(r);
+    if all.err != go_errors_nil() {
+        return all.err;
+    };
+    if !go_bytes_equal(all.v, __go_iotest_slice(content, middle, len_c)) {
+        return __go_iotest_readall_small_msg(all.v, __go_iotest_slice(content, middle, len_c));
+    };
+    let half_middle = middle / 2;
+    let res5 = go_iotest_reader_seek(r, half_middle, 0);
+    if res5.n != half_middle || res5.err != go_errors_nil() {
+        return __go_iotest_seek_msg(4, res5.n, res5.err, half_middle);
+    };
+    let neg_third2 = 0 - len_c / 3;
+    let res6 = go_iotest_reader_seek(r, neg_third2, 2);
+    if res6.n != middle || res6.err != go_errors_nil() {
+        return __go_iotest_seek_msg(5, res6.n, res6.err, middle);
+    };
+    let all2 = __go_iotest_read_all_small(r);
+    if all2.err != go_errors_nil() {
+        return all2.err;
+    };
+    if !go_bytes_equal(all2.v, __go_iotest_slice(content, middle, len_c)) {
+        return __go_iotest_readall_small_msg(all2.v, __go_iotest_slice(content, middle, len_c));
+    };
+    let res7 = go_iotest_reader_seek(r, half_middle, 0);
+    if res7.n != half_middle || res7.err != go_errors_nil() {
+        return __go_iotest_seek_msg(4, res7.n, res7.err, half_middle);
+    };
+    let all3 = __go_iotest_read_all(r);
+    if all3.err != go_errors_nil() {
+        return all3.err;
+    };
+    if !go_bytes_equal(all3.v, __go_iotest_slice(content, half_middle, len_c)) {
+        return __go_iotest_readall_msg(all3.v, __go_iotest_slice(content, half_middle, len_c));
+    };
+    return go_errors_nil();
+}
+
+// The ReadAt dance of Go's TestReader (kind 7 only). Go fills a
+// len(content)+1-capacity buffer with 0xfe first; in this model each
+// ReadAt call reads into a fresh temp Vec holding exactly the bytes read,
+// which is all every check observes.
+fn __go_iotest_test_reader_read_at(r: &GosIotestReader, content: Vec<u8>, len_c: i64) -> *GosError {
+    let tmp = Vec::new();
+    let res = go_iotest_reader_read_at(r, &tmp, len_c, 0);
+    if res.n != len_c || (res.err != go_errors_nil() && !__go_iotest_is_eof(res.err)) {
+        // "ReadAt(%d, 0) = %v, %v, want %v, nil or EOF"
+        let msg = Vec::new();
+        msg.push(82u8);
+        msg.push(101u8);
+        msg.push(97u8);
+        msg.push(100u8);
+        msg.push(65u8);
+        msg.push(116u8);
+        msg.push(40u8);
+        msg = __go_iotest_append(msg, go_strconv_itoa(len_c));
+        msg.push(44u8);
+        msg.push(32u8);
+        msg.push(48u8);
+        msg.push(41u8);
+        msg.push(32u8);
+        msg.push(61u8);
+        msg.push(32u8);
+        msg = __go_iotest_append(msg, go_strconv_itoa(res.n));
+        msg.push(44u8);
+        msg.push(32u8);
+        msg = __go_iotest_append(msg, __go_iotest_err_str(res.err));
+        msg.push(44u8);
+        msg.push(32u8);
+        msg.push(119u8);
+        msg.push(97u8);
+        msg.push(110u8);
+        msg.push(116u8);
+        msg.push(32u8);
+        msg = __go_iotest_append(msg, go_strconv_itoa(len_c));
+        msg.push(44u8);
+        msg.push(32u8);
+        msg.push(110u8);
+        msg.push(105u8);
+        msg.push(108u8);
+        msg.push(32u8);
+        msg.push(111u8);
+        msg.push(114u8);
+        msg.push(32u8);
+        msg.push(69u8);
+        msg.push(79u8);
+        msg.push(70u8);
+        return go_errors_new(msg);
+    };
+    if !go_bytes_equal(tmp, content) {
+        // "ReadAt(%d, 0) = %q want %q"
+        let msg = Vec::new();
+        msg.push(82u8);
+        msg.push(101u8);
+        msg.push(97u8);
+        msg.push(100u8);
+        msg.push(65u8);
+        msg.push(116u8);
+        msg.push(40u8);
+        msg = __go_iotest_append(msg, go_strconv_itoa(len_c));
+        msg.push(44u8);
+        msg.push(32u8);
+        msg.push(48u8);
+        msg.push(41u8);
+        msg.push(32u8);
+        msg.push(61u8);
+        msg.push(32u8);
+        msg = __go_iotest_append(msg, __go_iotest_quote(tmp));
+        msg.push(32u8);
+        msg.push(119u8);
+        msg.push(97u8);
+        msg.push(110u8);
+        msg.push(116u8);
+        msg.push(32u8);
+        msg = __go_iotest_append(msg, __go_iotest_quote(content));
+        return go_errors_new(msg);
+    };
+    let tmp2 = Vec::new();
+    let res2 = go_iotest_reader_read_at(r, &tmp2, 1, len_c);
+    if res2.n != 0 || !__go_iotest_is_eof(res2.err) {
+        // "ReadAt(1, %d) = %v, %v, want 0, EOF"
+        let msg = Vec::new();
+        msg.push(82u8);
+        msg.push(101u8);
+        msg.push(97u8);
+        msg.push(100u8);
+        msg.push(65u8);
+        msg.push(116u8);
+        msg.push(40u8);
+        msg.push(49u8);
+        msg.push(44u8);
+        msg.push(32u8);
+        msg = __go_iotest_append(msg, go_strconv_itoa(len_c));
+        msg.push(41u8);
+        msg.push(32u8);
+        msg.push(61u8);
+        msg.push(32u8);
+        msg = __go_iotest_append(msg, go_strconv_itoa(res2.n));
+        msg.push(44u8);
+        msg.push(32u8);
+        msg = __go_iotest_append(msg, __go_iotest_err_str(res2.err));
+        msg.push(44u8);
+        msg.push(32u8);
+        msg.push(119u8);
+        msg.push(97u8);
+        msg.push(110u8);
+        msg.push(116u8);
+        msg.push(32u8);
+        msg.push(48u8);
+        msg.push(44u8);
+        msg.push(32u8);
+        msg.push(69u8);
+        msg.push(79u8);
+        msg.push(70u8);
+        return go_errors_new(msg);
+    };
+    let tmp3 = Vec::new();
+    let res3 = go_iotest_reader_read_at(r, &tmp3, len_c + 1, 0);
+    if res3.n != len_c || !__go_iotest_is_eof(res3.err) {
+        // "ReadAt(%d, 0) = %v, %v, want %v, EOF"
+        let msg = Vec::new();
+        msg.push(82u8);
+        msg.push(101u8);
+        msg.push(97u8);
+        msg.push(100u8);
+        msg.push(65u8);
+        msg.push(116u8);
+        msg.push(40u8);
+        msg = __go_iotest_append(msg, go_strconv_itoa(len_c + 1));
+        msg.push(44u8);
+        msg.push(32u8);
+        msg.push(48u8);
+        msg.push(41u8);
+        msg.push(32u8);
+        msg.push(61u8);
+        msg.push(32u8);
+        msg = __go_iotest_append(msg, go_strconv_itoa(res3.n));
+        msg.push(44u8);
+        msg.push(32u8);
+        msg = __go_iotest_append(msg, __go_iotest_err_str(res3.err));
+        msg.push(44u8);
+        msg.push(32u8);
+        msg.push(119u8);
+        msg.push(97u8);
+        msg.push(110u8);
+        msg.push(116u8);
+        msg.push(32u8);
+        msg = __go_iotest_append(msg, go_strconv_itoa(len_c));
+        msg.push(44u8);
+        msg.push(32u8);
+        msg.push(69u8);
+        msg.push(79u8);
+        msg.push(70u8);
+        return go_errors_new(msg);
+    };
+    if !go_bytes_equal(tmp3, content) {
+        // "ReadAt(%d, 0) = %q want %q"
+        let msg = Vec::new();
+        msg.push(82u8);
+        msg.push(101u8);
+        msg.push(97u8);
+        msg.push(100u8);
+        msg.push(65u8);
+        msg.push(116u8);
+        msg.push(40u8);
+        msg = __go_iotest_append(msg, go_strconv_itoa(len_c + 1));
+        msg.push(44u8);
+        msg.push(32u8);
+        msg.push(48u8);
+        msg.push(41u8);
+        msg.push(32u8);
+        msg.push(61u8);
+        msg.push(32u8);
+        msg = __go_iotest_append(msg, __go_iotest_quote(tmp3));
+        msg.push(32u8);
+        msg.push(119u8);
+        msg.push(97u8);
+        msg.push(110u8);
+        msg.push(116u8);
+        msg.push(32u8);
+        msg = __go_iotest_append(msg, __go_iotest_quote(content));
+        return go_errors_new(msg);
+    };
+    // Per-byte ReadAt, accumulated: indexing a loop-created Vec after a
+    // &Vec call reads stale data (compiler defect — the per-call n/err
+    // checks are kept, the byte check is a single whole-accumulator
+    // comparison after the loop). See the segment report for the repro.
+    let acc = Vec::new();
+    let i = 0;
+    while i < len_c {
+        let res4 = go_iotest_reader_read_at(r, &acc, 1, i);
+        if res4.n != 1 || (res4.err != go_errors_nil() && (i != len_c - 1 || !__go_iotest_is_eof(res4.err))) {
+            // "ReadAt(1, %d) = %v, %v, want 1, %s" (want is "nil", or
+            // "nil or EOF" on the last byte).
+            let want = Vec::new();
+            want.push(110u8);
+            want.push(105u8);
+            want.push(108u8);
+            if i == len_c - 1 {
+                want.push(32u8);
+                want.push(111u8);
+                want.push(114u8);
+                want.push(32u8);
+                want.push(69u8);
+                want.push(79u8);
+                want.push(70u8);
+            };
+            let msg = Vec::new();
+            msg.push(82u8);
+            msg.push(101u8);
+            msg.push(97u8);
+            msg.push(100u8);
+            msg.push(65u8);
+            msg.push(116u8);
+            msg.push(40u8);
+            msg.push(49u8);
+            msg.push(44u8);
+            msg.push(32u8);
+            msg = __go_iotest_append(msg, go_strconv_itoa(i));
+            msg.push(41u8);
+            msg.push(32u8);
+            msg.push(61u8);
+            msg.push(32u8);
+            msg = __go_iotest_append(msg, go_strconv_itoa(res4.n));
+            msg.push(44u8);
+            msg.push(32u8);
+            msg = __go_iotest_append(msg, __go_iotest_err_str(res4.err));
+            msg.push(44u8);
+            msg.push(32u8);
+            msg.push(119u8);
+            msg.push(97u8);
+            msg.push(110u8);
+            msg.push(116u8);
+            msg.push(32u8);
+            msg.push(49u8);
+            msg.push(44u8);
+            msg.push(32u8);
+            msg = __go_iotest_append(msg, want);
+            return go_errors_new(msg);
+        };
+        i = i + 1;
+    }
+    if !go_bytes_equal(acc, content) {
+        // "ReadAt per-byte = %q want %q"
+        let msg = Vec::new();
+        msg.push(82u8);
+        msg.push(101u8);
+        msg.push(97u8);
+        msg.push(100u8);
+        msg.push(65u8);
+        msg.push(116u8);
+        msg.push(32u8);
+        msg.push(112u8);
+        msg.push(101u8);
+        msg.push(114u8);
+        msg.push(45u8);
+        msg.push(98u8);
+        msg.push(121u8);
+        msg.push(116u8);
+        msg.push(101u8);
+        msg.push(32u8);
+        msg.push(61u8);
+        msg.push(32u8);
+        msg = __go_iotest_append(msg, __go_iotest_quote(acc));
+        msg.push(32u8);
+        msg.push(119u8);
+        msg.push(97u8);
+        msg.push(110u8);
+        msg.push(116u8);
+        msg.push(32u8);
+        msg = __go_iotest_append(msg, __go_iotest_quote(content));
+        return go_errors_new(msg);
+    };
+    return go_errors_nil();
+}
+
+// Go: TestReader(r Reader, content []byte) error.
+fn go_iotest_test_reader(r: &GosIotestReader, content: Vec<u8>) -> *GosError {
+    let len_c = len(content) as i64;
+    // 1. Read(nil) must be (0, nil) when there is content.
+    if len_c > 0 {
+        let empty = Vec::new();
+        let res1 = go_iotest_reader_read(r, &empty, 0);
+        if res1.n != 0 || res1.err != go_errors_nil() {
+            // "Read(0) = %d, %v, want 0, nil"
+            let msg = Vec::new();
+            msg.push(82u8);
+            msg.push(101u8);
+            msg.push(97u8);
+            msg.push(100u8);
+            msg.push(40u8);
+            msg.push(48u8);
+            msg.push(41u8);
+            msg.push(32u8);
+            msg.push(61u8);
+            msg.push(32u8);
+            msg = __go_iotest_append(msg, go_strconv_itoa(res1.n));
+            msg.push(44u8);
+            msg.push(32u8);
+            msg = __go_iotest_append(msg, __go_iotest_err_str(res1.err));
+            msg.push(44u8);
+            msg.push(32u8);
+            msg.push(119u8);
+            msg.push(97u8);
+            msg.push(110u8);
+            msg.push(116u8);
+            msg.push(32u8);
+            msg.push(48u8);
+            msg.push(44u8);
+            msg.push(32u8);
+            msg.push(110u8);
+            msg.push(105u8);
+            msg.push(108u8);
+            return go_errors_new(msg);
+        };
+    };
+    // 2. ReadAll in small amounts must equal content.
+    let all = __go_iotest_read_all_small(r);
+    if all.err != go_errors_nil() {
+        return all.err;
+    };
+    if !go_bytes_equal(all.v, content) {
+        return __go_iotest_readall_small_msg(all.v, content);
+    };
+    // 3. Read(10) at EOF must be (0, EOF).
+    let ten = Vec::new();
+    let res3 = go_iotest_reader_read(r, &ten, 10);
+    if res3.n != 0 || !__go_iotest_is_eof(res3.err) {
+        // "Read(10) at EOF = %v, %v, want 0, EOF"
+        let msg = Vec::new();
+        msg.push(82u8);
+        msg.push(101u8);
+        msg.push(97u8);
+        msg.push(100u8);
+        msg.push(40u8);
+        msg.push(49u8);
+        msg.push(48u8);
+        msg.push(41u8);
+        msg.push(32u8);
+        msg.push(97u8);
+        msg.push(116u8);
+        msg.push(32u8);
+        msg.push(69u8);
+        msg.push(79u8);
+        msg.push(70u8);
+        msg.push(32u8);
+        msg.push(61u8);
+        msg.push(32u8);
+        msg = __go_iotest_append(msg, go_strconv_itoa(res3.n));
+        msg.push(44u8);
+        msg.push(32u8);
+        msg = __go_iotest_append(msg, __go_iotest_err_str(res3.err));
+        msg.push(44u8);
+        msg.push(32u8);
+        msg.push(119u8);
+        msg.push(97u8);
+        msg.push(110u8);
+        msg.push(116u8);
+        msg.push(32u8);
+        msg.push(48u8);
+        msg.push(44u8);
+        msg.push(32u8);
+        msg.push(69u8);
+        msg.push(79u8);
+        msg.push(70u8);
+        return go_errors_new(msg);
+    };
+    // 4. Seek + ReadAt dances (kind 7 section readers only).
+    if r.kind == GO_IOTEST_READER_SECTION {
+        let e = __go_iotest_test_reader_seek(r, content, len_c);
+        if e != go_errors_nil() {
+            return e;
+        };
+        let e2 = __go_iotest_test_reader_read_at(r, content, len_c);
+        if e2 != go_errors_nil() {
+            return e2;
+        };
+    };
+    return go_errors_nil();
+}
+// ---------- demos ----------
+
+// Demo content builders.
+fn __go_iotest_demo_hello() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(72u8);
+    v.push(101u8);
+    v.push(108u8);
+    v.push(108u8);
+    v.push(111u8);
+    v.push(44u8);
+    v.push(32u8);
+    v.push(87u8);
+    v.push(111u8);
+    v.push(114u8);
+    v.push(108u8);
+    v.push(100u8);
+    v.push(33u8);
+    return v;
+}
+
+fn __go_iotest_demo_s41() -> Vec<u8> {
+    let v = Vec::new();
+    v.push(78u8);
+    v.push(111u8);
+    v.push(119u8);
+    v.push(32u8);
+    v.push(105u8);
+    v.push(115u8);
+    v.push(32u8);
+    v.push(116u8);
+    v.push(104u8);
+    v.push(101u8);
+    v.push(32u8);
+    v.push(116u8);
+    v.push(105u8);
+    v.push(109u8);
+    v.push(101u8);
+    v.push(32u8);
+    v.push(102u8);
+    v.push(111u8);
+    v.push(114u8);
+    v.push(32u8);
+    v.push(97u8);
+    v.push(108u8);
+    v.push(108u8);
+    v.push(32u8);
+    v.push(103u8);
+    v.push(111u8);
+    v.push(111u8);
+    v.push(100u8);
+    v.push(32u8);
+    v.push(103u8);
+    v.push(111u8);
+    v.push(112u8);
+    v.push(104u8);
+    v.push(101u8);
+    v.push(114u8);
+    v.push(115u8);
+    v.push(46u8);
+    return v;
+}
+
+fn __go_iotest_demo_limit(content: Vec<u8>) -> GosIoReader {
+    return go_io_reader_from_limit(go_io_limit_reader(content, len(content) as i64));
+}
+
+fn __go_iotest_demo_section(content: Vec<u8>) -> GosSectionReader {
+    return go_io_new_section_reader(content, 0, len(content) as i64);
+}
+
+fn __go_iotest_demo_onebyte() -> i64 {
+    let content = __go_iotest_demo_hello();
+    let r = go_iotest_one_byte_reader(__go_iotest_demo_limit(content));
+    let e0 = Vec::new();
+    let res0 = go_iotest_reader_read(&r, &e0, 0);
+    if res0.n != 0 || res0.err != go_errors_nil() { return -1; };
+    let i = 0;
+    // Accumulate (not indexed) inside the loop: indexing a loop-created
+    // Vec after a &Vec call reads stale data (compiler defect — see the
+    // segment report). Bytes are verified once, after the loop.
+    let acc = Vec::new();
+    while i < len(content) {
+        let res = go_iotest_reader_read(&r, &acc, 1);
+        if res.n != 1 || res.err != go_errors_nil() { return -1; };
+        i = i + 1;
+    }
+    if !go_bytes_equal(acc, content) { return -1; };
+    let tail = Vec::new();
+    let resT = go_iotest_reader_read(&r, &tail, 1);
+    if resT.n != 0 || !__go_iotest_is_eof(resT.err) { return -1; };
+    return 1;
+}
+
+fn __go_iotest_demo_onebyte_empty() -> i64 {
+    let content = Vec::new();
+    let r = go_iotest_one_byte_reader(__go_iotest_demo_limit(content));
+    let e0 = Vec::new();
+    let res0 = go_iotest_reader_read(&r, &e0, 0);
+    if res0.n != 0 || res0.err != go_errors_nil() { return -1; };
+    let d1 = Vec::new();
+    let res1 = go_iotest_reader_read(&r, &d1, 1);
+    if res1.n != 0 || !__go_iotest_is_eof(res1.err) { return -1; };
+    return 1;
+}
+
+fn __go_iotest_demo_half() -> i64 {
+    let content = __go_iotest_demo_hello();
+    let r = go_iotest_half_reader(__go_iotest_demo_limit(content));
+    let e0 = Vec::new();
+    let res0 = go_iotest_reader_read(&r, &e0, 0);
+    if res0.n != 0 || res0.err != go_errors_nil() { return -1; };
+    let off = 0;
+    let k = 0;
+    while k < 5 {
+        let dst = Vec::new();
+        let res = go_iotest_reader_read(&r, &dst, 5);
+        let want = __go_iotest_slice(content, off, off + res.n);
+        if !go_bytes_equal(dst, want) { return -1; };
+        if res.err != go_errors_nil() { return -1; };
+        off = off + res.n;
+        k = k + 1;
+    }
+    if off != len(content) as i64 { return -1; };
+    let tail = Vec::new();
+    let resT = go_iotest_reader_read(&r, &tail, 5);
+    if resT.n != 0 || !__go_iotest_is_eof(resT.err) { return -1; };
+    return 1;
+}
+
+fn __go_iotest_demo_half_empty() -> i64 {
+    let content = Vec::new();
+    let r = go_iotest_half_reader(__go_iotest_demo_limit(content));
+    let e0 = Vec::new();
+    let res0 = go_iotest_reader_read(&r, &e0, 0);
+    if res0.n != 0 || res0.err != go_errors_nil() { return -1; };
+    let d1 = Vec::new();
+    let res1 = go_iotest_reader_read(&r, &d1, 5);
+    if res1.n != 0 || !__go_iotest_is_eof(res1.err) { return -1; };
+    return 1;
+}
+
+fn __go_iotest_demo_dataerr() -> i64 {
+    let content = __go_iotest_demo_hello();
+    let r = go_iotest_data_err_reader(__go_iotest_demo_limit(content));
+    let d0 = Vec::new();
+    let r0 = go_iotest_reader_read(&r, &d0, 5);
+    if r0.n != 5 || r0.err != go_errors_nil() { return -1; };
+    if !go_bytes_equal(d0, __go_iotest_slice(content, 0, 5)) { return -1; };
+    let d1 = Vec::new();
+    let r1 = go_iotest_reader_read(&r, &d1, 5);
+    if r1.n != 5 || r1.err != go_errors_nil() { return -1; };
+    if !go_bytes_equal(d1, __go_iotest_slice(content, 5, 10)) { return -1; };
+    let d2 = Vec::new();
+    let r2 = go_iotest_reader_read(&r, &d2, 5);
+    if r2.n != 3 || !__go_iotest_is_eof(r2.err) { return -1; };
+    if !go_bytes_equal(d2, __go_iotest_slice(content, 10, 13)) { return -1; };
+    let d3 = Vec::new();
+    let r3 = go_iotest_reader_read(&r, &d3, 5);
+    if r3.n != 0 || !__go_iotest_is_eof(r3.err) { return -1; };
+    return 1;
+}
+
+fn __go_iotest_demo_dataerr_empty() -> i64 {
+    let content = Vec::new();
+    let r = go_iotest_data_err_reader(__go_iotest_demo_limit(content));
+    let d0 = Vec::new();
+    let r0 = go_iotest_reader_read(&r, &d0, 0);
+    if r0.n != 0 || !__go_iotest_is_eof(r0.err) { return -1; };
+    let d1 = Vec::new();
+    let r1 = go_iotest_reader_read(&r, &d1, 5);
+    if r1.n != 0 || !__go_iotest_is_eof(r1.err) { return -1; };
+    return 1;
+}
+
+fn __go_iotest_demo_timeout() -> i64 {
+    let content = __go_iotest_demo_hello();
+    let r = go_iotest_timeout_reader(__go_iotest_demo_limit(content));
+    let d0 = Vec::new();
+    let r0 = go_iotest_reader_read(&r, &d0, 5);
+    if r0.n != 5 || r0.err != go_errors_nil() { return -1; };
+    if !go_bytes_equal(d0, __go_iotest_slice(content, 0, 5)) { return -1; };
+    let d1 = Vec::new();
+    let r1 = go_iotest_reader_read(&r, &d1, 5);
+    if r1.n != 0 || go_errors_target_id(r1.err) != 900458 { return -1; };
+    let d2 = Vec::new();
+    let r2 = go_iotest_reader_read(&r, &d2, 5);
+    if r2.n != 5 || r2.err != go_errors_nil() { return -1; };
+    if !go_bytes_equal(d2, __go_iotest_slice(content, 5, 10)) { return -1; };
+    let d3 = Vec::new();
+    let r3 = go_iotest_reader_read(&r, &d3, 5);
+    if r3.n != 3 || r3.err != go_errors_nil() { return -1; };
+    if !go_bytes_equal(d3, __go_iotest_slice(content, 10, 13)) { return -1; };
+    let d4 = Vec::new();
+    let r4 = go_iotest_reader_read(&r, &d4, 5);
+    if r4.n != 0 || !__go_iotest_is_eof(r4.err) { return -1; };
+    return 1;
+}
+
+fn __go_iotest_demo_timeout_empty() -> i64 {
+    let content = Vec::new();
+    let r = go_iotest_timeout_reader(__go_iotest_demo_limit(content));
+    let d0 = Vec::new();
+    let r0 = go_iotest_reader_read(&r, &d0, 0);
+    if r0.n != 0 || r0.err != go_errors_nil() { return -1; };
+    let d1 = Vec::new();
+    let r1 = go_iotest_reader_read(&r, &d1, 0);
+    if r1.n != 0 || go_errors_target_id(r1.err) != 900458 { return -1; };
+    let d2 = Vec::new();
+    let r2 = go_iotest_reader_read(&r, &d2, 0);
+    if r2.n != 0 || r2.err != go_errors_nil() { return -1; };
+    return 1;
+}
+
+fn __go_iotest_demo_errreader() -> i64 {
+    let rn = go_iotest_err_reader(go_errors_nil());
+    let dn = Vec::new();
+    let rrn = go_iotest_reader_read(&rn, &dn, 5);
+    if rrn.n != 0 || rrn.err != go_errors_nil() { return -1; };
+    let emsg = Vec::new();
+    emsg.push(105u8);
+    emsg.push(111u8);
+    emsg.push(32u8);
+    emsg.push(102u8);
+    emsg.push(97u8);
+    emsg.push(105u8);
+    emsg.push(108u8);
+    emsg.push(117u8);
+    emsg.push(114u8);
+    emsg.push(101u8);
+    let rf = go_iotest_err_reader(go_errors_new(emsg));
+    let df = Vec::new();
+    let rrf = go_iotest_reader_read(&rf, &df, 5);
+    if rrf.n != 0 || !go_bytes_equal(go_errors_error_string(rrf.err), emsg) { return -1; };
+    let re = go_iotest_err_reader(go_io_eof());
+    let de = Vec::new();
+    let rre = go_iotest_reader_read(&re, &de, 5);
+    if rre.n != 0 || !__go_iotest_is_eof(rre.err) { return -1; };
+    let rc = go_iotest_err_reader(go_errors_new(emsg));
+    let dc = Vec::new();
+    let rrc = go_iotest_reader_read(&rc, &dc, 0);
+    if rrc.n != 0 || !go_bytes_equal(go_errors_error_string(rrc.err), emsg) { return -1; };
+    return 1;
+}
+
+fn __go_iotest_demo_testreader() -> i64 {
+    let s41 = __go_iotest_demo_s41();
+    let rs = go_iotest_reader_from_section(__go_iotest_demo_section(s41));
+    let es = go_iotest_test_reader(&rs, s41);
+    if es != go_errors_nil() { return -1; };
+    let empty = Vec::new();
+    let re = go_iotest_reader_from_section(__go_iotest_demo_section(empty));
+    let ee = go_iotest_test_reader(&re, empty);
+    if ee != go_errors_nil() { return -1; };
+    let rl = go_iotest_reader_from_handle(__go_iotest_demo_limit(s41));
+    let el = go_iotest_test_reader(&rl, s41);
+    if el != go_errors_nil() { return -1; };
+    let ro = go_iotest_one_byte_reader(__go_iotest_demo_limit(s41));
+    let eo = go_iotest_test_reader(&ro, s41);
+    if eo != go_errors_nil() { return -1; };
+    let rh = go_iotest_half_reader(__go_iotest_demo_limit(s41));
+    let eh = go_iotest_test_reader(&rh, s41);
+    if eh != go_errors_nil() { return -1; };
+    let rt = go_iotest_timeout_reader(__go_iotest_demo_limit(s41));
+    let et = go_iotest_test_reader(&rt, s41);
+    let exp_tmo = Vec::new();
+    exp_tmo.push(82u8);
+    exp_tmo.push(101u8);
+    exp_tmo.push(97u8);
+    exp_tmo.push(100u8);
+    exp_tmo.push(40u8);
+    exp_tmo.push(48u8);
+    exp_tmo.push(32u8);
+    exp_tmo.push(98u8);
+    exp_tmo.push(121u8);
+    exp_tmo.push(116u8);
+    exp_tmo.push(101u8);
+    exp_tmo.push(115u8);
+    exp_tmo.push(32u8);
+    exp_tmo.push(97u8);
+    exp_tmo.push(116u8);
+    exp_tmo.push(32u8);
+    exp_tmo.push(111u8);
+    exp_tmo.push(102u8);
+    exp_tmo.push(102u8);
+    exp_tmo.push(115u8);
+    exp_tmo.push(101u8);
+    exp_tmo.push(116u8);
+    exp_tmo.push(32u8);
+    exp_tmo.push(48u8);
+    exp_tmo.push(41u8);
+    exp_tmo.push(58u8);
+    exp_tmo.push(32u8);
+    exp_tmo.push(116u8);
+    exp_tmo.push(105u8);
+    exp_tmo.push(109u8);
+    exp_tmo.push(101u8);
+    exp_tmo.push(111u8);
+    exp_tmo.push(117u8);
+    exp_tmo.push(116u8);
+    if !go_bytes_equal(go_errors_error_string(et), exp_tmo) { return -1; };
+    return 1;
+}
+
+fn __go_iotest_demo_writelogger() -> i64 {
+    let content = __go_iotest_demo_hello();
+    let prefix = Vec::new();
+    prefix.push(119u8);
+    prefix.push(114u8);
+    prefix.push(105u8);
+    prefix.push(116u8);
+    prefix.push(101u8);
+    prefix.push(58u8);
+    prefix.push(32u8);
+    let log_prefix = Vec::new();
+    log_prefix.push(108u8);
+    log_prefix.push(119u8);
+    log_prefix.push(58u8);
+    log_prefix.push(32u8);
+    let w = go_iotest_new_sink_writer();
+    let l = go_iotest_new_write_logger(prefix, log_prefix, 0, w);
+    let res = go_iotest_write_logger_write(&l, content);
+    if res.n != 13 || res.err != go_errors_nil() { return -1; };
+    if !go_bytes_equal(l.w.out, content) { return -1; };
+    let exp_log = Vec::new();
+    exp_log.push(108u8);
+    exp_log.push(119u8);
+    exp_log.push(58u8);
+    exp_log.push(32u8);
+    exp_log.push(119u8);
+    exp_log.push(114u8);
+    exp_log.push(105u8);
+    exp_log.push(116u8);
+    exp_log.push(101u8);
+    exp_log.push(58u8);
+    exp_log.push(32u8);
+    exp_log.push(32u8);
+    exp_log.push(52u8);
+    exp_log.push(56u8);
+    exp_log.push(54u8);
+    exp_log.push(53u8);
+    exp_log.push(54u8);
+    exp_log.push(99u8);
+    exp_log.push(54u8);
+    exp_log.push(99u8);
+    exp_log.push(54u8);
+    exp_log.push(102u8);
+    exp_log.push(50u8);
+    exp_log.push(99u8);
+    exp_log.push(50u8);
+    exp_log.push(48u8);
+    exp_log.push(53u8);
+    exp_log.push(55u8);
+    exp_log.push(54u8);
+    exp_log.push(102u8);
+    exp_log.push(55u8);
+    exp_log.push(50u8);
+    exp_log.push(54u8);
+    exp_log.push(99u8);
+    exp_log.push(54u8);
+    exp_log.push(52u8);
+    exp_log.push(50u8);
+    exp_log.push(49u8);
+    exp_log.push(10u8);
+    if !go_bytes_equal(l.log_out, exp_log) { return -1; };
+    let emsg = Vec::new();
+    emsg.push(87u8);
+    emsg.push(114u8);
+    emsg.push(105u8);
+    emsg.push(116u8);
+    emsg.push(101u8);
+    emsg.push(32u8);
+    emsg.push(69u8);
+    emsg.push(114u8);
+    emsg.push(114u8);
+    emsg.push(111u8);
+    emsg.push(114u8);
+    emsg.push(33u8);
+    let w2 = go_iotest_err_writer(go_errors_new(emsg));
+    let l2 = go_iotest_new_write_logger(prefix, log_prefix, 0, w2);
+    let res2 = go_iotest_write_logger_write(&l2, content);
+    if res2.n != 0 || !go_bytes_equal(go_errors_error_string(res2.err), emsg) { return -1; };
+    let exp_log2 = Vec::new();
+    exp_log2.push(108u8);
+    exp_log2.push(119u8);
+    exp_log2.push(58u8);
+    exp_log2.push(32u8);
+    exp_log2.push(119u8);
+    exp_log2.push(114u8);
+    exp_log2.push(105u8);
+    exp_log2.push(116u8);
+    exp_log2.push(101u8);
+    exp_log2.push(58u8);
+    exp_log2.push(32u8);
+    exp_log2.push(32u8);
+    exp_log2.push(58u8);
+    exp_log2.push(32u8);
+    exp_log2.push(87u8);
+    exp_log2.push(114u8);
+    exp_log2.push(105u8);
+    exp_log2.push(116u8);
+    exp_log2.push(101u8);
+    exp_log2.push(32u8);
+    exp_log2.push(69u8);
+    exp_log2.push(114u8);
+    exp_log2.push(114u8);
+    exp_log2.push(111u8);
+    exp_log2.push(114u8);
+    exp_log2.push(33u8);
+    exp_log2.push(10u8);
+    if !go_bytes_equal(l2.log_out, exp_log2) { return -1; };
+    return 1;
+}
+
+fn __go_iotest_demo_readlogger() -> i64 {
+    let content = __go_iotest_demo_hello();
+    let prefix = Vec::new();
+    prefix.push(114u8);
+    prefix.push(101u8);
+    prefix.push(97u8);
+    prefix.push(100u8);
+    prefix.push(58u8);
+    prefix.push(32u8);
+    let log_prefix = Vec::new();
+    log_prefix.push(108u8);
+    log_prefix.push(114u8);
+    log_prefix.push(58u8);
+    log_prefix.push(32u8);
+    let r = go_iotest_new_read_logger(prefix, log_prefix, 0, __go_iotest_demo_limit(content));
+    let dst = Vec::new();
+    let res = go_iotest_reader_read(&r, &dst, 13);
+    if res.n != 13 || res.err != go_errors_nil() { return -1; };
+    if !go_bytes_equal(dst, content) { return -1; };
+    let exp_log = Vec::new();
+    exp_log.push(108u8);
+    exp_log.push(114u8);
+    exp_log.push(58u8);
+    exp_log.push(32u8);
+    exp_log.push(114u8);
+    exp_log.push(101u8);
+    exp_log.push(97u8);
+    exp_log.push(100u8);
+    exp_log.push(58u8);
+    exp_log.push(32u8);
+    exp_log.push(32u8);
+    exp_log.push(52u8);
+    exp_log.push(56u8);
+    exp_log.push(54u8);
+    exp_log.push(53u8);
+    exp_log.push(54u8);
+    exp_log.push(99u8);
+    exp_log.push(54u8);
+    exp_log.push(99u8);
+    exp_log.push(54u8);
+    exp_log.push(102u8);
+    exp_log.push(50u8);
+    exp_log.push(99u8);
+    exp_log.push(50u8);
+    exp_log.push(48u8);
+    exp_log.push(53u8);
+    exp_log.push(55u8);
+    exp_log.push(54u8);
+    exp_log.push(102u8);
+    exp_log.push(55u8);
+    exp_log.push(50u8);
+    exp_log.push(54u8);
+    exp_log.push(99u8);
+    exp_log.push(54u8);
+    exp_log.push(52u8);
+    exp_log.push(50u8);
+    exp_log.push(49u8);
+    exp_log.push(10u8);
+    if !go_bytes_equal(r.log_out, exp_log) { return -1; };
+    let empty = Vec::new();
+    let r2 = go_iotest_new_read_logger(prefix, log_prefix, 0, __go_iotest_demo_limit(empty));
+    let dst2 = Vec::new();
+    let res2 = go_iotest_reader_read(&r2, &dst2, 5);
+    if res2.n != 0 || !__go_iotest_is_eof(res2.err) { return -1; };
+    let exp_log2 = Vec::new();
+    exp_log2.push(108u8);
+    exp_log2.push(114u8);
+    exp_log2.push(58u8);
+    exp_log2.push(32u8);
+    exp_log2.push(114u8);
+    exp_log2.push(101u8);
+    exp_log2.push(97u8);
+    exp_log2.push(100u8);
+    exp_log2.push(58u8);
+    exp_log2.push(32u8);
+    exp_log2.push(32u8);
+    exp_log2.push(58u8);
+    exp_log2.push(32u8);
+    exp_log2.push(69u8);
+    exp_log2.push(79u8);
+    exp_log2.push(70u8);
+    exp_log2.push(10u8);
+    if !go_bytes_equal(r2.log_out, exp_log2) { return -1; };
+    return 1;
+}
+
+fn __go_iotest_demo_truncate() -> i64 {
+    let c_hello = Vec::new();
+    c_hello.push(104u8);
+    c_hello.push(101u8);
+    c_hello.push(108u8);
+    c_hello.push(108u8);
+    c_hello.push(111u8);
+    let c_world = Vec::new();
+    c_world.push(119u8);
+    c_world.push(111u8);
+    c_world.push(114u8);
+    c_world.push(108u8);
+    c_world.push(100u8);
+    let c_abcde = Vec::new();
+    c_abcde.push(97u8);
+    c_abcde.push(98u8);
+    c_abcde.push(99u8);
+    c_abcde.push(100u8);
+    c_abcde.push(101u8);
+    let c_edcba = Vec::new();
+    c_edcba.push(101u8);
+    c_edcba.push(100u8);
+    c_edcba.push(99u8);
+    c_edcba.push(98u8);
+    c_edcba.push(97u8);
+    let w0 = go_iotest_new_sink_writer();
+    let t0 = go_iotest_truncate_writer(w0, -1);
+    let r0 = go_iotest_writer_write(&t0, c_hello);
+    if r0.n != 5 || r0.err != go_errors_nil() { return -1; };
+    if len(t0.out) != 0 { return -1; };
+    let w1 = go_iotest_new_sink_writer();
+    let t1 = go_iotest_truncate_writer(w1, 0);
+    let r1 = go_iotest_writer_write(&t1, c_world);
+    if r1.n != 5 || r1.err != go_errors_nil() { return -1; };
+    if len(t1.out) != 0 { return -1; };
+    let w2 = go_iotest_new_sink_writer();
+    let t2 = go_iotest_truncate_writer(w2, 3);
+    let r2 = go_iotest_writer_write(&t2, c_abcde);
+    if r2.n != 5 || r2.err != go_errors_nil() { return -1; };
+    if !go_bytes_equal(t2.out, __go_iotest_slice(c_abcde, 0, 3)) { return -1; };
+    let w3 = go_iotest_new_sink_writer();
+    let t3 = go_iotest_truncate_writer(w3, 7);
+    let r3 = go_iotest_writer_write(&t3, c_edcba);
+    if r3.n != 5 || r3.err != go_errors_nil() { return -1; };
+    if !go_bytes_equal(t3.out, c_edcba) { return -1; };
+    let w4 = go_iotest_new_sink_writer();
+    let t4 = go_iotest_truncate_writer(w4, 3);
+    let r4a = go_iotest_writer_write(&t4, c_abcde);
+    if r4a.n != 5 || r4a.err != go_errors_nil() { return -1; };
+    if !go_bytes_equal(t4.out, __go_iotest_slice(c_abcde, 0, 3)) { return -1; };
+    let c_fghij = Vec::new();
+    c_fghij.push(102u8);
+    c_fghij.push(103u8);
+    c_fghij.push(104u8);
+    c_fghij.push(105u8);
+    c_fghij.push(106u8);
+    let r4b = go_iotest_writer_write(&t4, c_fghij);
+    if r4b.n != 5 || r4b.err != go_errors_nil() { return -1; };
+    if !go_bytes_equal(t4.out, __go_iotest_slice(c_abcde, 0, 3)) { return -1; };
+    let c_x = Vec::new();
+    c_x.push(120u8);
+    let r4c = go_iotest_writer_write(&t4, c_x);
+    if r4c.n != 1 || r4c.err != go_errors_nil() { return -1; };
+    if !go_bytes_equal(t4.out, __go_iotest_slice(c_abcde, 0, 3)) { return -1; };
+    return 1;
+}
+
+fn __go_iotest_demo_quote_hex() -> i64 {
+    let input = Vec::new();
+    input.push(0u8);
+    input.push(7u8);
+    input.push(8u8);
+    input.push(9u8);
+    input.push(10u8);
+    input.push(11u8);
+    input.push(12u8);
+    input.push(13u8);
+    input.push(34u8);
+    input.push(92u8);
+    input.push(32u8);
+    input.push(65u8);
+    input.push(126u8);
+    input.push(127u8);
+    input.push(128u8);
+    input.push(255u8);
+    let got_q = __go_iotest_quote(input);
+    let exp_q = Vec::new();
+    exp_q.push(34u8);
+    exp_q.push(92u8);
+    exp_q.push(120u8);
+    exp_q.push(48u8);
+    exp_q.push(48u8);
+    exp_q.push(92u8);
+    exp_q.push(97u8);
+    exp_q.push(92u8);
+    exp_q.push(98u8);
+    exp_q.push(92u8);
+    exp_q.push(116u8);
+    exp_q.push(92u8);
+    exp_q.push(110u8);
+    exp_q.push(92u8);
+    exp_q.push(118u8);
+    exp_q.push(92u8);
+    exp_q.push(102u8);
+    exp_q.push(92u8);
+    exp_q.push(114u8);
+    exp_q.push(92u8);
+    exp_q.push(34u8);
+    exp_q.push(92u8);
+    exp_q.push(92u8);
+    exp_q.push(32u8);
+    exp_q.push(65u8);
+    exp_q.push(126u8);
+    exp_q.push(92u8);
+    exp_q.push(120u8);
+    exp_q.push(55u8);
+    exp_q.push(102u8);
+    exp_q.push(92u8);
+    exp_q.push(120u8);
+    exp_q.push(56u8);
+    exp_q.push(48u8);
+    exp_q.push(92u8);
+    exp_q.push(120u8);
+    exp_q.push(102u8);
+    exp_q.push(102u8);
+    exp_q.push(34u8);
+    if !go_bytes_equal(got_q, exp_q) { return -1; };
+    let h_in = Vec::new();
+    h_in.push(72u8);
+    h_in.push(101u8);
+    h_in.push(108u8);
+    h_in.push(108u8);
+    h_in.push(111u8);
+    let got_h = __go_iotest_hex(h_in);
+    let exp_h = Vec::new();
+    exp_h.push(52u8);
+    exp_h.push(56u8);
+    exp_h.push(54u8);
+    exp_h.push(53u8);
+    exp_h.push(54u8);
+    exp_h.push(99u8);
+    exp_h.push(54u8);
+    exp_h.push(99u8);
+    exp_h.push(54u8);
+    exp_h.push(102u8);
+    if !go_bytes_equal(got_h, exp_h) { return -1; };
+    return 1;
+}
+
+fn __go_iotest_demo_run_all() -> i64 {
+    let total = 0;
+    let c_onebyte = __go_iotest_demo_onebyte();
+    if c_onebyte < 0 { return -1; };
+    total = total + c_onebyte;
+    let c_onebyte_empty = __go_iotest_demo_onebyte_empty();
+    if c_onebyte_empty < 0 { return -1; };
+    total = total + c_onebyte_empty;
+    let c_half = __go_iotest_demo_half();
+    if c_half < 0 { return -1; };
+    total = total + c_half;
+    let c_half_empty = __go_iotest_demo_half_empty();
+    if c_half_empty < 0 { return -1; };
+    total = total + c_half_empty;
+    let c_dataerr = __go_iotest_demo_dataerr();
+    if c_dataerr < 0 { return -1; };
+    total = total + c_dataerr;
+    let c_dataerr_empty = __go_iotest_demo_dataerr_empty();
+    if c_dataerr_empty < 0 { return -1; };
+    total = total + c_dataerr_empty;
+    let c_timeout = __go_iotest_demo_timeout();
+    if c_timeout < 0 { return -1; };
+    total = total + c_timeout;
+    let c_timeout_empty = __go_iotest_demo_timeout_empty();
+    if c_timeout_empty < 0 { return -1; };
+    total = total + c_timeout_empty;
+    let c_errreader = __go_iotest_demo_errreader();
+    if c_errreader < 0 { return -1; };
+    total = total + c_errreader;
+    let c_testreader = __go_iotest_demo_testreader();
+    if c_testreader < 0 { return -1; };
+    total = total + c_testreader;
+    let c_writelogger = __go_iotest_demo_writelogger();
+    if c_writelogger < 0 { return -1; };
+    total = total + c_writelogger;
+    let c_readlogger = __go_iotest_demo_readlogger();
+    if c_readlogger < 0 { return -1; };
+    total = total + c_readlogger;
+    let c_truncate = __go_iotest_demo_truncate();
+    if c_truncate < 0 { return -1; };
+    total = total + c_truncate;
+    let c_quote_hex = __go_iotest_demo_quote_hex();
+    if c_quote_hex < 0 { return -1; };
+    total = total + c_quote_hex;
+    if total != 14 { return -1; };
+    return total;
+}
