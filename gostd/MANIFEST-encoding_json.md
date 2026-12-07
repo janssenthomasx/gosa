@@ -4,11 +4,20 @@
 this wave — seam (c) is CLOSED. Body `json_body.gsa` (5,604 lines, sha
 `4cbe8fc6…`) + extension `json_float_ext.gsa` (986 lines, sha
 `af98331d…`) + demo `json_demo.gsa` (1,567 lines, sha `30aa9230…`),
-assembled `json.gsa` 8,157 lines sha `60a4895e…`. See "Wave-2 float
+assembled `json.gsa` 8,157 lines sha `1f721e7a…`. See "Wave-2 float
 extension" below and the DONE report WAVE2-ENCODING-JSON-170.md.
 All wave-1b figures below were re-verified against the wave-2 body
 (236 fns, 140 public + 96 private, 25 structs, 117 consts — the
 const count grew by the 4 float type codes).
+
+**Fix batch (2026-12-07, jsontext fix batch, Muse DM 39459):** the
+landed v1 byte helpers `__go_json_append` / `__go_json_append_range`
+were void by-value-`dst` helpers (proven runtime no-ops: the caller's
+Vec never grew) — they now return `Vec<u8>` and every call site
+rebinds (36 + 19 sites in this file, 113 + 4 in jsontext). Line count
+unchanged (8,157); sha 60a4895e… → **1f721e7a…**. Counts unchanged
+(396 fns, 29 structs, 117 consts). Evidence: P1 probe 15 cases
+0 FAILs (landed: 28 FAILs). See RESULT-JSONV2-JSONTEXT-FIX-170.md.
 
 Writer line: encoding/json package. Write-first, no compilation, no tests.
 Oracle: Go 1.27.2 stdlib `src/encoding/json` (read 2026-11-27):
@@ -43,7 +52,7 @@ says float is out). jsontext / v2 are separate packages
   30aa9230b24831579f3f8e09f5703a38bc3a0434a5f2dcb858e6c28eaf9ad35b.
 - VM: `~/workspace/task170-work/wave2/json.gsa` (assembled body + ext +
   demo) — 8,157 lines, 396 fns, 29 structs, 117 consts. sha256:
-  60a4895e49750f9a6b35f4879c6e129a52c67bce98ae293b8e501a9cec80ae53.
+  1f721e7a3dbcbcecb806929dcdc028cee9dd5b8caa8759db72723999809ed2c8.
 - VM: `~/workspace/task170-work/wave1b/encoding_json.sla` — the wave-1b
   body, 5,563 lines, sha256
   a7081ecdfd684cb6798462ba35639cd2cd312a9468a909e5b92f6bb31d382937

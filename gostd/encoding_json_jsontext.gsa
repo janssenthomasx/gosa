@@ -142,20 +142,20 @@ fn __go_jsontext_err_invalid_utf8() -> *GosError {
     return go_errors_new_with_id(m, 900459);
 }
 
-fn __go_jsontext_lit_jsontext_colon(out: Vec<u8>) -> void {
+fn __go_jsontext_lit_jsontext_colon(out: Vec<u8>) -> Vec<u8> {
     out.push(106u8); out.push(115u8); out.push(111u8);
     out.push(110u8); out.push(116u8); out.push(101u8);
     out.push(120u8); out.push(116u8); out.push(58u8);
     out.push(32u8);
-    return;
+    return out;
 }
 
 // "jsontext: <inner>" with the inner target id; the
 // simple SyntacticError form (no pointer, offset zero).
 fn __go_jsontext_syn_err_simple(inner: *GosError) -> *GosError {
     let m = Vec::new();
-    __go_jsontext_lit_jsontext_colon(m);
-    __go_json_append(m, go_errors_error_string(inner));
+    m = __go_jsontext_lit_jsontext_colon(m);
+    m = __go_json_append(m, go_errors_error_string(inner));
     return go_errors_new_with_id(m, go_errors_target_id(inner));
 }
 
@@ -594,23 +594,23 @@ fn __go_jsontext_invalid_text_error(label: Vec<u8>, what: Vec<u8>, where: Vec<u8
     }
     let w = Vec::new();
     if nrunes == 1 {
-        __go_json_append(w, __go_jsontext_quote_rune(what));
+        w = __go_json_append(w, __go_jsontext_quote_rune(what));
     } else {
         if need_escape {
-            __go_json_append(w, go_strconv_quote(what));
+            w = __go_json_append(w, go_strconv_quote(what));
         } else {
             w.push(96u8);
-            __go_json_append(w, what);
+            w = __go_json_append(w, what);
             w.push(96u8);
         };
     };
     let m = Vec::new();
-    __go_json_append(m, __go_jsontext_lit_invalid());
-    __go_json_append(m, label);
+    m = __go_json_append(m, __go_jsontext_lit_invalid());
+    m = __go_json_append(m, label);
     m.push(32u8);
-    __go_json_append(m, w);
+    m = __go_json_append(m, w);
     m.push(32u8);
-    __go_json_append(m, where);
+    m = __go_json_append(m, where);
     if len(m) > 0 {
         if m[len(m) - 1] == 32u8 {
             let trimmed = Vec::new();
@@ -722,12 +722,12 @@ fn __go_jsontext_consume_literal(b: Vec<u8>, lit: Vec<u8>) -> GoJsontextScan {
             where.push(108u8); where.push(105u8); where.push(116u8);
             where.push(101u8); where.push(114u8); where.push(97u8);
             where.push(108u8); where.push(32u8);
-            __go_json_append(where, lit);
+            where = __go_json_append(where, lit);
             where.push(32u8); where.push(40u8); where.push(101u8);
             where.push(120u8); where.push(112u8); where.push(101u8);
             where.push(99u8); where.push(116u8); where.push(105u8);
             where.push(110u8); where.push(103u8); where.push(32u8);
-            __go_json_append(where, go_strconv_quote_rune(lit[i] as i64));
+            where = __go_json_append(where, go_strconv_quote_rune(lit[i] as i64));
             where.push(41u8);
             let rest = __go_json_slice(b, i, len(b));
             let err = __go_jsontext_new_invalid_char_error(rest, where);
@@ -949,18 +949,19 @@ fn __go_jsontext_consume_string(b: Vec<u8>, validate_utf8: bool) -> GoJsontextNu
 // records them in err, substitutes U+FFFD, and keeps
 // scanning; the recorded err is reported when the
 // string terminates (a later hard error or EOF wins).
-fn __go_jsontext_append_unquote(dst: Vec<u8>, src: Vec<u8>) -> GoJsontextScan {
+fn __go_jsontext_append_unquote(dst: Vec<u8>, src: Vec<u8>) -> GoJsontextUnquote {
     if len(src) == 0 {
-        return GoJsontextScan { n: 0, err: go_io_err_unexpected_eof() };
+        return GoJsontextUnquote { out: dst, n: 0, err: go_io_err_unexpected_eof() };
     };
     if src[0] != 34u8 {
         let where = __go_jsontext_lit_at_start_string();
         let err = __go_jsontext_new_invalid_char_error(src, where);
-        return GoJsontextScan { n: 0, err: err };
+        return GoJsontextUnquote { out: dst, n: 0, err: err };
     };
     let i = 1;
     let n = 1;
     let err = go_errors_nil();
+    let done = false;
     while n < len(src) {
         while n < len(src) {
             if src[n] >= 128 { break; };
@@ -971,19 +972,19 @@ fn __go_jsontext_append_unquote(dst: Vec<u8>, src: Vec<u8>) -> GoJsontextScan {
         }
         if n >= len(src) {
             let seg = __go_json_slice(src, i, n);
-            __go_json_append(dst, seg);
-            return GoJsontextScan { n: n, err: go_io_err_unexpected_eof() };
+            dst = __go_json_append(dst, seg);
+            err = go_io_err_unexpected_eof(); done = true; break;
         };
         if src[n] == 34u8 {
             let seg = __go_json_slice(src, i, n);
-            __go_json_append(dst, seg);
+            dst = __go_json_append(dst, seg);
             n = n + 1;
             if n < len(src) {
                 let rest = __go_json_slice(src, n, len(src));
                 let where = __go_jsontext_lit_after_string_value();
                 err = __go_jsontext_new_invalid_char_error(rest, where);
             };
-            return GoJsontextScan { n: n, err: err };
+            done = true; break;
         };
         let d = __go_utf8_decode(src, n);
         if d.size > 1 {
@@ -992,9 +993,9 @@ fn __go_jsontext_append_unquote(dst: Vec<u8>, src: Vec<u8>) -> GoJsontextScan {
         };
         if d.r == 92 {
             let seg = __go_json_slice(src, i, n);
-            __go_json_append(dst, seg);
+            dst = __go_json_append(dst, seg);
             if len(src) < n + 2 {
-                return GoJsontextScan { n: n, err: go_io_err_unexpected_eof() };
+                err = go_io_err_unexpected_eof(); done = true; break;
             };
             let e = src[n + 1];
             if e == 34u8 { dst.push(34u8); n = n + 2; };
@@ -1009,17 +1010,17 @@ fn __go_jsontext_append_unquote(dst: Vec<u8>, src: Vec<u8>) -> GoJsontextScan {
                 if len(src) < n + 6 {
                     let rest = __go_json_slice(src, n, len(src));
                     if __go_jsontext_has_escaped_utf16_prefix(rest, false) {
-                        return GoJsontextScan { n: n, err: go_io_err_unexpected_eof() };
+                        err = go_io_err_unexpected_eof(); done = true; break;
                     };
                     let e2 = __go_jsontext_new_invalid_escape_error(rest);
-                    return GoJsontextScan { n: n, err: e2 };
+                    err = e2; done = true; break;
                 };
                 let hex = __go_json_slice(src, n + 2, n + 6);
                 let p1 = __go_jsontext_parse_hex_uint16(hex);
                 if !p1.ok {
                     let what = __go_json_slice(src, n, n + 6);
                     let e2 = __go_jsontext_new_invalid_escape_error(what);
-                    return GoJsontextScan { n: n, err: e2 };
+                    err = e2; done = true; break;
                 };
                 n = n + 6;
                 let v1 = p1.v as i64;
@@ -1029,8 +1030,8 @@ fn __go_jsontext_append_unquote(dst: Vec<u8>, src: Vec<u8>) -> GoJsontextScan {
                     if len(src) < n + 6 {
                         let rest = __go_json_slice(src, n, len(src));
                         if __go_jsontext_has_escaped_utf16_prefix(rest, true) {
-                            __go_utf8_append(dst, r1);
-                            return GoJsontextScan { n: n, err: go_io_err_unexpected_eof() };
+                            dst = __go_utf8_append(dst, r1);
+                            err = go_io_err_unexpected_eof(); done = true; break;
                         };
                         let what = __go_json_slice(src, n - 6, len(src));
                         err = __go_jsontext_new_invalid_escape_error(what);
@@ -1063,7 +1064,7 @@ fn __go_jsontext_append_unquote(dst: Vec<u8>, src: Vec<u8>) -> GoJsontextScan {
                         };
                     };
                 };
-                __go_utf8_append(dst, r1);
+                dst = __go_utf8_append(dst, r1);
             };
             if e != 34u8 {
                 if e != 92u8 {
@@ -1076,7 +1077,7 @@ fn __go_jsontext_append_unquote(dst: Vec<u8>, src: Vec<u8>) -> GoJsontextScan {
                                             if e != 117u8 {
                                                 let what = __go_json_slice(src, n, n + 2);
                                                 let e2 = __go_jsontext_new_invalid_escape_error(what);
-                                                return GoJsontextScan { n: n, err: e2 };
+                                                err = e2; done = true; break;
                                             };
                                         };
                                     };
@@ -1091,9 +1092,9 @@ fn __go_jsontext_append_unquote(dst: Vec<u8>, src: Vec<u8>) -> GoJsontextScan {
         };
         if !d.ok {
             let seg = __go_json_slice(src, i, n);
-            __go_json_append(dst, seg);
+            dst = __go_json_append(dst, seg);
             if !__go_jsontext_full_rune(src, n) {
-                return GoJsontextScan { n: n, err: go_io_err_unexpected_eof() };
+                err = go_io_err_unexpected_eof(); done = true; break;
             };
             dst.push(239u8); dst.push(191u8); dst.push(189u8);
             n = n + 1;
@@ -1103,18 +1104,21 @@ fn __go_jsontext_append_unquote(dst: Vec<u8>, src: Vec<u8>) -> GoJsontextScan {
         };
         if d.r < 32 {
             let seg = __go_json_slice(src, i, n);
-            __go_json_append(dst, seg);
+            dst = __go_json_append(dst, seg);
             let rest = __go_json_slice(src, n, len(src));
             let where = __go_jsontext_lit_in_string_non_control();
             let e2 = __go_jsontext_new_invalid_char_error(rest, where);
-            return GoJsontextScan { n: n, err: e2 };
+            err = e2; done = true; break;
         };
         panic(77652);
-        return GoJsontextScan { n: n, err: go_errors_nil() };
+        err = go_errors_nil(); done = true; break;
     }
+    if done {
+        return GoJsontextUnquote { out: dst, n: n, err: err };
+    };
     let seg = __go_json_slice(src, i, n);
-    __go_json_append(dst, seg);
-    return GoJsontextScan { n: n, err: go_io_err_unexpected_eof() };
+    dst = __go_json_append(dst, seg);
+    return GoJsontextUnquote { out: dst, n: n, err: go_io_err_unexpected_eof() };
 }
 
 // jsonwire.UnquoteMayCopy: the unquoted string, verbatim
@@ -1125,7 +1129,7 @@ fn __go_jsontext_unquote_may_copy(b: Vec<u8>, is_verbatim: bool) -> Vec<u8> {
     };
     let out = Vec::new();
     let r = __go_jsontext_append_unquote(out, b);
-    return out;
+    return r.out;
 }
 
 fn __go_jsontext_consume_simple_number(b: Vec<u8>) -> i64 {
@@ -1367,7 +1371,7 @@ fn __go_jsontext_trim_suffix_byte(b: Vec<u8>, c: u8) -> Vec<u8> {
         };
     };
     let out = Vec::new();
-    __go_json_append(out, b);
+    out = __go_json_append(out, b);
     return out;
 }
 
@@ -1455,7 +1459,7 @@ fn __go_jsontext_compare_utf16(x: Vec<u8>, y: Vec<u8>) -> i64 {
 fn __go_jsontext_truncate_pointer(s: Vec<u8>, n: i64) -> Vec<u8> {
     if len(s) <= n {
         let out = Vec::new();
-        __go_json_append(out, s);
+        out = __go_json_append(out, s);
         return out;
     };
     let i = n / 2;
@@ -1522,7 +1526,7 @@ fn __go_jsontext_truncate_pointer(s: Vec<u8>, n: i64) -> Vec<u8> {
     // starts with '/' and a trailing "…" when it ends
     // with '/'; both can apply.
     let mid2 = Vec::new();
-    __go_json_append(mid2, middle);
+    mid2 = __go_json_append(mid2, middle);
     if nc != 0 {
         if len(mid) > 0 {
             if mid[0] == 47u8 {
@@ -1548,9 +1552,9 @@ fn __go_jsontext_truncate_pointer(s: Vec<u8>, n: i64) -> Vec<u8> {
         };
     };
     let out = Vec::new();
-    __go_json_append(out, __go_json_slice(s, 0, i));
-    __go_json_append(out, mid2);
-    __go_json_append(out, __go_json_slice(s, j, len(s)));
+    out = __go_json_append(out, __go_json_slice(s, 0, i));
+    out = __go_json_append(out, mid2);
+    out = __go_json_append(out, __go_json_slice(s, j, len(s)));
     return out;
 }
 
@@ -1559,7 +1563,7 @@ fn __go_jsontext_truncate_pointer(s: Vec<u8>, n: i64) -> Vec<u8> {
 // jsonwire.AppendQuote: the quoted form of s appended
 // to dst. Returns the invalid-UTF-8 error (or nil).
 // No verbatim fast path: every byte is examined.
-fn __go_jsontext_append_quote(dst: Vec<u8>, s: Vec<u8>, o: GoJsontextOpts) -> *GosError {
+fn __go_jsontext_append_quote(dst: Vec<u8>, s: Vec<u8>, o: GoJsontextOpts) -> GoJsontextUnquote {
     dst.push(34u8);
     let i = 0;
     let n = 0;
@@ -1579,8 +1583,8 @@ fn __go_jsontext_append_quote(dst: Vec<u8>, s: Vec<u8>, o: GoJsontextOpts) -> *G
                 if !o.escape_html { continue; };
             };
             let seg = __go_json_slice(s, i, n - 1);
-            __go_json_append(dst, seg);
-            __go_json_append(dst, __go_jsontext_escaped_ascii_byte(c));
+            dst = __go_json_append(dst, seg);
+            dst = __go_json_append(dst, __go_jsontext_escaped_ascii_byte(c));
             i = n;
         } else {
             let d = __go_utf8_decode(s, n);
@@ -1593,23 +1597,23 @@ fn __go_jsontext_append_quote(dst: Vec<u8>, s: Vec<u8>, o: GoJsontextOpts) -> *G
             if !d.ok {
                 has_invalid = true;
                 let seg = __go_json_slice(s, i, n - d.size);
-                __go_json_append(dst, seg);
+                dst = __go_json_append(dst, seg);
                 dst.push(239u8); dst.push(191u8); dst.push(189u8);
                 i = n;
             } else {
                 if d.r == 8232 {
                     if o.escape_js {
                         let seg = __go_json_slice(s, i, n - d.size);
-                        __go_json_append(dst, seg);
-                        __go_json_append(dst, __go_jsontext_escaped_unicode_rune(d.r));
+                        dst = __go_json_append(dst, seg);
+                        dst = __go_json_append(dst, __go_jsontext_escaped_unicode_rune(d.r));
                         i = n;
                     };
                 };
                 if d.r == 8233 {
                     if o.escape_js {
                         let seg = __go_json_slice(s, i, n - d.size);
-                        __go_json_append(dst, seg);
-                        __go_json_append(dst, __go_jsontext_escaped_unicode_rune(d.r));
+                        dst = __go_json_append(dst, seg);
+                        dst = __go_json_append(dst, __go_jsontext_escaped_unicode_rune(d.r));
                         i = n;
                     };
                 };
@@ -1617,37 +1621,37 @@ fn __go_jsontext_append_quote(dst: Vec<u8>, s: Vec<u8>, o: GoJsontextOpts) -> *G
         };
     }
     let tail = __go_json_slice(s, i, n);
-    __go_json_append(dst, tail);
+    dst = __go_json_append(dst, tail);
     dst.push(34u8);
     if has_invalid {
         if !o.allow_invalid_utf8 {
-            return __go_jsontext_err_invalid_utf8();
+            return GoJsontextUnquote { out: dst, n: 0, err: __go_jsontext_err_invalid_utf8() };
         };
     };
-    return go_errors_nil();
+    return GoJsontextUnquote { out: dst, n: 0, err: go_errors_nil() };
 }
 
 // jsonwire.ReformatString: appends the reformatted
 // string to dst. Returns (n, err).
-fn __go_jsontext_reformat_string(dst: Vec<u8>, src: Vec<u8>, o: GoJsontextOpts) -> GoJsontextScan {
+fn __go_jsontext_reformat_string(dst: Vec<u8>, src: Vec<u8>, o: GoJsontextOpts) -> GoJsontextUnquote {
     let flags = __go_jsontext_consume_string(src, !o.allow_invalid_utf8);
     let n = flags.n;
     let err = flags.err;
     if err != go_errors_nil() {
-        return GoJsontextScan { n: n, err: err };
+        return GoJsontextUnquote { out: dst, n: n, err: err };
     };
     let val_flags = flags.flags;
     if !o.escape_html {
         if !o.escape_js {
             if (val_flags & 2) == 0 {
                 let seg = __go_json_slice(src, 0, n);
-                __go_json_append(dst, seg);
-                return GoJsontextScan { n: n, err: go_errors_nil() };
+                dst = __go_json_append(dst, seg);
+                return GoJsontextUnquote { out: dst, n: n, err: go_errors_nil() };
             };
             if o.preserve_raw {
                 let seg = __go_json_slice(src, 0, n);
-                __go_json_append(dst, seg);
-                return GoJsontextScan { n: n, err: go_errors_nil() };
+                dst = __go_json_append(dst, seg);
+                return GoJsontextUnquote { out: dst, n: n, err: go_errors_nil() };
             };
         };
     };
@@ -1660,24 +1664,24 @@ fn __go_jsontext_reformat_string(dst: Vec<u8>, src: Vec<u8>, o: GoJsontextOpts) 
                 if c == 60u8 {
                     if o.escape_html {
                         let seg = __go_json_slice(src, last, i);
-                        __go_json_append(dst, seg);
-                        __go_json_append(dst, __go_jsontext_escaped_ascii_byte(c));
+                        dst = __go_json_append(dst, seg);
+                        dst = __go_json_append(dst, __go_jsontext_escaped_ascii_byte(c));
                         last = i + 1;
                     };
                 };
                 if c == 62u8 {
                     if o.escape_html {
                         let seg = __go_json_slice(src, last, i);
-                        __go_json_append(dst, seg);
-                        __go_json_append(dst, __go_jsontext_escaped_ascii_byte(c));
+                        dst = __go_json_append(dst, seg);
+                        dst = __go_json_append(dst, __go_jsontext_escaped_ascii_byte(c));
                         last = i + 1;
                     };
                 };
                 if c == 38u8 {
                     if o.escape_html {
                         let seg = __go_json_slice(src, last, i);
-                        __go_json_append(dst, seg);
-                        __go_json_append(dst, __go_jsontext_escaped_ascii_byte(c));
+                        dst = __go_json_append(dst, seg);
+                        dst = __go_json_append(dst, __go_jsontext_escaped_ascii_byte(c));
                         last = i + 1;
                     };
                 };
@@ -1687,16 +1691,16 @@ fn __go_jsontext_reformat_string(dst: Vec<u8>, src: Vec<u8>, o: GoJsontextOpts) 
                 if d.r == 8232 {
                     if o.escape_js {
                         let seg = __go_json_slice(src, last, i);
-                        __go_json_append(dst, seg);
-                        __go_json_append(dst, __go_jsontext_escaped_unicode_rune(d.r));
+                        dst = __go_json_append(dst, seg);
+                        dst = __go_json_append(dst, __go_jsontext_escaped_unicode_rune(d.r));
                         last = i + d.size;
                     };
                 };
                 if d.r == 8233 {
                     if o.escape_js {
                         let seg = __go_json_slice(src, last, i);
-                        __go_json_append(dst, seg);
-                        __go_json_append(dst, __go_jsontext_escaped_unicode_rune(d.r));
+                        dst = __go_json_append(dst, seg);
+                        dst = __go_json_append(dst, __go_jsontext_escaped_unicode_rune(d.r));
                         last = i + d.size;
                     };
                 };
@@ -1706,13 +1710,15 @@ fn __go_jsontext_reformat_string(dst: Vec<u8>, src: Vec<u8>, o: GoJsontextOpts) 
             };
         }
         let tail = __go_json_slice(src, last, n);
-        __go_json_append(dst, tail);
-        return GoJsontextScan { n: n, err: go_errors_nil() };
+        dst = __go_json_append(dst, tail);
+        return GoJsontextUnquote { out: dst, n: n, err: go_errors_nil() };
     };
     let tmp = Vec::new();
     let uq = __go_jsontext_append_unquote(tmp, __go_json_slice(src, 0, n));
+    tmp = uq.out;
     let qerr = __go_jsontext_append_quote(dst, tmp, o);
-    return GoJsontextScan { n: n, err: go_errors_nil() };
+    dst = qerr.out;
+    return GoJsontextUnquote { out: dst, n: n, err: go_errors_nil() };
 }
 
 // ---------- f32 rounding ----------
@@ -1816,22 +1822,22 @@ fn __go_jsontext_max_float64() -> f64 {
 // (prec 0..17, ParseFloat round-trip through the f32
 // rounding above) because strconv's prec -1 shortest
 // is f64-only.
-fn __go_jsontext_append_float(dst: Vec<u8>, f: f64, bits: i64) -> void {
+fn __go_jsontext_append_float(dst: Vec<u8>, f: f64, bits: i64) -> Vec<u8> {
     if bits == 32 {
         let f32v = __go_jsontext_f32_round(f);
         if __go_sc_is_nan(f32v) {
             dst.push(78u8); dst.push(97u8); dst.push(78u8);
-            return;
+            return dst;
         };
         if __go_sc_is_inf(f32v) {
             if f32v < 0.0 { dst.push(45u8); } else { dst.push(43u8); };
             dst.push(73u8); dst.push(110u8); dst.push(102u8);
-            return;
+            return dst;
         };
         if f32v == 0.0 {
             if 1.0 / f32v < 0.0 { dst.push(45u8); };
             dst.push(48u8);
-            return;
+            return dst;
         };
         let af = f32v;
         if af < 0.0 { af = 0.0 - f32v; };
@@ -1847,36 +1853,36 @@ fn __go_jsontext_append_float(dst: Vec<u8>, f: f64, bits: i64) -> void {
         while p <= 17 {
             let t = go_strconv_format_float(f32v, fmt_c, p, 32);
             let tc = Vec::new();
-            __go_json_append(tc, t);
+            tc = __go_json_append(tc, t);
             let back = go_strconv_parse_float(tc, 32);
             if back.err == go_errors_nil() {
                 let back32 = __go_jsontext_f32_round(back.v);
                 if back32 == f32v {
                     let clean = __go_json_clean_exp(t);
-                    __go_json_append(dst, clean);
-                    return;
+                    dst = __go_json_append(dst, clean);
+                    return dst;
                 };
             };
             p = p + 1;
         }
         let t = go_strconv_format_float(f32v, fmt_c, 17, 32);
         let clean = __go_json_clean_exp(t);
-        __go_json_append(dst, clean);
-        return;
+        dst = __go_json_append(dst, clean);
+        return dst;
     };
     if __go_sc_is_nan(f) {
         dst.push(78u8); dst.push(97u8); dst.push(78u8);
-        return;
+        return dst;
     };
     if __go_sc_is_inf(f) {
         if f < 0.0 { dst.push(45u8); } else { dst.push(43u8); };
         dst.push(73u8); dst.push(110u8); dst.push(102u8);
-        return;
+        return dst;
     };
     if f == 0.0 {
         if 1.0 / f < 0.0 { dst.push(45u8); };
         dst.push(48u8);
-        return;
+        return dst;
     };
     let af = f;
     if af < 0.0 { af = 0.0 - f; };
@@ -1888,27 +1894,27 @@ fn __go_jsontext_append_float(dst: Vec<u8>, f: f64, bits: i64) -> void {
     let t = go_strconv_format_float(f, fmt_c, -1, 64);
     if fmt_e {
         let clean = __go_json_clean_exp(t);
-        __go_json_append(dst, clean);
-        return;
+        dst = __go_json_append(dst, clean);
+        return dst;
     };
-    __go_json_append(dst, t);
-    return;
+    dst = __go_json_append(dst, t);
+    return dst;
 }
 
 // jsonwire.ReformatNumber: appends the reformatted
 // number to dst. Returns (n, err).
-fn __go_jsontext_reformat_number(dst: Vec<u8>, src: Vec<u8>, o: GoJsontextOpts) -> GoJsontextScan {
+fn __go_jsontext_reformat_number(dst: Vec<u8>, src: Vec<u8>, o: GoJsontextOpts) -> GoJsontextUnquote {
     let cn = __go_jsontext_consume_number(src);
     let n = cn.n;
     let err = cn.err;
     if err != go_errors_nil() {
-        return GoJsontextScan { n: n, err: err };
+        return GoJsontextUnquote { out: dst, n: n, err: err };
     };
     let num = __go_json_slice(src, 0, n);
     if !o.canonicalize_ints {
         if !o.canonicalize_floats {
-            __go_json_append(dst, num);
-            return GoJsontextScan { n: n, err: go_errors_nil() };
+            dst = __go_json_append(dst, num);
+            return GoJsontextUnquote { out: dst, n: n, err: go_errors_nil() };
         };
     };
     let is_float = false;
@@ -1928,17 +1934,17 @@ fn __go_jsontext_reformat_number(dst: Vec<u8>, src: Vec<u8>, o: GoJsontextOpts) 
     if !is_neg_zero {
         if is_float {
             if !o.canonicalize_floats {
-                __go_json_append(dst, num);
-                return GoJsontextScan { n: n, err: go_errors_nil() };
+                dst = __go_json_append(dst, num);
+                return GoJsontextUnquote { out: dst, n: n, err: go_errors_nil() };
             };
         } else {
             if !o.canonicalize_ints {
-                __go_json_append(dst, num);
-                return GoJsontextScan { n: n, err: go_errors_nil() };
+                dst = __go_json_append(dst, num);
+                return GoJsontextUnquote { out: dst, n: n, err: go_errors_nil() };
             };
             if n < 16 {
-                __go_json_append(dst, num);
-                return GoJsontextScan { n: n, err: go_errors_nil() };
+                dst = __go_json_append(dst, num);
+                return GoJsontextUnquote { out: dst, n: n, err: go_errors_nil() };
             };
         };
     };
@@ -1947,17 +1953,17 @@ fn __go_jsontext_reformat_number(dst: Vec<u8>, src: Vec<u8>, o: GoJsontextOpts) 
     if f == 0.0 {
         let zero = Vec::new();
         zero.push(48u8);
-        __go_json_append(dst, zero);
-        return GoJsontextScan { n: n, err: go_errors_nil() };
+        dst = __go_json_append(dst, zero);
+        return GoJsontextUnquote { out: dst, n: n, err: go_errors_nil() };
     };
     if __go_sc_is_inf(f) {
         let mv = __go_jsontext_max_float64();
         if f < 0.0 { mv = 0.0 - mv; };
-        __go_jsontext_append_float(dst, mv, 64);
-        return GoJsontextScan { n: n, err: go_errors_nil() };
+        dst = __go_jsontext_append_float(dst, mv, 64);
+        return GoJsontextUnquote { out: dst, n: n, err: go_errors_nil() };
     };
-    __go_jsontext_append_float(dst, f, 64);
-    return GoJsontextScan { n: n, err: go_errors_nil() };
+    dst = __go_jsontext_append_float(dst, f, 64);
+    return GoJsontextUnquote { out: dst, n: n, err: go_errors_nil() };
 }
 
 
@@ -1965,7 +1971,7 @@ fn __go_jsontext_reformat_number(dst: Vec<u8>, src: Vec<u8>, o: GoJsontextOpts) 
 
 // jsontext.AppendFloat(dst, f, bits).
 fn go_encoding_json_jsontext_append_float(dst: Vec<u8>, f: f64, bits: i64) -> Vec<u8> {
-    __go_jsontext_append_float(dst, f, bits);
+    dst = __go_jsontext_append_float(dst, f, bits);
     return dst;
 }
 
@@ -1974,23 +1980,24 @@ fn go_encoding_json_jsontext_append_float(dst: Vec<u8>, f: f64, bits: i64) -> Ve
 // "jsontext: invalid UTF-8".
 fn go_encoding_json_jsontext_append_quote(dst: Vec<u8>, src: Vec<u8>) -> GoJsontextUnquote {
     let o = go_encoding_json_jsontext_opts_new();
-    let err = __go_jsontext_append_quote(dst, src, o);
-    if err != go_errors_nil() {
-        let wrapped = __go_jsontext_syn_err_simple(err);
-        return GoJsontextUnquote { out: dst, n: 0, err: wrapped };
+    let q = __go_jsontext_append_quote(dst, src, o);
+    if q.err != go_errors_nil() {
+        let wrapped = __go_jsontext_syn_err_simple(q.err);
+        return GoJsontextUnquote { out: q.out, n: 0, err: wrapped };
     };
-    return GoJsontextUnquote { out: dst, n: 0, err: go_errors_nil() };
+    return GoJsontextUnquote { out: q.out, n: 0, err: go_errors_nil() };
 }
 
 // jsontext.AppendUnquote(dst, src): the unquoted form;
 // errors are wrapped as "jsontext: <inner>".
 fn go_encoding_json_jsontext_append_unquote(dst: Vec<u8>, src: Vec<u8>) -> GoJsontextUnquote {
     let r = __go_jsontext_append_unquote(dst, src);
+    let r_n = r.n;
     if r.err != go_errors_nil() {
         let wrapped = __go_jsontext_syn_err_simple(r.err);
-        return GoJsontextUnquote { out: dst, n: r.n, err: wrapped };
+        return GoJsontextUnquote { out: r.out, n: r_n, err: wrapped };
     };
-    return GoJsontextUnquote { out: dst, n: r.n, err: go_errors_nil() };
+    return GoJsontextUnquote { out: r.out, n: r_n, err: go_errors_nil() };
 }
 // ---------- Kind ----------
 // Kind byte values (Go Kind constants): Invalid 0,
@@ -2096,7 +2103,7 @@ fn go_encoding_json_jsontext_kind_string(k: i64) -> Vec<u8> {
     v.push(110u8); v.push(100u8); v.push(58u8); v.push(32u8);
     let one = Vec::new();
     one.push(k as u8);
-    __go_json_append(v, __go_jsontext_quote_rune(one));
+    v = __go_json_append(v, __go_jsontext_quote_rune(one));
     v.push(62u8);
     return v;
 }
@@ -2251,7 +2258,7 @@ fn go_encoding_json_jsontext_token_string(s: Vec<u8>) -> GoJsontextToken {
         };
     };
     let sv = Vec::new();
-    __go_json_append(sv, s);
+    sv = __go_json_append(sv, s);
     return GoJsontextToken {
         form: 2,
         raw: Vec::new(),
@@ -2443,22 +2450,22 @@ fn go_encoding_json_jsontext_token_text(t: GoJsontextToken) -> Vec<u8> {
             };
         };
         let out = Vec::new();
-        __go_json_append(out, t.raw);
+        out = __go_json_append(out, t.raw);
         return out;
     };
     if t.form == 2 {
         let out = Vec::new();
-        __go_json_append(out, t.str);
+        out = __go_json_append(out, t.str);
         return out;
     };
     if t.form == 3 {
         let out = Vec::new();
-        __go_jsontext_append_float(out, t.fval, 32);
+        out = __go_jsontext_append_float(out, t.fval, 32);
         return out;
     };
     if t.form == 4 {
         let out = Vec::new();
-        __go_jsontext_append_float(out, t.fval, 64);
+        out = __go_jsontext_append_float(out, t.fval, 64);
         return out;
     };
     if t.form == 5 {
@@ -2483,9 +2490,9 @@ fn __go_jsontext_num_error(t: GoJsontextToken, accessor: Vec<u8>, is_range: bool
     m.push(116u8); m.push(101u8); m.push(120u8); m.push(116u8);
     m.push(46u8); m.push(84u8); m.push(111u8); m.push(107u8);
     m.push(101u8); m.push(110u8); m.push(40u8);
-    __go_json_append(m, go_encoding_json_jsontext_token_text(t));
+    m = __go_json_append(m, go_encoding_json_jsontext_token_text(t));
     m.push(41u8); m.push(46u8);
-    __go_json_append(m, accessor);
+    m = __go_json_append(m, accessor);
     m.push(32u8); m.push(101u8); m.push(114u8); m.push(114u8);
     m.push(111u8); m.push(114u8); m.push(58u8); m.push(32u8);
     if is_range {
@@ -2803,7 +2810,7 @@ fn go_encoding_json_jsontext_token_clone(t: GoJsontextToken) -> GoJsontextToken 
             return t;
         };
         let r = Vec::new();
-        __go_json_append(r, t.raw);
+        r = __go_json_append(r, t.raw);
         return GoJsontextToken {
             form: 1,
             raw: r,
@@ -3110,14 +3117,14 @@ fn __go_jsontext_state_append_stack_pointer(sm: &GoJsontextState, wh: i64) -> Ve
         if e.is_object {
             let nm = Vec::new();
             if object_depth < sm.names_len {
-                __go_json_append(nm, sm.names[object_depth]);
+                nm = __go_json_append(nm, sm.names[object_depth]);
             };
             b.push(47u8);
-            __go_json_append(b, __go_jsontext_escape_pointer_name(nm));
+            b = __go_json_append(b, __go_jsontext_escape_pointer_name(nm));
             object_depth = object_depth + 1;
         } else {
             b.push(47u8);
-            __go_json_append(b, go_strconv_format_int(e.count + array_delta, 10));
+            b = __go_json_append(b, go_strconv_format_int(e.count + array_delta, 10));
         };
         i = i + 1;
     }
@@ -3179,7 +3186,7 @@ fn __go_jsontext_replace_all(b: Vec<u8>, from: Vec<u8>, to: Vec<u8>) -> Vec<u8> 
             matches = all;
         };
         if matches {
-            __go_json_append(out, to);
+            out = __go_json_append(out, to);
             i = i + len(from);
         } else {
             out.push(b[i]);
@@ -3305,9 +3312,9 @@ fn go_encoding_json_jsontext_pointer_last_token(p: Vec<u8>) -> Vec<u8> {
 // Pointer.AppendToken: append '/' + the escaped token.
 fn go_encoding_json_jsontext_pointer_append_token(p: Vec<u8>, tok: Vec<u8>) -> Vec<u8> {
     let out = Vec::new();
-    __go_json_append(out, p);
+    out = __go_json_append(out, p);
     out.push(47u8);
-    __go_json_append(out, __go_jsontext_escape_pointer_name(tok));
+    out = __go_json_append(out, __go_jsontext_escape_pointer_name(tok));
     return out;
 }
 
@@ -3318,7 +3325,7 @@ fn go_encoding_json_jsontext_pointer_append_token(p: Vec<u8>, tok: Vec<u8>) -> V
 fn go_encoding_json_jsontext_pointer_tokens(p: Vec<u8>) -> Vec<Vec<u8>> {
     let out = Vec::new();
     let rest = Vec::new();
-    __go_json_append(rest, p);
+    rest = __go_json_append(rest, p);
     while len(rest) > 0 {
         if rest[0] == 47u8 {
             rest = __go_json_slice(rest, 1, len(rest));
@@ -3346,9 +3353,10 @@ fn go_encoding_json_jsontext_pointer_tokens(p: Vec<u8>) -> Vec<Vec<u8>> {
 fn __go_jsontext_insert_quoted_list(names: Vec<Vec<u8>>, quoted: Vec<u8>, is_verbatim: bool) -> bool {
     let name = Vec::new();
     if is_verbatim {
-        __go_json_append_range(name, quoted, 1, len(quoted) - 1);
+        name = __go_json_append_range(name, quoted, 1, len(quoted) - 1);
     } else {
         let uq = __go_jsontext_append_unquote(name, quoted);
+        name = uq.out;
     };
     let j = 0;
     while j < len(names) {
@@ -3499,10 +3507,10 @@ fn __go_jsontext_io_error(action: Vec<u8>, inner: Vec<u8>) -> *GosError {
     m.push(106u8); m.push(115u8); m.push(111u8); m.push(110u8);
     m.push(116u8); m.push(101u8); m.push(120u8); m.push(116u8);
     m.push(58u8); m.push(32u8);
-    __go_json_append(m, action);
+    m = __go_json_append(m, action);
     m.push(32u8); m.push(101u8); m.push(114u8); m.push(114u8);
     m.push(111u8); m.push(114u8); m.push(58u8); m.push(32u8);
-    __go_json_append(m, inner);
+    m = __go_json_append(m, inner);
     return go_errors_new_with_id(m, 900462);
 }
 
@@ -3525,18 +3533,19 @@ fn __go_jsontext_pend_err_new(err: *GosError) -> GoJsontextPendErr {
 fn __go_jsontext_wrap_with_object_name(pe: GoJsontextPendErr, quoted: Vec<u8>) -> GoJsontextPendErr {
     let name = Vec::new();
     let uq = __go_jsontext_append_unquote(name, quoted);
+    name = uq.out;
     let rp = Vec::new();
-    __go_json_append(rp, pe.reverse_ptr);
+    rp = __go_json_append(rp, pe.reverse_ptr);
     rp.push(47u8);
-    __go_json_append(rp, __go_jsontext_escape_pointer_name(name));
+    rp = __go_json_append(rp, __go_jsontext_escape_pointer_name(name));
     return GoJsontextPendErr { err: pe.err, reverse_ptr: rp, has_reverse: true };
 }
 
 fn __go_jsontext_wrap_with_array_index(pe: GoJsontextPendErr, index: i64) -> GoJsontextPendErr {
     let rp = Vec::new();
-    __go_json_append(rp, pe.reverse_ptr);
+    rp = __go_json_append(rp, pe.reverse_ptr);
     rp.push(47u8);
-    __go_json_append(rp, go_strconv_format_int(index, 10));
+    rp = __go_json_append(rp, go_strconv_format_int(index, 10));
     return GoJsontextPendErr { err: pe.err, reverse_ptr: rp, has_reverse: true };
 }
 
@@ -3545,9 +3554,9 @@ fn __go_jsontext_wrap_with_array_index(pe: GoJsontextPendErr, index: i64) -> GoJ
 // end of the pointer.
 fn __go_jsontext_append_pointer_suffix(pointer: Vec<u8>, reverse_ptr: Vec<u8>) -> Vec<u8> {
     let bi = Vec::new();
-    __go_json_append(bi, reverse_ptr);
+    bi = __go_json_append(bi, reverse_ptr);
     let bo = Vec::new();
-    __go_json_append(bo, pointer);
+    bo = __go_json_append(bo, pointer);
     while len(bi) > 0 {
         let i = len(bi) as i64 - 1;
         while i >= 0 {
@@ -3557,10 +3566,10 @@ fn __go_jsontext_append_pointer_suffix(pointer: Vec<u8>, reverse_ptr: Vec<u8>) -
             i = i - 1;
         }
         if i < 0 {
-            __go_json_append(bo, bi);
+            bo = __go_json_append(bo, bi);
             bi = Vec::new();
         } else {
-            __go_json_append_range(bo, bi, i, len(bi));
+            bo = __go_json_append_range(bo, bi, i, len(bi));
             bi = __go_json_slice(bi, 0, i);
         };
     }
@@ -3578,23 +3587,23 @@ fn __go_jsontext_syntactic_error_str(err: *GosError, pointer: Vec<u8>, offset: i
     b.push(58u8); b.push(32u8);
     let msg = go_errors_error_string(err);
     let ptr = Vec::new();
-    __go_json_append(ptr, pointer);
+    ptr = __go_json_append(ptr, pointer);
     let off = offset;
     if go_errors_target_id(err) == 900451 {
-        __go_json_append(b, msg);
+        b = __go_json_append(b, msg);
         b.push(32u8);
         let last = go_encoding_json_jsontext_pointer_last_token(ptr);
-        __go_json_append(b, go_strconv_quote(last));
+        b = __go_json_append(b, go_strconv_quote(last));
         ptr = go_encoding_json_jsontext_pointer_parent(ptr);
         off = 0;
     } else {
-        __go_json_append(b, msg);
+        b = __go_json_append(b, msg);
     };
     if len(ptr) != 0 {
         b.push(32u8); b.push(119u8); b.push(105u8); b.push(116u8);
         b.push(104u8); b.push(105u8); b.push(110u8); b.push(32u8);
         b.push(34u8);
-        __go_json_append(b, __go_jsontext_truncate_pointer(ptr, 100));
+        b = __go_json_append(b, __go_jsontext_truncate_pointer(ptr, 100));
         b.push(34u8);
     };
     if off > 0 {
@@ -3602,7 +3611,7 @@ fn __go_jsontext_syntactic_error_str(err: *GosError, pointer: Vec<u8>, offset: i
         b.push(101u8); b.push(114u8); b.push(32u8); b.push(111u8);
         b.push(102u8); b.push(102u8); b.push(115u8); b.push(101u8);
         b.push(116u8); b.push(32u8);
-        __go_json_append(b, go_strconv_format_int(off, 10));
+        b = __go_json_append(b, go_strconv_format_int(off, 10));
     };
     return b;
 }
@@ -3758,9 +3767,9 @@ fn go_encoding_json_jsontext_opts_new() -> GoJsontextOpts {
 // the indent byte strings).
 fn __go_jsontext_opts_clone(o: &GoJsontextOpts) -> GoJsontextOpts {
     let ind = Vec::new();
-    __go_json_append(ind, o.indent);
+    ind = __go_json_append(ind, o.indent);
     let pre = Vec::new();
-    __go_json_append(pre, o.indent_prefix);
+    pre = __go_json_append(pre, o.indent_prefix);
     return GoJsontextOpts {
         allow_dup_names: o.allow_dup_names,
         allow_invalid_utf8: o.allow_invalid_utf8,
@@ -3843,13 +3852,13 @@ fn __go_jsontext_opts_join(dst: &GoJsontextOpts, src: &GoJsontextOpts) -> void {
     };
     if src.has_indent {
         let ind = Vec::new();
-        __go_json_append(ind, src.indent);
+        ind = __go_json_append(ind, src.indent);
         dst.indent = ind;
         dst.has_indent = true;
     };
     if src.has_indent_prefix {
         let pre = Vec::new();
-        __go_json_append(pre, src.indent_prefix);
+        pre = __go_json_append(pre, src.indent_prefix);
         dst.indent_prefix = pre;
         dst.has_indent_prefix = true;
     };
@@ -3996,7 +4005,7 @@ fn go_encoding_json_jsontext_opt_with_indent(o: &GoJsontextOpts, s: Vec<u8>) -> 
     o.multiline = true;
     o.has_multiline = true;
     let ind = Vec::new();
-    __go_json_append(ind, s);
+    ind = __go_json_append(ind, s);
     o.indent = ind;
     o.has_indent = true;
     return;
@@ -4013,7 +4022,7 @@ fn go_encoding_json_jsontext_opt_with_indent_prefix(o: &GoJsontextOpts, s: Vec<u
     o.multiline = true;
     o.has_multiline = true;
     let pre = Vec::new();
-    __go_json_append(pre, s);
+    pre = __go_json_append(pre, s);
     o.indent_prefix = pre;
     o.has_indent_prefix = true;
     return;
@@ -4106,7 +4115,7 @@ fn go_encoding_json_jsontext_decoder_new(buf: Vec<u8>, opts: GoJsontextOpts) -> 
 
 fn go_encoding_json_jsontext_decoder_reset(d: &GoJsontextDecoder, buf: Vec<u8>, opts: GoJsontextOpts) -> void {
     let b = Vec::new();
-    __go_json_append(b, buf);
+    b = __go_json_append(b, buf);
     d.buf = b;
     d.opts = __go_jsontext_opts_clone(&opts);
     __go_jsontext_state_reset(&d.sm);
@@ -5041,7 +5050,7 @@ fn __go_jsontext_gbuf_new() -> GoJsontextGBuf {
 
 fn __go_jsontext_gbuf_copy(g: &GoJsontextGBuf) -> GoJsontextGBuf {
     let d = Vec::new();
-    __go_json_append(d, g.data);
+    d = __go_json_append(d, g.data);
     return GoJsontextGBuf { data: d, cap: g.cap };
 }
 
@@ -5139,7 +5148,7 @@ fn __go_jsontext_gbuf_append(g: &GoJsontextGBuf, b: Vec<u8>) -> void {
     if newlen > g.cap {
         g.cap = __go_jsontext_grow_cap(g.cap, newlen);
     };
-    __go_json_append(g.data, b);
+    g.data = __go_json_append(g.data, b);
     return;
 }
 
@@ -5177,7 +5186,7 @@ fn __go_jsontext_bytes_buffer_write(g: &GoJsontextGBuf, b: Vec<u8>) -> void {
             g.cap = newcap;
         };
     };
-    __go_json_append(g.data, b);
+    g.data = __go_json_append(g.data, b);
     return;
 }
 
@@ -5328,7 +5337,7 @@ fn __go_jsontext_encoder_flush(e: &GoJsontextEncoder) -> void {
     };
     let n = len(e.buf.data);
     let bytes = Vec::new();
-    __go_json_append(bytes, e.buf.data);
+    bytes = __go_json_append(bytes, e.buf.data);
     __go_jsontext_bytes_buffer_write(&e.out, bytes);
     e.base_offset = e.base_offset + n;
     if e.out.cap - len(e.out.data) < len(e.out.data) / 4 {
@@ -5422,8 +5431,10 @@ fn __go_jsontext_token_append_string(e: &GoJsontextEncoder, b: &GoJsontextGBuf, 
                 };
                 let wo = __go_jsontext_opts_clone(&e.opts);
                 let sc = __go_jsontext_reformat_string(b.data, tok.raw, wo);
+                let sc_err = sc.err;
+                b.data = sc.out;
                 __go_jsontext_gbuf_fix_cap(b);
-                return sc.err;
+                return sc_err;
             };
         };
         panic(77648);
@@ -5431,7 +5442,9 @@ fn __go_jsontext_token_append_string(e: &GoJsontextEncoder, b: &GoJsontextGBuf, 
     };
     if tok.form == 2 {
         let wo = __go_jsontext_opts_clone(&e.opts);
-        let err = __go_jsontext_append_quote(b.data, tok.str, wo);
+        let q = __go_jsontext_append_quote(b.data, tok.str, wo);
+        let err = q.err;
+        b.data = q.out;
         __go_jsontext_gbuf_fix_cap(b);
         return err;
     };
@@ -5449,20 +5462,22 @@ fn __go_jsontext_token_append_number(e: &GoJsontextEncoder, b: &GoJsontextGBuf, 
             if __go_jsontext_kind_normalize(tok.raw[0] as i64) == 48 {
                 let wo = __go_jsontext_opts_clone(&e.opts);
                 let sc = __go_jsontext_reformat_number(b.data, tok.raw, wo);
+                let sc_err = sc.err;
+                b.data = sc.out;
                 __go_jsontext_gbuf_fix_cap(b);
-                return sc.err;
+                return sc_err;
             };
         };
         panic(77648);
         return go_errors_nil();
     };
     if tok.form == 3 {
-        __go_jsontext_append_float(b.data, tok.fval, 32);
+        b.data = __go_jsontext_append_float(b.data, tok.fval, 32);
         __go_jsontext_gbuf_fix_cap(b);
         return go_errors_nil();
     };
     if tok.form == 4 {
-        __go_jsontext_append_float(b.data, tok.fval, 64);
+        b.data = __go_jsontext_append_float(b.data, tok.fval, 64);
         __go_jsontext_gbuf_fix_cap(b);
         return go_errors_nil();
     };
@@ -5686,8 +5701,8 @@ fn go_encoding_json_jsontext_encoder_write_value(e: &GoJsontextEncoder, v: Vec<u
                         let region_src = __go_json_slice(b.data, pos, len(b.data));
                         let region = __go_jsontext_must_reorder_objects(region_src);
                         let new_data = Vec::new();
-                        __go_json_append_range(new_data, b.data, 0, pos);
-                        __go_json_append(new_data, region);
+                        new_data = __go_json_append_range(new_data, b.data, 0, pos);
+                        new_data = __go_json_append(new_data, region);
                         b.data = new_data;
                     };
                 } else {
@@ -5702,8 +5717,8 @@ fn go_encoding_json_jsontext_encoder_write_value(e: &GoJsontextEncoder, v: Vec<u
                             let region_src = __go_json_slice(b.data, pos, len(b.data));
                             let region = __go_jsontext_must_reorder_objects(region_src);
                             let new_data = Vec::new();
-                            __go_json_append_range(new_data, b.data, 0, pos);
-                            __go_json_append(new_data, region);
+                            new_data = __go_json_append_range(new_data, b.data, 0, pos);
+                            new_data = __go_json_append(new_data, region);
                             b.data = new_data;
                         };
                     };
@@ -5787,8 +5802,11 @@ fn __go_jsontext_reformat_value(e: &GoJsontextEncoder, b: &GoJsontextGBuf, src: 
         };
         let wo = __go_jsontext_opts_clone(&e.opts);
         let sc = __go_jsontext_reformat_string(b.data, src, wo);
+        let sc_n = sc.n;
+        let sc_err = sc.err;
+        b.data = sc.out;
         __go_jsontext_gbuf_fix_cap(b);
-        return __go_jsontext_reformat_err(sc.n, sc.err);
+        return __go_jsontext_reformat_err(sc_n, sc_err);
     };
     if k == 48 {
         let n = __go_jsontext_consume_simple_number(src);
@@ -5803,8 +5821,11 @@ fn __go_jsontext_reformat_value(e: &GoJsontextEncoder, b: &GoJsontextGBuf, src: 
         };
         let wo = __go_jsontext_opts_clone(&e.opts);
         let sc = __go_jsontext_reformat_number(b.data, src, wo);
+        let sc_n = sc.n;
+        let sc_err = sc.err;
+        b.data = sc.out;
         __go_jsontext_gbuf_fix_cap(b);
-        return __go_jsontext_reformat_err(sc.n, sc.err);
+        return __go_jsontext_reformat_err(sc_n, sc_err);
     };
     if k == 123 {
         return __go_jsontext_reformat_object(e, b, src, depth);
@@ -5855,10 +5876,13 @@ fn __go_jsontext_reformat_object(e: &GoJsontextEncoder, b: &GoJsontextGBuf, src:
             let src_n = __go_json_slice(src, n, len(src));
             let wo = __go_jsontext_opts_clone(&e.opts);
             let sc = __go_jsontext_reformat_string(b.data, src_n, wo);
+            let sc_n = sc.n;
+            let sc_err = sc.err;
+            b.data = sc.out;
             __go_jsontext_gbuf_fix_cap(b);
-            m = sc.n;
-            if sc.err != go_errors_nil() {
-                return __go_jsontext_reformat_err(n + m, sc.err);
+            m = sc_n;
+            if sc_err != go_errors_nil() {
+                return __go_jsontext_reformat_err(n + m, sc_err);
             };
         };
         let quoted_name = __go_json_slice(src, n, n + m);
@@ -6137,17 +6161,17 @@ fn __go_jsontext_reorder_from_decoder(dec: &GoJsontextDecoder, buf: Vec<u8>) -> 
             let oi = order[i3];
             if i3 == 0 {
                 if midx[oi] != 0 {
-                    __go_json_append(out, __go_jsontext_comma_ws_prefix(first_before));
-                    __go_json_append(out, __go_jsontext_trim_left_comma_ws(mbufs[oi]));
+                    out = __go_json_append(out, __go_jsontext_comma_ws_prefix(first_before));
+                    out = __go_json_append(out, __go_jsontext_trim_left_comma_ws(mbufs[oi]));
                 } else {
-                    __go_json_append(out, mbufs[oi]);
+                    out = __go_json_append(out, mbufs[oi]);
                 };
             } else {
                 if midx[oi] == 0 {
-                    __go_json_append(out, __go_jsontext_comma_ws_prefix(first_after));
-                    __go_json_append(out, __go_jsontext_trim_left_comma_ws(mbufs[oi]));
+                    out = __go_json_append(out, __go_jsontext_comma_ws_prefix(first_after));
+                    out = __go_json_append(out, __go_jsontext_trim_left_comma_ws(mbufs[oi]));
                 } else {
-                    __go_json_append(out, mbufs[oi]);
+                    out = __go_json_append(out, mbufs[oi]);
                 };
             };
             i3 = i3 + 1;
@@ -6182,10 +6206,10 @@ fn __go_jsontext_must_reorder_objects(b: Vec<u8>) -> Vec<u8> {
     go_encoding_json_jsontext_opt_allow_duplicate_names(&opts, true);
     go_encoding_json_jsontext_opt_allow_invalid_utf8(&opts, true);
     let dec_buf = Vec::new();
-    __go_json_append(dec_buf, b);
+    dec_buf = __go_json_append(dec_buf, b);
     let dec = go_encoding_json_jsontext_decoder_new(dec_buf, opts);
     let buf = Vec::new();
-    __go_json_append(buf, b);
+    buf = __go_json_append(buf, b);
     __go_jsontext_reorder_from_decoder(&dec, buf);
     return buf;
 }
@@ -6220,7 +6244,7 @@ fn go_encoding_json_jsontext_encoder_stack_pointer(e: &GoJsontextEncoder) -> Vec
 // Encoder.Output: a copy of the flushed bytes.
 fn go_encoding_json_jsontext_encoder_output(e: &GoJsontextEncoder) -> Vec<u8> {
     let out = Vec::new();
-    __go_json_append(out, e.out.data);
+    out = __go_json_append(out, e.out.data);
     return out;
 }
 // ---------- Value ----------
@@ -6252,7 +6276,7 @@ fn go_encoding_json_jsontext_value_clone(v: &GoJsontextValue) -> GoJsontextValue
         return go_encoding_json_jsontext_value_nil();
     };
     let b = Vec::new();
-    __go_json_append(b, v.b);
+    b = __go_json_append(b, v.b);
     return GoJsontextValue { b: b, is_nil: false };
 }
 
@@ -6262,7 +6286,7 @@ fn go_encoding_json_jsontext_value_string(v: &GoJsontextValue) -> Vec<u8> {
         return __go_jsontext_lit_null();
     };
     let b = Vec::new();
-    __go_json_append(b, v.b);
+    b = __go_json_append(b, v.b);
     return b;
 }
 
@@ -6295,7 +6319,7 @@ fn go_encoding_json_jsontext_value_marshal(v: &GoJsontextValue) -> GoJsontextVal
         return GoJsontextValueRes { val: __go_jsontext_lit_null(), err: go_errors_nil() };
     };
     let b = Vec::new();
-    __go_json_append(b, v.b);
+    b = __go_json_append(b, v.b);
     return GoJsontextValueRes { val: b, err: go_errors_nil() };
 }
 
@@ -6305,7 +6329,7 @@ fn go_encoding_json_jsontext_value_marshal(v: &GoJsontextValue) -> GoJsontextVal
 // never a nil pointer.)
 fn go_encoding_json_jsontext_value_unmarshal(v: &GoJsontextValue, b: Vec<u8>) -> *GosError {
     let nb = Vec::new();
-    __go_json_append(nb, b);
+    nb = __go_json_append(nb, b);
     v.b = nb;
     v.is_nil = false;
     return go_errors_nil();
@@ -6326,7 +6350,7 @@ fn __go_jsontext_value_format2(v: &GoJsontextValue, opts1: &GoJsontextOpts, opts
         return w;
     };
     let nb = Vec::new();
-    __go_json_append(nb, enc.buf.data);
+    nb = __go_json_append(nb, enc.buf.data);
     v.b = nb;
     v.is_nil = false;
     return go_errors_nil();
@@ -6403,13 +6427,13 @@ fn go_encoding_json_jsontext_append_format(dst: Vec<u8>, src: Vec<u8>, opts: &Go
     let w = go_encoding_json_jsontext_encoder_write_value(&enc, src);
     if w != go_errors_nil() {
         let out = Vec::new();
-        __go_json_append(out, dst);
-        __go_json_append(out, src);
+        out = __go_json_append(out, dst);
+        out = __go_json_append(out, src);
         return GoJsontextValueRes { val: out, err: w };
     };
     let out = Vec::new();
-    __go_json_append(out, dst);
-    __go_json_append(out, enc.buf.data);
+    out = __go_json_append(out, dst);
+    out = __go_json_append(out, enc.buf.data);
     return GoJsontextValueRes { val: out, err: go_errors_nil() };
 }
 // encoding/json/jsontext demos (wave 2, splice83). Expected

@@ -121,7 +121,7 @@ c6688c21972ad8dcbdbaa72a591eabab6bbed74f73f1747e120327e0763e3b04  gostd/encoding
 a7c7947eb296a2c0667792a5b6653af5207eefcf7f881e2299704fe1ebd97e5e  gostd/MANIFEST-encoding_base32.md
 182a857622f40341cd0537bd00392f7cb67d7163c229825366448c8d0fa9b22e  gostd/encoding_csv.gsa
 4721e75e2369f9e46d722a2a9a147b05a8d2d91610522dee51d3de1d4f8bf91a  gostd/MANIFEST-encoding_csv.md
-60a4895e49750f9a6b35f4879c6e129a52c67bce98ae293b8e501a9cec80ae53  gostd/encoding_json.gsa
+1f721e7a3dbcbcecb806929dcdc028cee9dd5b8caa8759db72723999809ed2c8  gostd/encoding_json.gsa
 4616690ab58de4053dfc51b93265e31be7c1035ce845d5bca48289e916c72c8a  gostd/MANIFEST-crypto_md5.md
 258faeaed576543a3a611a28d20b316639e55071bb55711472c9b39209a02890  gostd/MANIFEST-crypto_hpke.md
 04fa46117546374f8d72d0775ed020980082873badc66a656f3b0c21a619c8a8  gostd/MANIFEST-crypto_hmac.md
@@ -160,9 +160,9 @@ c5c165da086df557f285035388ed39f11ea83626be630e83df2a0fb2d70bfc14  gostd/sync_ato
 3a73f8c0c042a930a6d25f00b2a21b90bf60abd32bd2b8f8a76cfc3e2fe6932d  gostd/MANIFEST-bufio.md
 2eeab8f37d60cd4fa86f0d0457e19a73de0b27ef37f0fc5293abdf67e17199f2  gostd/MANIFEST-cmp.md
 96bcc136114c6b0fa34996e48de200374186e9dd9bba057b73e526c118146f03  gostd/MANIFEST-context.md
-6ec359b89e829858e608d916929930ad5ccaf55137039a5693b21d218909b04f  gostd/MANIFEST-encoding_json.md
-a07824cd07130a2e9d24eb6bfa2a2be9446b785c8903e5c184fc7f89dc46e220  gostd/encoding_json_jsontext.gsa
-9e5b991555288918860e07b95da0947f4dad89a521de3762e4bed63a534a2417  gostd/MANIFEST-encoding_json_jsontext.md
+09be6256bdffd27836b4835b5eec6800d9f8cb2aa4be12ae20388e9e5cc8ecd9  gostd/MANIFEST-encoding_json.md
+8da4226ce52b86652a67f63b4dad9714e136e77af953e17e5cd08281847baba7  gostd/encoding_json_jsontext.gsa
+5efb94304fec43419fc9059a39867f8ddce29669c9b54658c277566fe2a7a961  gostd/MANIFEST-encoding_json_jsontext.md
 1aaf8b2e1015a5efadb1eaf657b27089877c9ba3e56c269fb64c05682258438f  gostd/net_netip.gsa
 05c6f2305faa00576b47938577d97ce70582ce97ba6827a8b9a47fa645ca2b4b  gostd/MANIFEST-net_netip.md
 e8419e0e31848924863db32696a2d4ddb85f6cbbb442958c3887fc10b07a4fb5  gostd/math_rand.gsa
@@ -255,3 +255,4 @@ Updated 2026-12-03 ~11:50 CST per Muse ruling 29143(2)/29574 (math bit-cast back
 Updated 2026-12-03 ~20:27 CST per Muse relay 29669 (testing/iotest batch, same terms as net/netip; standing rule: push directly on completion, no release wait): added gostd/testing_iotest.gsa and gostd/MANIFEST-testing_iotest.md; gosla 86/180; probe 87/87 + 14 demos vs Go 1.27.2, splice90 fresh check rc=0. Pushed to gosa main in the same commit as the iotest files.
 Updated 2026-12-04 ~07:2x CST per Muse ruling 333 (DM 31234, confirmed direct; Kit DM 31187): go_errors fix batch — replaced the gostd/errors.sla entry line (go_errors_error_string :174/:185 pass .msg.clone() so Error() is a pure read; second Error() no longer reads a dangling pointer — TR21 h1/h2/h3 ok, ALL OK, rc=0 on Kit err_fixed.sla and on the minisplice vehicle with the fixed landed file; repro rc=134/139 before the fix); added regression/err_repro.sla (Kit's frozen repro vehicle, verbatim; no STAGING entry — not a gostd package); counts unchanged at 154 entries. Pushed to gosa main in the same commit as the corrected errors.sla file.
 Updated 2026-12-07 ~10:07 CST per Muse DM 38019 (regexp/syntax batch, same terms as testing/iotest; standing rule: push directly on completion, no release wait): added gostd/regexp_syntax.gsa and gostd/MANIFEST-regexp_syntax.md; gosla 87/180; XCHECK 370/370 crash-free on plugin 1df487e3 (RESULT sha 45e98415…); (c) CLOSED per DM 38019; parse_6/parse_9 closed under seg-90. Pushed to gosa main in the same commit as the regexp/syntax files.
+Updated 2026-12-07 ~14:0x CST per Muse DM 39459 (jsontext fix batch, separate bug-fix batch, same terms as splice86; standing rule: push directly on completion, no release wait): replaced the gostd/encoding_json.gsa, gostd/encoding_json_jsontext.gsa, gostd/MANIFEST-encoding_json.md and gostd/MANIFEST-encoding_json_jsontext.md entry lines (return+rebind fix for the void by-value-dst helpers; __go_jsontext_append_unquote single-return restructure for the checker UseAfterMove rule; P1 probe 15/15, demo quote 8/8, demo float 7/8 with F7 a pre-existing strconv rendering defect); counts unchanged at 156 entries. Pushed to gosa main in the same commit as the corrected files.

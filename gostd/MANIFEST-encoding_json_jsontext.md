@@ -2,6 +2,33 @@
 
 Census: `encoding/json/jsontext | 待写 | json v2 流式 token 层；随 encoding/json | go_encoding_json_jsontext_*` (CENSUS-170.md line 299). Follows landed encoding/json (81/180, gosa main 8f75b2c). Next in queue: Str batch (+ `.gsa` declaration fix), then the chained-`!=` demo-fix batch (Muse 26449/26506/26523) — neither is in this package.
 
+## Fix batch (2026-12-07, jsontext fix batch, Muse DM 39459 — separate bug-fix batch, NOT with the json/v2 batch)
+
+Fixes the FIX 2026-12-03 defect class in the landed file: the public
+`append_quote` / `append_unquote` wrappers returned an EMPTY `out` for
+every input (void by-value-`dst` helpers dropped the appended bytes).
+`__go_jsontext_append_quote` / `__go_jsontext_append_unquote` /
+`__go_jsontext_append_float` / `__go_jsontext_reformat_string` /
+`__go_jsontext_reformat_number` / `__go_jsontext_lit_jsontext_colon`
+now return + rebind (see RESULT-JSONV2-JSONTEXT-FIX-170.md for the
+per-function diff and the full audit table); the landed v1
+`__go_json_append` / `__go_json_append_range` are fixed in the same
+batch (their signatures change in `encoding_json.gsa`). One
+checker-driven restructure: `__go_jsontext_append_unquote`'s 11
+in-loop returns moving `dst` into `GoJsontextUnquote` tripped
+UseAfterMove (a binding declared before a loop must never be moved
+into a struct literal inside the loop body), so it now returns once
+after the loop (`done` flag + `break`, behaviour identical).
+SHA chain for the assembled file: 5ad6f41c… (this table's old row,
+pre-splice86) → a07824cd… (landed, splice86-fixed) → **8da4226c…**
+(this batch, 8,691 lines). Counts unchanged (101 public fns, 377
+total, 28 structs, 6 demos / 444 checks). Evidence: P1 probe
+15 cases 0 FAILs (landed: 28 FAILs); demo `append_quote` asserts
+8/8 (landed: 0/8); demo `append_float` asserts 7/8 — F7 (1e20) fails
+on a PRE-EXISTING defect in the landed strconv float rendering
+(`__go_sc_digits_at` last-digits error at 1e20, outside this batch;
+see the RESULT doc), not on this fix.
+
 ## Files (local `~/workspace/task170-work/wave2/`, all sha256 verified)
 
 | file | lines | sha256 |
@@ -14,7 +41,7 @@ Census: `encoding/json/jsontext | 待写 | json v2 流式 token 层；随 encodi
 | jsontext_encode.gsa | 1,205 | f648b8388c6a10fa6e02e1a4621977697f459bdb7865c629c9cb2cccc1dd056f |
 | jsontext_value.gsa | 189 | f29ffcde420b1418021b000e350c15f65afd6d39c3a39b3659b779f20ace9af8 |
 | jsontext_demo.gsa | 2,253 | b429ac7df35437423b7f26574761ac3e803f3ceb675f76a470486e794235b181 |
-| **encoding_json_jsontext.gsa** (assembled) | **8,667** | **5ad6f41c93efa21eb0b32fded091fe66f6ac3dc00e632906b23f35f06f169366** |
+| **encoding_json_jsontext.gsa** (assembled) | **8,691** | **8da4226ce52b86652a67f63b4dad9714e136e77af953e17e5cd08281847baba7** |
 | gen_jsontext_demo.py | — | 3c216efc6c5f0e682c803286d8391e7a94eabd73d69ed2d3bab4ee65653b04e9 |
 | assemble_jsontext.py | — | 54dfcf24622f63925a8f35ddc04c1d25e9a1a86f3933298c7fd569089b8406f2 |
 | build83_jsontext.py | — | 6d47ee61ab62ef06d6e4ab6fda1e6f6c7cf1f043f295ca676c2f6cecf9dccdb8 |
