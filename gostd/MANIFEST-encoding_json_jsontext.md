@@ -29,6 +29,42 @@ on a PRE-EXISTING defect in the landed strconv float rendering
 (`__go_sc_digits_at` last-digits error at 1e20, outside this batch;
 see the RESULT doc), not on this fix.
 
+## Fix batch #2 (2026-12-07, jsontext fix batch #2, Muse DM 39720 — separate bug-fix batch, NOT with the json/v2 batch)
+
+Fixes three diagnosed defects in the landed file (diagnoses:
+RESULT-JSONV2-S1-RESUME-170.md §4.1/§4.2/§6; fix + probe:
+RESULT-JSONV2-JSONTEXT-FIX2-170.md):
+1. `__go_jsontext_consume_number` OOB: the exponent part had TWO
+   sequential branches (`'e'` then `'E'`) inside one `if n < len(b)`;
+   after the `'e'` branch consumed to end of input (e.g. `"1e5"`,
+   CN4), the code fell through to `if b[n] == 69u8` and read `b[n]`
+   out of bounds → PANIC code 32. Replaced with ONE Go-exact branch
+   (Go's `beforeExponent`: single `b[n]=='e' || b[n]=='E'` check, one
+   resume/EOF/digit body), spelled with S1's proven `is_e` flag +
+   nested form (no `||` risked).
+2. Same fn, same branches: each consumed signs with TWO sequential
+   ifs, so `"-+"` consumed two signs. The merged branch consumes at
+   most ONE sign (S1's if/else spelling). Side effect of the merge
+   (correct, Go-exact): `"1e5E6"` now stops at n=3 (the second branch
+   used to re-run and return 5).
+3. `__go_jsontext_truncate_pointer` i-adjustment: the i-loop decoded
+   the last rune against the FULL string; Go decodes against `s[:i]`
+   (`utf8.DecodeLastRuneInString(s[:i])`, invalid iff RuneError with
+   size 1). TP4 (12×`é`, n=6) kept i=3, Go gives i=2. New helper
+   `__go_jsontext_truncate_last_rune_invalid(s, i)` (S1's proven
+   shape, renamed to the jsontext namespace) + the loop
+   `while i > 0 { if !helper(s, i) { break; }; i = i - 1; }`. The
+   j-adjustment was already correct — untouched.
+SHA chain for the assembled file: 5ad6f41c… (this table's old row,
+pre-splice86) → a07824cd… (landed, splice86-fixed) → 8da4226c…
+(fix batch, 8,691 lines) → **6a9279b2…** (fix batch #2, 8,673 lines).
+Counts: 101 public fns, 378 total (+1 helper), 28 structs, 6 demos /
+444 checks. Evidence: fix2 acceptance probe 61 cases 0 FAILs
+(CN0–CN16, FX0–FX13 new double-sign/double-exponent/EOF cases,
+TP0–TP6, P1 regression 15/15, demo `append_quote` 8/8); the same
+probe against the LANDED file panics code 32 at CN4, proving the
+probe is sensitive to the defects. No new target ids / panics.
+
 ## Files (local `~/workspace/task170-work/wave2/`, all sha256 verified)
 
 | file | lines | sha256 |
@@ -41,7 +77,7 @@ see the RESULT doc), not on this fix.
 | jsontext_encode.gsa | 1,205 | f648b8388c6a10fa6e02e1a4621977697f459bdb7865c629c9cb2cccc1dd056f |
 | jsontext_value.gsa | 189 | f29ffcde420b1418021b000e350c15f65afd6d39c3a39b3659b779f20ace9af8 |
 | jsontext_demo.gsa | 2,253 | b429ac7df35437423b7f26574761ac3e803f3ceb675f76a470486e794235b181 |
-| **encoding_json_jsontext.gsa** (assembled) | **8,691** | **8da4226ce52b86652a67f63b4dad9714e136e77af953e17e5cd08281847baba7** |
+| **encoding_json_jsontext.gsa** (assembled) | **8,673** | **6a9279b22fa347b279b771ee55bc01123bcb6d03417d7b4a5157d3ab66d29e2c** |
 | gen_jsontext_demo.py | — | 3c216efc6c5f0e682c803286d8391e7a94eabd73d69ed2d3bab4ee65653b04e9 |
 | assemble_jsontext.py | — | 54dfcf24622f63925a8f35ddc04c1d25e9a1a86f3933298c7fd569089b8406f2 |
 | build83_jsontext.py | — | 6d47ee61ab62ef06d6e4ab6fda1e6f6c7cf1f043f295ca676c2f6cecf9dccdb8 |
@@ -52,7 +88,7 @@ Section order in the assembled file: wire → token → state → options → de
 ## Counts
 
 - Public fns (`go_encoding_json_jsontext_*`): **101** (incl. 6 demos, 11 kind consts, 13 option fns, 10 Token ctors/accessors, 19 Decoder fns, 11 Encoder fns, 13 Value fns, 6 Pointer fns, 4 wire fns).
-- Total fns: 377. Structs: 28 (incl. `GoJsontextOpts`, `GoJsontextToken`, `GoJsontextState`, `GoJsontextDecoder`, `GoJsontextEncoder`, `GoJsontextValue`, `GoJsontextPendErr`, `GoJsontextReadValueRes`, `GoJsontextValueRes`, `GosEncodingJsontextDemoResult`).
+- Total fns: 378 (+1 helper `__go_jsontext_truncate_last_rune_invalid`, fix batch #2). Structs: 28 (incl. `GoJsontextOpts`, `GoJsontextToken`, `GoJsontextState`, `GoJsontextDecoder`, `GoJsontextEncoder`, `GoJsontextValue`, `GoJsontextPendErr`, `GoJsontextReadValueRes`, `GoJsontextValueRes`, `GosEncodingJsontextDemoResult`).
 - Demos: 6, **444 checks** (token 45, decode 196, encode 108, value 30, pointer_quote 35, encode_value 30). Single-comparison checks only — no chained `!=`.
 - Oracle XCHECK: **2,681 cases, 15,071 leaf values, 0 mismatches** (model.py vs Go 1.27.2 mimic on box 25027; `wave2-oracle/json_jsontext/`).
 

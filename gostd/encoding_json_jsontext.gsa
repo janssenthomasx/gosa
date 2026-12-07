@@ -1231,43 +1231,18 @@ fn __go_jsontext_consume_number(b: Vec<u8>) -> GoJsontextScan {
         };
     };
     if n < len(b) {
-        if b[n] == 101u8 {
+        let is_e = false;
+        if b[n] == 101u8 { is_e = true; };
+        if b[n] == 69u8 { is_e = true; };
+        if is_e {
             let resume = n;
             n = n + 1;
             if n < len(b) {
-                if b[n] == 45u8 { n = n + 1; };
-                if b[n] == 43u8 { n = n + 1; };
-            };
-            if n >= len(b) {
-                return GoJsontextScan { n: resume, err: go_io_err_unexpected_eof() };
-            };
-            if b[n] >= 48u8 {
-                if b[n] <= 57u8 {
+                if b[n] == 45u8 {
                     n = n + 1;
                 } else {
-                    let rest = __go_json_slice(b, n, len(b));
-                    let where = __go_jsontext_lit_in_number_digit();
-                    let err = __go_jsontext_new_invalid_char_error(rest, where);
-                    return GoJsontextScan { n: n, err: err };
+                    if b[n] == 43u8 { n = n + 1; };
                 };
-            } else {
-                let rest = __go_json_slice(b, n, len(b));
-                let where = __go_jsontext_lit_in_number_digit();
-                let err = __go_jsontext_new_invalid_char_error(rest, where);
-                return GoJsontextScan { n: n, err: err };
-            };
-            while n < len(b) {
-                if b[n] < 48u8 { break; };
-                if b[n] > 57u8 { break; };
-                n = n + 1;
-            }
-        };
-        if b[n] == 69u8 {
-            let resume = n;
-            n = n + 1;
-            if n < len(b) {
-                if b[n] == 45u8 { n = n + 1; };
-                if b[n] == 43u8 { n = n + 1; };
             };
             if n >= len(b) {
                 return GoJsontextScan { n: resume, err: go_io_err_unexpected_eof() };
@@ -1456,6 +1431,22 @@ fn __go_jsontext_compare_utf16(x: Vec<u8>, y: Vec<u8>) -> i64 {
 // jsonwire.TruncatePointer: keep the first and last
 // n/2 bytes, joined by an ellipsis (one per '/' in the
 // dropped middle), without splitting a UTF-8 rune.
+// TruncatePointer helper: DecodeLastRuneInString(s[:i]) — invalid iff
+// the decode fails or its size does not reach i (Go returns RuneError
+// when the decoded rune does not end at i). jsontext's i-loop decoded
+// against the FULL string, keeping i=3 for TP4 where Go gives i=2.
+fn __go_jsontext_truncate_last_rune_invalid(s: Vec<u8>, i: i64) -> bool {
+    let k3 = i - 1;
+    while k3 > 0 {
+        if (s[k3] as i64 & 192) == 128 { k3 = k3 - 1; continue; };
+        break;
+    }
+    let sl = __go_json_slice(s, k3, i);
+    let d = __go_utf8_decode(sl, 0);
+    if !d.ok { return true; };
+    return d.size != len(sl) as i64;
+}
+
 fn __go_jsontext_truncate_pointer(s: Vec<u8>, n: i64) -> Vec<u8> {
     if len(s) <= n {
         let out = Vec::new();
@@ -1479,17 +1470,8 @@ fn __go_jsontext_truncate_pointer(s: Vec<u8>, n: i64) -> Vec<u8> {
     }
     if k2 >= 0 { j = j + k2 + 1; };
     while i > 0 {
-        let k3 = i - 1;
-        while k3 > 0 {
-            if (s[k3] as i64 & 192) == 128 { k3 = k3 - 1; continue; };
-            break;
-        }
-        let d = __go_utf8_decode(s, k3);
-        if !d.ok {
-            i = i - 1;
-            continue;
-        };
-        break;
+        if !__go_jsontext_truncate_last_rune_invalid(s, i) { break; };
+        i = i - 1;
     }
     while j < len(s) {
         let d = __go_utf8_decode(s, j);
