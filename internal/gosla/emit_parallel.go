@@ -53,20 +53,22 @@ func (e *emitter) parallelSlots(st *ast.AssignStmt) ([]parallelSlot, error) {
 	return slots, nil
 }
 
-// Parallel targets need distinct SLA locals even when their Go names
-// shadow each other. Prepare only supported scalar targets. Resolve by
-// object identity, not spelling, and keep the checked identifier nodes
-// themselves so their go/types entries and source positions still apply.
-func (e *emitter) prepareParallelLocals(file *ast.File) {
+// Scalar assignment and initializer locals need distinct SLA names even
+// when their Go names shadow each other. Resolve by object identity, not
+// spelling, and keep the checked identifier nodes and source positions.
+func (e *emitter) prepareScalarLocals(file *ast.File) {
 	names := make(map[types.Object]string)
 	ast.Inspect(file, func(n ast.Node) bool {
-		st, ok := n.(*ast.AssignStmt)
-		if !ok || len(st.Lhs) < 2 || len(st.Lhs) != len(st.Rhs) {
-			return true
-		}
-		slots, err := e.parallelSlots(st)
-		if err != nil {
-			return true // emission reports the positioned refusal
+		var slots []parallelSlot
+		switch st := n.(type) {
+		case *ast.AssignStmt:
+			if len(st.Lhs) >= 2 && len(st.Lhs) == len(st.Rhs) {
+				slots, _ = e.parallelSlots(st)
+			}
+		case *ast.IfStmt:
+			slots, _ = e.selectionInitSlots(st.Init)
+		case *ast.SwitchStmt:
+			slots, _ = e.selectionInitSlots(st.Init)
 		}
 		for _, slot := range slots {
 			if slot.obj == nil || names[slot.obj] != "" {
@@ -75,10 +77,10 @@ func (e *emitter) prepareParallelLocals(file *ast.File) {
 			name := e.tmp()
 			names[slot.obj] = name
 			if parallelScalar(slot.obj.Type()) == "i64" {
-				if e.parallelIntNames == nil {
-					e.parallelIntNames = make(map[string]bool)
+				if e.signedLocalNames == nil {
+					e.signedLocalNames = make(map[string]bool)
 				}
-				e.parallelIntNames[name] = true
+				e.signedLocalNames[name] = true
 			}
 		}
 		return true

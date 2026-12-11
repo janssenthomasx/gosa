@@ -22,10 +22,14 @@ func (e *emitter) expr(x ast.Expr) (string, error) {
 }
 
 func (e *emitter) exprWithSignedInt(x ast.Expr) (string, error) {
+	return e.renderWithSignedInt(x, e.expr)
+}
+
+func (e *emitter) renderWithSignedInt(x ast.Expr, render func(ast.Expr) (string, error)) (string, error) {
 	previous := e.signedIntOperands
 	e.signedIntOperands = true
 	defer func() { e.signedIntOperands = previous }()
-	return e.expr(x)
+	return render(x)
 }
 
 func (e *emitter) exprText(x ast.Expr) (string, error) {

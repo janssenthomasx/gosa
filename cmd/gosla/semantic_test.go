@@ -340,9 +340,45 @@ func main() {
 			fingerprint: "nonconstant array len in tagless switch case not yet supported",
 		},
 		{
-			name:        "tagless_switch_initializer_keeps_lexical_scope_refusal",
-			source:      "package main\nfunc main() { n := 4; switch n := n + 3; { case n == 7: }; _ = n }\n",
+			name:        "tagless_switch_initializer_does_not_admit_string_bindings",
+			source:      "package main\nfunc main() { switch text := \"pear\"; { case text == \"pear\": } }\n",
 			fingerprint: "switch with init statement not yet supported",
+		},
+		{
+			name:        "if_initializer_does_not_admit_channel_receive",
+			source:      "package main\nfunc main() { c:=make(chan int,1); c<-7; close(c); if n:=<-c; n==7 {} }\n",
+			fingerprint: "if with init statement not yet supported",
+		},
+		{
+			name:        "switch_initializer_does_not_approximate_complex_lvalue",
+			source:      "package main\nfunc main() { a:=[1]int{9}; switch a[0]=7; a[0] {case 7:} }\n",
+			fingerprint: "switch with init statement not yet supported",
+		},
+		{
+			name:        "switch_initializer_does_not_admit_compound_assignment",
+			source:      "package main\nfunc main() { n:=4; switch n+=3; n { case 7: } }\n",
+			fingerprint: "switch with init statement not yet supported",
+		},
+		{
+			name:        "initialized_switch_fallthrough_remains_positioned",
+			source:      "package main\nfunc main() { switch n:=7; n { case 7: fallthrough; default: } }\n",
+			fingerprint: "unsupported branch statement fallthrough",
+		},
+		{
+			name: "initialized_if_does_not_drop_effectful_len_from_condition",
+			source: goPrintProgram + `
+func dims() [2]int { fmt.Println(8); return [2]int{1,2} }
+func main() { if n:=7; len(dims())==2 { fmt.Println(n) } }
+`,
+			fingerprint: "nonconstant array len in an if condition with init not yet supported",
+		},
+		{
+			name: "initialized_switch_does_not_hoist_effectful_len_from_case",
+			source: goPrintProgram + `
+func dims() [2]int { fmt.Println(8); return [2]int{1,2} }
+func main() { switch n:=2; n { case len(dims()): fmt.Println(7) } }
+`,
+			fingerprint: "nonconstant array len in a switch case with init not yet supported",
 		},
 		{
 			name:        "parallel_assignment_does_not_approximate_index_eval_order",

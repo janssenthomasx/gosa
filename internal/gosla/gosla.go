@@ -45,7 +45,7 @@ type emitter struct {
 	bareBlockDepth    int  // SLA's macro-import inference does not walk bare blocks
 
 	signedIntOperands bool            // preserve Go int in a context with known signed scalar types
-	parallelIntNames  map[string]bool // uniquely named Go int targets of supported parallel assignments
+	signedLocalNames  map[string]bool // Go int locals prepared for scalar assignment or an initializer
 }
 
 func (e *emitter) refuse(pos token.Pos, format string, args ...any) *Refusal {
@@ -109,7 +109,7 @@ func Transpile(path string) (string, error) {
 	if err := e.refuseInterfaces(); err != nil {
 		return "", err
 	}
-	e.prepareParallelLocals(file)
+	e.prepareScalarLocals(file)
 	for _, decl := range file.Decls {
 		switch d := decl.(type) {
 		case *ast.FuncDecl:

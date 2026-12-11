@@ -25,10 +25,10 @@ func builtinName(c *ast.CallExpr) string {
 	return ""
 }
 
-// bind emits an assignment or a declaration; parallel int targets keep
+// bind emits an assignment or a declaration; prepared int locals keep
 // signed storage even if an initializer such as len would infer usize.
 func (e *emitter) bind(name, value string, define bool) {
-	if define && e.parallelIntNames[name] {
+	if define && e.signedLocalNames[name] {
 		e.line("let %s: i64 = %s;", name, value)
 	} else if define {
 		e.line("let %s = %s;", name, value)
@@ -334,7 +334,7 @@ func (e *emitter) emitSliceLit(name string, ex *ast.CompositeLit, define bool) e
 }
 
 func (e *emitter) bindValue(name string, val ast.Expr, define bool) error {
-	if e.parallelIntNames[name] {
+	if e.signedLocalNames[name] {
 		value, err := e.parallelValue(val)
 		if err != nil {
 			return err
@@ -576,10 +576,15 @@ func (e *emitter) incDec(st *ast.IncDecStmt) error {
 }
 
 func (e *emitter) ifStmt(st *ast.IfStmt) error {
+	return e.withSelectionInit("if", st.Init, func() error { return e.ifStmtBody(st) })
+}
+
+func (e *emitter) ifStmtBody(st *ast.IfStmt) error {
+	render := e.expr
 	if st.Init != nil {
-		return e.refuse(st.Pos(), "if with init statement not yet supported")
+		render = func(x ast.Expr) (string, error) { return e.initializedSelectionExpr(x, "an if condition", e.expr) }
 	}
-	cond, err := e.expr(st.Cond)
+	cond, err := render(st.Cond)
 	if err != nil {
 		return err
 	}
@@ -601,10 +606,22 @@ func (e *emitter) ifStmt(st *ast.IfStmt) error {
 		e.ind--
 		e.line("};")
 	case *ast.IfStmt:
-		e.line("} else")
-		if err := e.ifStmt(els); err != nil {
+		if els.Init == nil {
+			e.line("} else")
+			return e.ifStmt(els)
+		}
+		// An else-if initializer runs only when the outer if misses.
+		// The else block itself provides the nested initializer scope.
+		e.line("} else {")
+		e.ind++
+		if err := e.emitSelectionInit("if", els.Init); err != nil {
 			return err
 		}
+		if err := e.ifStmtBody(els); err != nil {
+			return err
+		}
+		e.ind--
+		e.line("};")
 	default:
 		return e.refuse(st.Pos(), "unsupported else shape")
 	}
@@ -774,7 +791,7 @@ func (e *emitter) forStmtBody(st *ast.ForStmt) error {
 			// countdownCounter for why the annotation is needed.
 			as := st.Init.(*ast.AssignStmt)
 			render := e.expr
-			if e.parallelIntNames[name] {
+			if e.signedLocalNames[name] {
 				// This path emits the binding directly, bypassing
 				// bindValue's signed expression for parallel targets.
 				render = e.parallelValue
@@ -908,13 +925,14 @@ func (e *emitter) rangeString(st *ast.RangeStmt) error {
 }
 
 func (e *emitter) switchStmt(st *ast.SwitchStmt) error {
-	if st.Init != nil {
-		return e.refuse(st.Pos(), "switch with init statement not yet supported")
-	}
+	return e.withSelectionInit("switch", st.Init, func() error { return e.switchStmtBody(st) })
+}
+
+func (e *emitter) switchStmtBody(st *ast.SwitchStmt) error {
 	if st.Tag != nil && e.switchNeedsStr(st) {
 		return e.switchString(st)
 	}
-	tag, err := e.switchTag(st.Tag)
+	tag, err := e.switchTag(st.Tag, st.Init != nil)
 	if err != nil {
 		return err
 	}
@@ -928,7 +946,7 @@ func (e *emitter) switchStmt(st *ast.SwitchStmt) error {
 			continue
 		}
 		for _, cv := range cc.List {
-			v, err := e.switchCaseExpr(cv, st.Tag == nil)
+			v, err := e.switchCaseExpr(cv, st.Tag == nil, st.Init != nil)
 			if err != nil {
 				return err
 			}
@@ -959,7 +977,7 @@ func (e *emitter) switchStmt(st *ast.SwitchStmt) error {
 	return nil
 }
 
-func (e *emitter) switchTag(x ast.Expr) (string, error) {
+func (e *emitter) switchTag(x ast.Expr, initialized bool) (string, error) {
 	if x == nil {
 		// Go's implicit true is not a lookup of a shadowable Go name.
 		return "true", nil
@@ -969,10 +987,19 @@ func (e *emitter) switchTag(x ast.Expr) (string, error) {
 	if e.nonconstantArrayLenOperand(x) != nil {
 		tag := e.tmp()
 		if handled, err := e.bindArrayLen(tag, x, true); handled {
+			if err == nil && initialized {
+				signed := e.tmp()
+				e.line("let %s: i64 = %s as i64;", signed, tag)
+				return signed, nil
+			}
 			return tag, err
 		}
 	}
-	tag, err := e.expr(x)
+	render := e.expr
+	if initialized {
+		render = func(x ast.Expr) (string, error) { return e.initializedSelectionExpr(x, "a switch tag", e.expr) }
+	}
+	tag, err := render(x)
 	if err != nil {
 		return "", err
 	}
@@ -985,7 +1012,10 @@ func (e *emitter) switchTag(x ast.Expr) (string, error) {
 	return tv, nil
 }
 
-func (e *emitter) switchCaseExpr(x ast.Expr, tagless bool) (string, error) {
+func (e *emitter) switchCaseExpr(x ast.Expr, tagless, initialized bool) (string, error) {
+	if initialized {
+		return e.initializedSelectionExpr(x, "a switch case", e.expr)
+	}
 	if tagless {
 		// Unlike a whole tag, a case operand may not be evaluated at
 		// all. Do not hoist it or let SLA fold away its side effects.
@@ -1023,6 +1053,12 @@ func (e *emitter) switchNeedsStr(st *ast.SwitchStmt) bool {
 // patterns in one case join with ||. This separate Str lowering still
 // refuses a `break` that targets the switch.
 func (e *emitter) switchString(st *ast.SwitchStmt) error {
+	render := e.strExpr
+	if st.Init != nil {
+		render = func(x ast.Expr) (string, error) {
+			return e.initializedSelectionExpr(x, "a string switch tag or case", e.strExpr)
+		}
+	}
 	type switchCase struct {
 		pats []ast.Expr
 		body []ast.Stmt
@@ -1053,7 +1089,7 @@ func (e *emitter) switchString(st *ast.SwitchStmt) error {
 	if len(cases) == 0 {
 		// Only a default: the tag is still evaluated once (Go
 		// semantics), then the default body always runs.
-		tagv, err := e.strExpr(st.Tag)
+		tagv, err := render(st.Tag)
 		if err != nil {
 			return err
 		}
@@ -1061,7 +1097,7 @@ func (e *emitter) switchString(st *ast.SwitchStmt) error {
 		e.line("%s;", tagv)
 		return e.caseBody(defBody)
 	}
-	tagv, err := e.strExpr(st.Tag)
+	tagv, err := render(st.Tag)
 	if err != nil {
 		return err
 	}
@@ -1071,7 +1107,7 @@ func (e *emitter) switchString(st *ast.SwitchStmt) error {
 	for i, c := range cases {
 		var conds []string
 		for _, p := range c.pats {
-			pv, err := e.strExpr(p)
+			pv, err := render(p)
 			if err != nil {
 				return err
 			}

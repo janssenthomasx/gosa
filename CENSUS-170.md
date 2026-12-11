@@ -142,7 +142,7 @@
 | 复合赋值到下标 | 缺口-前端 | 拒收 `compound assignment to an index not yet supported` | 待补 demo（拒收） |
 | ++ / -- | 支持 | | 05_for、06_while |
 | if / else if / else | 支持 | | 04_ifelse |
-| if/switch 带 init 语句 | 缺口-前端 | 拒收 `if with init statement not yet supported` / `switch with init statement not yet supported` | 待补 demo（拒收） |
+| if/else if/普通 switch 带 init | 原生差分验证 | 普通 int/bool 赋值、int ++/--、受支持的标量调用；初始化只在进入其词法域时执行。复杂目标、通信或多结果仍拒绝 | `TestLexicalInitializerOracle` |
 | for 三段式 | 支持 | 发射为 while + 尾部 post | 05_for |
 | for 条件式（while 形） | 支持 | | 06_while |
 | for {} 无限循环 | 部分 | 条件缺省为 `true` 已实现，但无限形无端到端 demo（06_while 只跑条件形）；按“支持”定义（须 demo 真跑过）改记部分，待补 demo 后转正 | 06_while（条件形；无限形待补 demo） |
