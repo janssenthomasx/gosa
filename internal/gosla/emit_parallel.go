@@ -104,6 +104,9 @@ func (e *emitter) prepareScalarLocals(file *ast.File) {
 		}
 		return true
 	})
+	// Reserve lexical names after the existing explicitly signed slots.
+	// Hygiene alone must not select a different scalar lowering.
+	e.prepareBareScalarShadows(file, names)
 	if len(names) == 0 {
 		return
 	}
