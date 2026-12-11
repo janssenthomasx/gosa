@@ -50,6 +50,11 @@ Go 前端新线（2026-11-25 定）：`.go` → `.sla` →（sla 编译器）→
 `case`。即使 `default` 写在最前或中间，也只有在所有 `case` 都未命中时才
 进入。`fallthrough` 仍明确拒绝。
 
+直接发射为 SLA `switch` 的分支中，直接的 `break` 和简单的
+`if 条件 { break }` 只退出当前 switch，不会跳出外层循环。条件求值一次，
+也不改变 `continue` 或 `return` 的目标。复杂或带标签的 `break`，以及
+`Str` 路径中以 switch 为目标的 `break`，仍明确拒绝。
+
 SLA 降低通信臂后的槽位清理使用 `MEM_FORGET_U64`。普通作用域块（包括
 `for`/`range` 生成的外层块）中的非阻塞通信 `select` 显式导入已有的
 `sa_std/mem.sa`，弥补当前 Zig SLA 的宏依赖扫描不遍历该块；仅有 default

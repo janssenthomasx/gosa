@@ -547,23 +547,27 @@ func (e *emitter) selectBody(body []ast.Stmt, preBody []string, withDefault bool
 	return nil
 }
 
-// SLA selects lower to conditional dispatch, so a bare target-side break
-// would exit an unrelated enclosing loop (or be rejected outside one).
+func (e *emitter) selectArmStatements(body []ast.Stmt, withDefault bool) error {
+	if withDefault {
+		return e.selectionArmStatements(body, "select with default")
+	}
+	return e.selectionArmStatements(body, "select")
+}
+
+// SLA switch and select arms do not have a Go break target. A bare
+// target-side break would exit an enclosing loop (or fail outside one).
 // Finish a straight-line arm at its break; a simple guard instead skips
 // the rest of this arm when true, without introducing a new loop target.
-func (e *emitter) selectArmStatements(body []ast.Stmt, withDefault bool) error {
+func (e *emitter) selectionArmStatements(body []ast.Stmt, target string) error {
 	for i, stmt := range body {
-		if isUnlabelledSelectBreak(stmt) {
+		if isUnlabelledSelectionBreak(stmt) {
 			return nil
 		}
 		if stmtHasSelectionBreak(stmt) {
 			guard, ok := stmt.(*ast.IfStmt)
 			if !ok || guard.Init != nil || guard.Else != nil ||
-				len(guard.Body.List) != 1 || !isUnlabelledSelectBreak(guard.Body.List[0]) {
-				if withDefault {
-					return e.refuse(stmt.Pos(), "complex break targeting a select with default is not yet supported")
-				}
-				return e.refuse(stmt.Pos(), "complex break targeting a select is not yet supported")
+				len(guard.Body.List) != 1 || !isUnlabelledSelectionBreak(guard.Body.List[0]) {
+				return e.refuse(stmt.Pos(), "complex break targeting a %s is not yet supported", target)
 			}
 			cond, err := e.expr(guard.Cond)
 			if err != nil {
@@ -577,7 +581,7 @@ func (e *emitter) selectArmStatements(body []ast.Stmt, withDefault bool) error {
 			e.line("if !(%s) {", cond)
 			e.ind++
 			e.pushScope()
-			if err := e.selectArmStatements(body[i+1:], withDefault); err != nil {
+			if err := e.selectionArmStatements(body[i+1:], target); err != nil {
 				return err
 			}
 			e.popScopeEmitCleanup()
@@ -592,7 +596,7 @@ func (e *emitter) selectArmStatements(body []ast.Stmt, withDefault bool) error {
 	return nil
 }
 
-func isUnlabelledSelectBreak(s ast.Stmt) bool {
+func isUnlabelledSelectionBreak(s ast.Stmt) bool {
 	branch, ok := s.(*ast.BranchStmt)
 	return ok && branch.Tok == token.BREAK && branch.Label == nil
 }

@@ -977,10 +977,8 @@ func (e *emitter) switchNeedsStr(st *ast.SwitchStmt) bool {
 // struct-literal patterns compiles and runs but NEVER matches (both
 // pick("b") and pick("z") fell to default), so the tag and every case
 // pattern go through strExpr to Str and compare with str_equal. Multiple
-// patterns in one case join with ||. A `break` that would target the
-// switch cannot survive the lowering (it would break an enclosing loop
-// or fail to compile), so it refuses loudly; direct breaks are already
-// truncated by caseBody, nested ones are caught by hasSwitchBreak.
+// patterns in one case join with ||. This separate Str lowering still
+// refuses a `break` that targets the switch.
 func (e *emitter) switchString(st *ast.SwitchStmt) error {
 	type switchCase struct {
 		pats []ast.Expr
@@ -1112,16 +1110,6 @@ func stmtHasSelectionBreak(s ast.Stmt) bool {
 	return false
 }
 
-// caseBody emits a case's statements; a break truncates the rest (Go semantics:
-// break exits the switch, and statements after it in the case are unreachable).
 func (e *emitter) caseBody(body []ast.Stmt) error {
-	for _, s := range body {
-		if bs, ok := s.(*ast.BranchStmt); ok && bs.Tok == token.BREAK && bs.Label == nil {
-			return nil
-		}
-		if err := e.stmt(s); err != nil {
-			return err
-		}
-	}
-	return nil
+	return e.selectionArmStatements(body, "switch")
 }

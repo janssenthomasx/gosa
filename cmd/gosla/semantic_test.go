@@ -252,6 +252,52 @@ func main() { c := make(chan int, 1); select { case <-choice(c): default: } }
 			fingerprint: "select with default requires a named channel",
 		},
 		{
+			name: "complex_switch_break_does_not_exit_the_outer_loop",
+			source: goPrintProgram + `
+func main() {
+	for i := 0; i < 2; i++ {
+		switch i {
+		case 0:
+			if i == 0 { fmt.Println(31); break } else { fmt.Println(88) }
+			fmt.Println(90)
+		default: fmt.Println(20)
+		}
+		fmt.Println(10+i)
+	}
+	fmt.Println(99)
+}
+`,
+			fingerprint: "complex break targeting a switch is not yet supported",
+		},
+		{
+			name: "labelled_switch_break_keeps_existing_refusal",
+			source: goPrintProgram + `
+func main() {
+outer:
+	for i := 0; i < 2; i++ {
+		switch i { case 0: if i == 0 { break outer } }
+	}
+	fmt.Println(99)
+}
+`,
+			fingerprint: "unsupported statement *ast.LabeledStmt",
+		},
+		{
+			name: "str_switch_guard_break_keeps_existing_refusal",
+			source: goPrintProgram + `
+func word() string { return "x" }
+func main() {
+	switch word() {
+	case "x":
+		if true { break }
+		fmt.Println(90)
+	}
+	fmt.Println(99)
+}
+`,
+			fingerprint: "switch on string with break not yet supported (I5)",
+		},
+		{
 			name: "switch_fallthrough_into_default_still_refuses",
 			source: goPrintProgram + `
 func main() {
