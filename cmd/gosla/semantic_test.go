@@ -592,6 +592,18 @@ func main(){
 			fingerprint: "receive assignment to existing variables not yet supported",
 		},
 		{
+			name: "comma_ok_assignment_to_existing_targets_remains_refused",
+			source: goPrintProgram + `
+func main(){
+    ch:=make(chan int,1);close(ch)
+    n:=7;ok:=true
+    {n,ok=<-ch}
+    fmt.Println(n);fmt.Println(ok)
+}
+`,
+			fingerprint: "receive assignment to existing variables not yet supported",
+		},
+		{
 			name: "refuse_double_channel_init",
 			source: goPrintProgram + `
 func main(){

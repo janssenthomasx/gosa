@@ -10,6 +10,15 @@ import (
 // Keep a plain new int/bool binding distinct from a live outer scalar
 // with the same spelling; no type or ownership change is needed.
 func (e *emitter) prepareBareScalarShadows(file *ast.File, names map[types.Object]string) {
+	reserve := func(id *ast.Ident) {
+		if id == nil || id.Name == "_" {
+			return
+		}
+		v, ok := e.info.Defs[id].(*types.Var)
+		if ok && parallelScalar(v.Type()) != "" && names[v] == "" && unrenamedScalarAncestor(v, names) {
+			names[v] = e.tmp()
+		}
+	}
 	ast.Inspect(file, func(node ast.Node) bool {
 		var stmts []ast.Stmt
 		switch n := node.(type) {
@@ -28,13 +37,12 @@ func (e *emitter) prepareBareScalarShadows(file *ast.File, names map[types.Objec
 				continue
 			}
 			for _, sub := range block.List {
-				id := bareScalarDeclIdent(sub)
-				if id == nil || id.Name == "_" {
+				if id := bareScalarDeclIdent(sub); id != nil {
+					reserve(id)
 					continue
 				}
-				v, ok := e.info.Defs[id].(*types.Var)
-				if ok && parallelScalar(v.Type()) != "" && names[v] == "" && unrenamedScalarAncestor(v, names) {
-					names[v] = e.tmp()
+				for _, id := range e.bareCommaOKScalarDecls(sub) {
+					reserve(id)
 				}
 			}
 		}
@@ -62,6 +70,67 @@ func bareScalarDeclIdent(stmt ast.Stmt) *ast.Ident {
 		}
 	}
 	return nil
+}
+
+// Receive lowering already binds two locals for v, ok := <-ch. Restrict
+// hygiene to plain int/bool channels and pairs whose nonblank targets all
+// really are new Go scalars; never rewrite a mixed assignment or owner.
+func (e *emitter) bareCommaOKScalarDecls(stmt ast.Stmt) (ids [2]*ast.Ident) {
+	as, ok := stmt.(*ast.AssignStmt)
+	if !ok || as.Tok != token.DEFINE || len(as.Lhs) != 2 || len(as.Rhs) != 1 {
+		return ids
+	}
+	channel, _ := recvChan(as.Rhs[0])
+	ch, ok := channel.(*ast.Ident)
+	if !ok {
+		return ids
+	}
+	source, ok := e.info.Uses[ch].(*types.Var)
+	if !ok {
+		return ids
+	}
+	ct, ok := source.Type().Underlying().(*types.Chan)
+	if !ok || ct.Dir() != types.SendRecv {
+		return ids
+	}
+	elem := types.Unalias(ct.Elem())
+	if elem != types.Typ[types.Int] && elem != types.Typ[types.Bool] {
+		return ids
+	}
+	expected := [2]types.Type{elem, types.Typ[types.Bool]}
+	for i, lhs := range as.Lhs {
+		id, ok := lhs.(*ast.Ident)
+		if !ok {
+			return [2]*ast.Ident{}
+		}
+		if id.Name == "_" {
+			continue
+		}
+		v, ok := e.info.Defs[id].(*types.Var)
+		if !ok || types.Unalias(v.Type()) != expected[i] || !scalarOuterBindingsOnly(v) {
+			return [2]*ast.Ident{}
+		}
+		ids[i] = id
+	}
+	return ids
+}
+
+func scalarOuterBindingsOnly(v *types.Var) bool {
+	if v.Parent() == nil {
+		return false
+	}
+	for parent := v.Parent().Parent(); parent != nil; {
+		scope, obj := parent.LookupParent(v.Name(), v.Pos())
+		if obj == nil {
+			break
+		}
+		outer, ok := obj.(*types.Var)
+		if !ok || parallelScalar(outer.Type()) == "" || (outer.Pkg() != nil && outer.Parent() == outer.Pkg().Scope()) {
+			return false
+		}
+		parent = scope.Parent()
+	}
+	return true
 }
 
 func unrenamedScalarAncestor(v *types.Var, names map[types.Object]string) bool {
