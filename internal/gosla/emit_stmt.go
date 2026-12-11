@@ -894,10 +894,7 @@ func (e *emitter) switchStmt(st *ast.SwitchStmt) error {
 	if st.Init != nil {
 		return e.refuse(st.Pos(), "switch with init statement not yet supported")
 	}
-	if st.Tag == nil {
-		return e.refuse(st.Pos(), "tagless switch not yet supported")
-	}
-	if e.switchNeedsStr(st) {
+	if st.Tag != nil && e.switchNeedsStr(st) {
 		return e.switchString(st)
 	}
 	tag, err := e.switchTag(st.Tag)
@@ -914,7 +911,7 @@ func (e *emitter) switchStmt(st *ast.SwitchStmt) error {
 			continue
 		}
 		for _, cv := range cc.List {
-			v, err := e.expr(cv)
+			v, err := e.switchCaseExpr(cv, st.Tag == nil)
 			if err != nil {
 				return err
 			}
@@ -946,6 +943,10 @@ func (e *emitter) switchStmt(st *ast.SwitchStmt) error {
 }
 
 func (e *emitter) switchTag(x ast.Expr) (string, error) {
+	if x == nil {
+		// Go's implicit true is not a lookup of a shadowable Go name.
+		return "true", nil
+	}
 	// An ordinary switch evaluates its whole tag here, before any
 	// case expressions. Only normalize an array len at this point.
 	if e.nonconstantArrayLenOperand(x) != nil {
@@ -965,6 +966,26 @@ func (e *emitter) switchTag(x ast.Expr) (string, error) {
 	tv := e.tmp()
 	e.bind(tv, tag, true)
 	return tv, nil
+}
+
+func (e *emitter) switchCaseExpr(x ast.Expr, tagless bool) (string, error) {
+	if tagless {
+		// Unlike a whole tag, a case operand may not be evaluated at
+		// all. Do not hoist it or let SLA fold away its side effects.
+		var unsupported *ast.CallExpr
+		ast.Inspect(x, func(n ast.Node) bool {
+			if call, ok := n.(*ast.CallExpr); ok && unsupported == nil {
+				if operand, _ := e.nonconstantArrayLen(call); operand != nil {
+					unsupported = call
+				}
+			}
+			return unsupported == nil
+		})
+		if unsupported != nil {
+			return "", e.refuse(unsupported.Pos(), "nonconstant array len in tagless switch case not yet supported")
+		}
+	}
+	return e.expr(x)
 }
 
 // switchNeedsStr reports whether a string switch needs the Str chain

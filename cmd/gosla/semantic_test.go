@@ -322,6 +322,29 @@ func main() {
 			fingerprint: "unsupported branch statement fallthrough",
 		},
 		{
+			name:        "tagless_switch_fallthrough_still_refuses",
+			source:      "package main\nfunc main() { switch { case true: fallthrough; default: } }\n",
+			fingerprint: "unsupported branch statement fallthrough",
+		},
+		{
+			name: "tagless_case_len_must_not_drop_or_hoist_its_effect",
+			source: goPrintProgram + `
+func dims() [3]int { fmt.Println(7); return [3]int{6,8,9} }
+func main() {
+    switch {
+    case false: fmt.Println(90)
+    case len(dims()) == 3: fmt.Println(30)
+    }
+}
+`,
+			fingerprint: "nonconstant array len in tagless switch case not yet supported",
+		},
+		{
+			name:        "tagless_switch_initializer_keeps_lexical_scope_refusal",
+			source:      "package main\nfunc main() { n := 4; switch n := n + 3; { case n == 7: }; _ = n }\n",
+			fingerprint: "switch with init statement not yet supported",
+		},
+		{
 			name: "range_with_growth_and_possible_backing_write_refuses",
 			source: goPrintProgram + `
 func main() {

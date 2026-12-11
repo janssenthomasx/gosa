@@ -150,7 +150,7 @@
 | range over map | 缺口-前端 | 未按 go/types 守卫：当前会漏过去编出按整数键 0..len-1 迭代的错误代码（键不连续即错）；须在 gosla 层拒收（集成前置阻塞项，见 §11） | 待补 demo（拒收；先加守卫再补） |
 | range over string/chan | 缺口-前端 | string：下标位已拒收（响亮）；chan：`len(ch)` + `ch[i]` 未守卫，漏到 SLA 层报错；须在 gosla 层拒收 | 待补 demo（拒收） |
 | switch（tag、多 case、default、case 内 break/continue） | 支持 | 无 default 时补空 default；case 内 break 截断后续语句（Go 语义） | 07_switch |
-| tagless switch | 缺口-前端 | 拒收 `tagless switch not yet supported` | 待补 demo（拒收） |
+| tagless switch | 原生差分验证 | 省略表达式时使用隐式 `true`；支持已验证的普通布尔条件、短路、default 和分支控制。仍拒收 init、可达的 fallthrough 及条件中非恒定数组 len | `TestTaglessSwitchOracle` |
 | type switch | 缺口-前端 | 无 `TypeSwitchStmt` 分支，拒收 `unsupported statement` | 待补 demo（拒收） |
 | select（recv/send arms，带 ok） | 支持 | recv 臂 `case let (v, closed) = ch.recv()`，ok = `closed == false` | 27_goroutine_chan |
 | select default 子句 | 缺口-前端 | 拒收 `select default clause not yet supported`（非阻塞语义尚无已验证的 SLA select 形） | 待补 demo（拒收） |

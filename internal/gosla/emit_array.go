@@ -21,19 +21,27 @@ func (e *emitter) assignmentExpr(x ast.Expr) (string, error) {
 	return e.expr(x)
 }
 
-func (e *emitter) nonconstantArrayLenOperand(x ast.Expr) ast.Expr {
+func (e *emitter) nonconstantArrayLen(x ast.Expr) (ast.Expr, *types.Array) {
 	call := asCall(ast.Unparen(x))
 	if !e.rangeBuiltin(call, "len") || len(call.Args) != 1 ||
 		e.info.Types[call].Value != nil {
-		return nil
+		return nil, nil
 	}
 	operand := call.Args[0]
 	typ := e.info.TypeOf(operand)
 	if typ == nil {
-		return nil
+		return nil, nil
 	}
 	array, ok := typ.Underlying().(*types.Array)
-	if !ok || rangeScalar(array.Elem()) == "" || !e.arrayLenRequiresOperand(operand) {
+	if !ok || !e.arrayLenRequiresOperand(operand) {
+		return nil, nil
+	}
+	return operand, array
+}
+
+func (e *emitter) nonconstantArrayLenOperand(x ast.Expr) ast.Expr {
+	operand, array := e.nonconstantArrayLen(x)
+	if array == nil || rangeScalar(array.Elem()) == "" {
 		return nil
 	}
 	return operand
