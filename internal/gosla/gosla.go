@@ -39,6 +39,9 @@ type emitter struct {
 	scopes       []goScope       // goroutine/channel lifetime scopes (emit_chan.go)
 	fnBase       int             // scopes index where the current function starts
 	fnRetStr     bool            // current function's single result is string-typed (declared Str)
+
+	needSelectMem  bool // explicit dependency for lowered nonblocking select under a bare block
+	bareBlockDepth int  // SLA's macro-import inference does not walk bare blocks
 }
 
 func (e *emitter) refuse(pos token.Pos, format string, args ...any) *Refusal {
@@ -119,6 +122,9 @@ func Transpile(path string) (string, error) {
 	}
 	if e.useChan {
 		hdr += "@import \"sa_std/task.sai\"\n@import \"sa_std/thread.sa\"\n@import \"sa_std/core/result.sa\"\n"
+	}
+	if e.needSelectMem {
+		hdr += "@import \"sa_std/mem.sa\"\n"
 	}
 	return hdr + "\n" + e.sb.String(), nil
 }
@@ -475,10 +481,21 @@ func (e *emitter) funcDecl(fn *ast.FuncDecl) error {
 	return nil
 }
 
+func (e *emitter) openBareBlock() {
+	e.line("{")
+	e.ind++
+	e.bareBlockDepth++
+}
+
+func (e *emitter) closeBareBlock() {
+	e.bareBlockDepth--
+	e.ind--
+	e.line("}")
+}
+
 func (e *emitter) block(b *ast.BlockStmt, scoped bool) error {
 	if scoped {
-		e.line("{")
-		e.ind++
+		e.openBareBlock()
 		e.pushScope()
 	}
 	for _, s := range b.List {
@@ -488,8 +505,7 @@ func (e *emitter) block(b *ast.BlockStmt, scoped bool) error {
 	}
 	if scoped {
 		e.popScopeEmitCleanup()
-		e.ind--
-		e.line("}")
+		e.closeBareBlock()
 	}
 	return nil
 }

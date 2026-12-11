@@ -18,8 +18,7 @@ func (e *emitter) rangeStmt(st *ast.RangeStmt) error {
 	}
 	val, plainValue := st.Value.(*ast.Ident)
 	wantValue := st.Value != nil && (!plainValue || val.Name != "_")
-	e.line("{")
-	e.ind++
+	e.openBareBlock()
 	var carrier, limit string
 	var err error
 	switch ty := typ.Underlying().(type) {
@@ -69,8 +68,7 @@ func (e *emitter) rangeStmt(st *ast.RangeStmt) error {
 	e.line("%s", incr)
 	e.ind--
 	e.line("}")
-	e.ind--
-	e.line("}")
+	e.closeBareBlock()
 	return nil
 }
 

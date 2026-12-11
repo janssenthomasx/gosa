@@ -232,6 +232,13 @@ func (e *emitter) selectStmt(st *ast.SelectStmt) error {
 		// its Go clause scope without calling the channel runtime.
 		return e.block(&ast.BlockStmt{List: fallback.Body}, true)
 	}
+	if fallback != nil && e.bareBlockDepth > 0 {
+		// SLA lowers a communication arm through slot temporaries
+		// whose retirement emits MEM_FORGET_U64. Its inferred import
+		// walker misses these calls under our bare scope blocks.
+		// Use the standard macro, without changing dispatch.
+		e.needSelectMem = true
+	}
 	e.useChan = true
 	e.line("select {")
 	e.ind++

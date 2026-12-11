@@ -711,11 +711,9 @@ func (e *emitter) forStmt(st *ast.ForStmt) error {
 	// loops in one function that reuse a name (for i := ...) collide as
 	// SLA redeclarations. A bare block scopes the init let's the same
 	// way Go scopes them.
-	e.line("{")
-	e.ind++
+	e.openBareBlock()
 	err := e.forStmtBody(st)
-	e.ind--
-	e.line("}")
+	e.closeBareBlock()
 	return err
 }
 

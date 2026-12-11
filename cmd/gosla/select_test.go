@@ -87,3 +87,106 @@ func main() { select { default: fmt.Println(1) }; fmt.Println(2) }
 		t.Run("native", func(t *testing.T) { checkNativeOracle(t, dir, oracle) })
 	})
 }
+
+// TestSelectMemImportOracle guards explicit dependency closure at the
+// translator boundary, not a change to the select policy or scheduler.
+func TestSelectMemImportOracle(t *testing.T) {
+	const memImport = `@import "sa_std/mem.sa"`
+	cases := []struct {
+		name, program string
+		wantImport    bool
+	}{
+		{
+			name: "receive_default_continue_inside_for",
+			program: `
+func main() {
+	ch := make(chan int, 1)
+	sum := 0
+	for i := 0; i < 3; i++ {
+		select {
+		case v := <-ch: sum += v
+		default: if i == 0 { i++; continue }
+		}
+		sum += 10
+	}
+	fmt.Println(sum)
+}
+`,
+			wantImport: true,
+		},
+		{
+			name: "receive_default_in_plain_block_without_continue",
+			program: `
+func main() {
+	ch := make(chan int, 1)
+	{
+		select {
+		case v := <-ch: fmt.Println(v)
+		default: fmt.Println(0)
+		}
+	}
+}
+`,
+			wantImport: true,
+		},
+		{
+			name: "ready_communication_control_inside_for",
+			program: `
+func main() {
+	ch := make(chan int, 1)
+	ch <- 3
+	sum := 0
+	for i := 0; i < 2; i++ {
+		select {
+		case v := <-ch:
+			sum += v
+			if i == 0 { i++; continue }
+		default: sum += 100
+		}
+		sum += 10
+	}
+	fmt.Println(sum)
+}
+`,
+			wantImport: true,
+		},
+		{
+			name: "top_level_nonblocking_control_needs_no_explicit_import",
+			program: `
+func main() {
+	ch := make(chan int, 1)
+	select {
+	case v := <-ch: fmt.Println(v)
+	default: fmt.Println(0)
+	}
+}
+`,
+		},
+		{
+			name: "default_only_nested_control_uses_no_runtime_select",
+			program: `
+func main() {
+	for i := 0; i < 2; i++ {
+		select { default: fmt.Println(i) }
+	}
+}
+`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := writeSemanticInput(t, dir, "main.go", goPrintProgram+tc.program)
+			oracle := goOracle(t, dir, path)
+			sla := emitSemanticInput(t, path, filepath.Join(dir, "main.sla"))
+			want := 0
+			if tc.wantImport {
+				want = 1
+			}
+			if count := strings.Count(sla, memImport); count != want {
+				t.Errorf("explicit mem.sa imports = %d, want %d:\n%s", count, want, sla)
+			}
+			t.Run("native", func(t *testing.T) { checkNativeOracle(t, dir, oracle) })
+		})
+	}
+}
