@@ -863,6 +863,38 @@ func main() { fmt.Println(ready()) }
 			fingerprint: "parallel assignment currently requires int or bool right-hand values",
 		},
 		{
+			name: "zero_named_record_does_not_infer_owned_string_fields",
+			source: goPrintProgram + `
+type Record struct { Label string; Count int }
+func main() { var value Record; fmt.Println(value.Label); fmt.Println(value.Count) }
+`,
+			fingerprint: "var without value of this type not yet supported",
+		},
+		{
+			name: "zero_named_record_does_not_widen_nested_layout",
+			source: goPrintProgram + `
+type Mark struct { Count int }
+type Record struct { Live bool; Mark Mark }
+func main() { var value Record; fmt.Println(value.Live); fmt.Println(value.Mark.Count) }
+`,
+			fingerprint: "var without value of this type not yet supported",
+		},
+		{
+			name: "zero_named_record_does_not_handle_group_declarations",
+			source: goPrintProgram + `
+type Mark struct { Count int }
+func main() { var (value Mark); fmt.Println(value.Count) }
+`,
+			fingerprint: "var without value of this type not yet supported",
+		},
+		{
+			name: "zero_named_record_does_not_handle_anonymous_records",
+			source: goPrintProgram + `
+func main() { var value struct { Count int }; fmt.Println(value.Count) }
+`,
+			fingerprint: "var without value of this type not yet supported",
+		},
+		{
 			name:        "parallel_assignment_does_not_change_map_comma_ok_results",
 			source:      "package main\nfunc main() { m := make(map[int]int); v,ok := m[1]; _,_ = v,ok }\n",
 			fingerprint: "multiple assignment not yet supported",

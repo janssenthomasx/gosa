@@ -289,10 +289,8 @@ func (e *emitter) compositeLit(ex *ast.CompositeLit) (string, error) {
 		if !ok {
 			return "", e.refuse(ex.Pos(), "anonymous struct literals not yet supported")
 		}
-		fields := make([]string, u.NumFields())
 		vals := make([]string, u.NumFields())
 		for i := 0; i < u.NumFields(); i++ {
-			fields[i] = fieldName(u.Field(i).Name())
 			zv, _ := e.zeroValue(u.Field(i).Type())
 			vals[i] = zv
 		}
@@ -330,11 +328,7 @@ func (e *emitter) compositeLit(ex *ast.CompositeLit) (string, error) {
 				vals[i] = v
 			}
 		}
-		var parts []string
-		for i := range fields {
-			parts = append(parts, fields[i]+": "+vals[i])
-		}
-		return fmt.Sprintf("%s { %s }", named.Obj().Name(), strings.Join(parts, ", ")), nil
+		return namedRecordLiteral(named.Obj().Name(), u, vals), nil
 	case *types.Array:
 		return e.arrayLiteral(ex, u, false)
 	default:

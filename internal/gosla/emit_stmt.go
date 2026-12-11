@@ -150,7 +150,11 @@ func (e *emitter) stmt(s ast.Stmt) error {
 						e.rememberLiteralIntBinding(n, vs.Values[i])
 					}
 				} else {
-					zt, ok := e.zeroValue(e.info.TypeOf(vs.Type))
+					t := e.info.TypeOf(vs.Type)
+					zt, ok := e.zeroValue(t)
+					if !ok && n.Name != "_" && !gd.Lparen.IsValid() && len(gd.Specs) == 1 && len(vs.Names) == 1 {
+						zt, ok = e.zeroNamedScalarRecord(t)
+					}
 					if !ok {
 						return e.refuse(s.Pos(), "var without value of this type not yet supported")
 					}
