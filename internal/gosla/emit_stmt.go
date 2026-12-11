@@ -146,6 +146,9 @@ func (e *emitter) stmt(s ast.Stmt) error {
 					if err := e.bindValue(n.Name, vs.Values[i], true); err != nil {
 						return err
 					}
+					if !gd.Lparen.IsValid() && len(gd.Specs) == 1 && len(vs.Names) == 1 && len(vs.Values) == 1 {
+						e.rememberLiteralIntBinding(n, vs.Values[i])
+					}
 				} else {
 					zt, ok := e.zeroValue(e.info.TypeOf(vs.Type))
 					if !ok {
@@ -484,7 +487,11 @@ func (e *emitter) assign(st *ast.AssignStmt) error {
 	switch lt := lhs.(type) {
 	case *ast.Ident:
 		if st.Tok == token.DEFINE {
-			return e.bindValue(lt.Name, rhs, true)
+			if err := e.bindValue(lt.Name, rhs, true); err != nil {
+				return err
+			}
+			e.rememberLiteralIntBinding(lt, rhs)
+			return nil
 		}
 		if st.Tok == token.ASSIGN {
 			if handled, err := e.assignOrderedIntLength(lt, rhs); handled {

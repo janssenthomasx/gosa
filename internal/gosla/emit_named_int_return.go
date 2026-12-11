@@ -19,57 +19,94 @@ func (e *emitter) namedReturnValue(x ast.Expr) (string, error) {
 	return e.namedResultValue(x)
 }
 
-func (e *emitter) stageOrderedIntValue(x ast.Expr, lenPos token.Pos, message string) (string, error) {
+type orderedIntForm uint8
+
+const (
+	orderedIntUnsupported orderedIntForm = iota
+	orderedIntFoldedOrLength
+	orderedIntScalar
+	orderedIntNegation
+	orderedIntBinary
+)
+
+// Share the shape proof between the optional literal-bound assignment
+// path and actual staging, so neither can widen the other's profile.
+func (e *emitter) orderedIntValueForm(x ast.Expr) orderedIntForm {
 	if parallelScalar(e.info.TypeOf(x)) != "i64" {
-		return "", e.refuse(lenPos, "%s", message)
+		return orderedIntUnsupported
 	}
+	if e.info.Types[x].Value != nil {
+		return orderedIntFoldedOrLength
+	}
+	if operand := e.nonconstantArrayLenOperand(x); operand != nil {
+		if e.orderedIntReturnStaticCall(operand) {
+			return orderedIntFoldedOrLength
+		}
+		return orderedIntUnsupported
+	}
+	switch ex := ast.Unparen(x).(type) {
+	case *ast.Ident:
+		if _, ok := e.info.Uses[ex].(*types.Var); ok {
+			return orderedIntScalar
+		}
+	case *ast.CallExpr:
+		if e.orderedIntReturnStaticCall(x) {
+			return orderedIntScalar
+		}
+	case *ast.UnaryExpr:
+		if ex.Op == token.SUB {
+			return orderedIntNegation
+		}
+	case *ast.BinaryExpr:
+		if ex.Op == token.ADD || ex.Op == token.SUB || ex.Op == token.MUL {
+			return orderedIntBinary
+		}
+	}
+	return orderedIntUnsupported
+}
+
+func (e *emitter) supportsOrderedIntValue(x ast.Expr) bool {
+	switch e.orderedIntValueForm(x) {
+	case orderedIntFoldedOrLength, orderedIntScalar:
+		return true
+	case orderedIntNegation:
+		return e.supportsOrderedIntValue(ast.Unparen(x).(*ast.UnaryExpr).X)
+	case orderedIntBinary:
+		ex := ast.Unparen(x).(*ast.BinaryExpr)
+		return e.supportsOrderedIntValue(ex.X) && e.supportsOrderedIntValue(ex.Y)
+	default:
+		return false
+	}
+}
+
+func (e *emitter) stageOrderedIntValue(x ast.Expr, lenPos token.Pos, message string) (string, error) {
 	var value string
 	var err error
-	switch operand := e.nonconstantArrayLenOperand(x); {
-	case e.info.Types[x].Value != nil:
+	switch e.orderedIntValueForm(x) {
+	case orderedIntFoldedOrLength:
 		value, err = e.signedScalarValue(x, message)
-	case operand != nil:
-		if !e.orderedIntReturnStaticCall(operand) {
-			return "", e.refuse(lenPos, "%s", message)
+	case orderedIntScalar:
+		value, err = e.exprWithSignedInt(x)
+	case orderedIntNegation:
+		ex := ast.Unparen(x).(*ast.UnaryExpr)
+		operand, err := e.stageOrderedIntValue(ex.X, lenPos, message)
+		if err != nil {
+			return "", err
 		}
-		value, err = e.signedScalarValue(x, message)
+		value = "(-" + operand + ")"
+	case orderedIntBinary:
+		ex := ast.Unparen(x).(*ast.BinaryExpr)
+		left, err := e.stageOrderedIntValue(ex.X, lenPos, message)
+		if err != nil {
+			return "", err
+		}
+		right, err := e.stageOrderedIntValue(ex.Y, lenPos, message)
+		if err != nil {
+			return "", err
+		}
+		value = "(" + left + " " + ex.Op.String() + " " + right + ")"
 	default:
-		switch ex := ast.Unparen(x).(type) {
-		case *ast.Ident:
-			if _, ok := e.info.Uses[ex].(*types.Var); !ok {
-				return "", e.refuse(lenPos, "%s", message)
-			}
-			value, err = e.exprWithSignedInt(x)
-		case *ast.CallExpr:
-			if !e.orderedIntReturnStaticCall(x) {
-				return "", e.refuse(lenPos, "%s", message)
-			}
-			value, err = e.exprWithSignedInt(x)
-		case *ast.UnaryExpr:
-			if ex.Op != token.SUB {
-				return "", e.refuse(lenPos, "%s", message)
-			}
-			operand, err := e.stageOrderedIntValue(ex.X, lenPos, message)
-			if err != nil {
-				return "", err
-			}
-			value = "(-" + operand + ")"
-		case *ast.BinaryExpr:
-			if ex.Op != token.ADD && ex.Op != token.SUB && ex.Op != token.MUL {
-				return "", e.refuse(lenPos, "%s", message)
-			}
-			left, err := e.stageOrderedIntValue(ex.X, lenPos, message)
-			if err != nil {
-				return "", err
-			}
-			right, err := e.stageOrderedIntValue(ex.Y, lenPos, message)
-			if err != nil {
-				return "", err
-			}
-			value = "(" + left + " " + ex.Op.String() + " " + right + ")"
-		default:
-			return "", e.refuse(lenPos, "%s", message)
-		}
+		return "", e.refuse(lenPos, "%s", message)
 	}
 	if err != nil {
 		return "", err

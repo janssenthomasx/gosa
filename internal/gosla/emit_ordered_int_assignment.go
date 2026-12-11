@@ -7,14 +7,15 @@ import (
 
 const orderedIntAssignmentMessage = "nonconstant array len in a signed int assignment requires supported ordered int arithmetic"
 
-// Only existing, already-pinned signed Go int slots may use this path.
-// In particular, a plain inferred SLA local may actually hold usize.
+// Only existing Go int slots with proven i64 storage may use this path.
+// Other inferred SLA locals may actually hold usize.
 func (e *emitter) assignOrderedIntLength(target *ast.Ident, rhs ast.Expr) (bool, error) {
-	if !e.signedLocalNames[target.Name] {
-		return false, nil
-	}
 	obj, ok := e.info.Uses[target].(*types.Var)
 	if !ok || types.Unalias(obj.Type()) != types.Typ[types.Int] {
+		return false, nil
+	}
+	pinned := e.signedLocalNames[target.Name]
+	if !pinned && !e.literalIntLocals[obj] {
 		return false, nil
 	}
 	// Preserve the earlier whole-value lowering and unrelated statements.
@@ -22,7 +23,9 @@ func (e *emitter) assignOrderedIntLength(target *ast.Ident, rhs ast.Expr) (bool,
 		return false, nil
 	}
 	call := e.firstReachableArrayLen(rhs)
-	if call == nil {
+	// Extend literal-bound locals only for shapes the shared tree can
+	// emit. Other expressions retain exactly their old handling.
+	if call == nil || (!pinned && !e.supportsOrderedIntValue(rhs)) {
 		return false, nil
 	}
 	value, err := e.stageOrderedIntValue(rhs, call.Pos(), orderedIntAssignmentMessage)
