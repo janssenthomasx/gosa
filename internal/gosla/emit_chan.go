@@ -269,7 +269,7 @@ func (e *emitter) rangeChanOperand(st *ast.RangeStmt) (string, error) {
 		}
 		return x.Name, nil
 	case *ast.CallExpr:
-		if !e.borrowsRangeChannel(x) {
+		if !e.borrowsRangeChannel(x, true) {
 			return "", e.refuse(st.X.Pos(), "computed channel range requires a direct call returning an unchanged caller-owned channel parameter")
 		}
 		// The returned handle (or its argument) may alias another
@@ -291,9 +291,10 @@ func (e *emitter) rangeChanOperand(st *ast.RangeStmt) (string, error) {
 }
 
 // A direct call can return an existing scalar channel without transferring
-// cleanup responsibility. Do not accept newly allocated results, nested
-// channel expressions, or other return provenance under this rule.
-func (e *emitter) borrowsRangeChannel(call *ast.CallExpr) bool {
+// cleanup responsibility. Permit a single forwarding return only if its
+// sole argument is an unchanged channel parameter and the inner function
+// directly returns that same borrowed argument.
+func (e *emitter) borrowsRangeChannel(call *ast.CallExpr, allowForward bool) bool {
 	id, ok := call.Fun.(*ast.Ident)
 	if !ok {
 		return false
@@ -338,8 +339,19 @@ func (e *emitter) borrowsRangeChannel(call *ast.CallExpr) bool {
 				valid = false
 				return false
 			}
-			name, _ := ast.Unparen(st.Results[0]).(*ast.Ident)
-			obj := e.info.Uses[name]
+			var obj types.Object
+			switch result := ast.Unparen(st.Results[0]).(type) {
+			case *ast.Ident:
+				obj = e.info.Uses[result]
+			case *ast.CallExpr:
+				if allowForward && len(result.Args) == 1 {
+					name, _ := ast.Unparen(result.Args[0]).(*ast.Ident)
+					arg := e.info.Uses[name]
+					if borrowed[arg] && e.borrowsRangeChannel(result, false) {
+						obj = arg
+					}
+				}
+			}
 			if !borrowed[obj] {
 				valid = false
 				return false

@@ -300,6 +300,66 @@ func main() {
 			fingerprint: "channel range requires a named channel or a supported direct call",
 		},
 		{
+			name: "computed_channel_range_does_not_follow_two_wrappers",
+			source: `package main
+func source(ch chan int) chan int { return ch }
+func forward(ch chan int) chan int { return source(ch) }
+func wrap(ch chan int) chan int { return forward(ch) }
+func main() {
+	ch := make(chan int); close(ch)
+	for range wrap(ch) {}
+}
+`,
+			fingerprint: "computed channel range requires a direct call returning an unchanged caller-owned channel parameter",
+		},
+		{
+			name: "computed_channel_range_rejects_rebind_before_forwarding",
+			source: `package main
+func source(ch chan int) chan int { return ch }
+func wrap(ch, other chan int) chan int { ch = other; return source(ch) }
+func main() {
+	ch := make(chan int); other := make(chan int)
+	close(ch); close(other)
+	for range wrap(ch, other) {}
+}
+`,
+			fingerprint: "computed channel range requires a direct call returning an unchanged caller-owned channel parameter",
+		},
+		{
+			name: "computed_channel_range_rejects_rebind_in_forwarded_function",
+			source: `package main
+func source(ch chan int) chan int { alias := ch; ch = alias; return ch }
+func wrap(ch chan int) chan int { return source(ch) }
+func main() {
+	ch := make(chan int); close(ch)
+	for range wrap(ch) {}
+}
+`,
+			fingerprint: "computed channel range requires a direct call returning an unchanged caller-owned channel parameter",
+		},
+		{
+			name: "computed_channel_range_forward_is_single_argument",
+			source: `package main
+func source(ch, other chan int) chan int { return ch }
+func wrap(ch, other chan int) chan int { return source(ch, other) }
+func main() {
+	ch := make(chan int); other := make(chan int)
+	close(ch); close(other)
+	for range wrap(ch, other) {}
+}
+`,
+			fingerprint: "computed channel range requires a direct call returning an unchanged caller-owned channel parameter",
+		},
+		{
+			name: "computed_channel_range_no_factory_transfer_through_wrapper",
+			source: `package main
+func factory() chan int { ch := make(chan int); close(ch); return ch }
+func wrap() chan int { return factory() }
+func main() { for range wrap() {} }
+`,
+			fingerprint: "return with live goroutines/channels not yet supported",
+		},
+		{
 			name: "reassignment_cannot_redirect_owned_channel_cleanup",
 			source: `package main
 func main() {
