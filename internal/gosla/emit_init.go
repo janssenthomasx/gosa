@@ -5,9 +5,9 @@ import (
 	"go/types"
 )
 
-// Only ordinary int/bool assignments, plain int increments/decrements,
-// and the supported non-owning calls use this initializer path. In
-// particular, no channel/receiver or aggregate initialization is added.
+// Only ordinary int/bool assignments (including a direct scalar pair),
+// plain int increments/decrements, and supported non-owning calls use
+// this initializer path. Channel/receiver initialization stays separate.
 func (e *emitter) selectionInitSlots(init ast.Stmt) ([]parallelSlot, bool) {
 	switch st := init.(type) {
 	case nil, *ast.EmptyStmt:
@@ -17,6 +17,10 @@ func (e *emitter) selectionInitSlots(init ast.Stmt) ([]parallelSlot, bool) {
 			if _, recv := recvChan(ast.Unparen(rhs)); recv {
 				return nil, false
 			}
+		}
+		if call, _, _ := e.selectionTupleCall(st); call != nil {
+			slots, err := e.tupleAssignmentSlots(st)
+			return slots, err == nil
 		}
 		slots, err := e.parallelSlots(st)
 		return slots, err == nil
@@ -30,6 +34,13 @@ func (e *emitter) selectionInitSlots(init ast.Stmt) ([]parallelSlot, bool) {
 		return nil, e.selectionInitCall(asCall(ast.Unparen(st.X)))
 	}
 	return nil, false
+}
+
+func (e *emitter) selectionTupleCall(st *ast.AssignStmt) (*ast.CallExpr, *ast.Ident, *types.Signature) {
+	if len(st.Rhs) != 1 {
+		return nil, nil, nil
+	}
+	return e.localScalarTupleCall(st.Rhs[0])
 }
 
 func (e *emitter) selectionInitCall(call *ast.CallExpr) bool {
@@ -82,6 +93,9 @@ func (e *emitter) emitSelectionInit(kind string, init ast.Stmt) error {
 	}
 	switch st := init.(type) {
 	case *ast.AssignStmt:
+		if call, callee, sig := e.selectionTupleCall(st); call != nil {
+			return e.assignScalarTuple(st, call, callee, sig)
+		}
 		return e.parallelAssignment(st) // also valid for a single source/destination
 	case *ast.IncDecStmt:
 		return e.incDec(st)

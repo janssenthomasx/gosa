@@ -489,10 +489,73 @@ func main(){var n,b=pair();fmt.Println(n);fmt.Println(b)}
 			fingerprint: "multi-result var initializers not yet supported",
 		},
 		{
-			name: "refuse_tuple_in_if_header",
+			name: "refuse_complex_tuple_init_target",
 			source: goPrintProgram + `
 func pair() (int,bool) {return 7,true}
-func main(){if n,b:=pair();b {fmt.Println(n)}}
+func main(){ a:=[1]int{9}; ok:=false; if a[0],ok=pair();ok {fmt.Println(a[0])} }
+`,
+			fingerprint: "if with init statement not yet supported",
+		},
+		{
+			name: "refuse_double_channel_init",
+			source: goPrintProgram + `
+func main(){
+    ch:=make(chan int,1);ch<-7;close(ch)
+    if n,ok:=<-ch;ok {fmt.Println(n)}
+}
+`,
+			fingerprint: "if with init statement not yet supported",
+		},
+		{
+			name: "refuse_tuple_argument_forwarding_in_init",
+			source: goPrintProgram + `
+func pair() (int,bool) {return 7,true}
+func other(n int,b bool) (int,bool) {return n+1,b}
+func main(){ if n,b:=other(pair());b {fmt.Println(n)} }
+`,
+			fingerprint: "tuple forwarding in call arguments not yet supported",
+		},
+		{
+			name: "refuse_dynamic_callee_in_tuple_initializer",
+			source: goPrintProgram + `
+func pair() (int,bool) {return 7,true}
+func main(){f:=pair;if n,ok:=f();ok {fmt.Println(n)}}
+`,
+			fingerprint: "multi-result function values not yet supported",
+		},
+		{
+			name: "refuse_guard_break_with_its_own_tuple_init",
+			source: goPrintProgram + `
+func pair() (int,bool) {return 7,true}
+func main(){
+    switch 7 {
+    case 7:
+        if n,ok:=pair();ok {fmt.Println(n);break}
+        fmt.Println(90)
+    }
+    fmt.Println(99)
+}
+`,
+			fingerprint: "complex break targeting a switch is not yet supported",
+		},
+		{
+			name: "refuse_fallthrough_even_with_tuple_initializer",
+			source: goPrintProgram + `
+func pair() (int,bool) {return 7,true}
+func main(){
+    switch n,ok:=pair();n {
+    case 7:fmt.Println(ok);fallthrough
+    default:fmt.Println(n)
+    }
+}
+`,
+			fingerprint: "unsupported branch statement fallthrough",
+		},
+		{
+			name: "refuse_ignored_tuple_in_initializer",
+			source: goPrintProgram + `
+func pair() (int,bool) {fmt.Println(7);return 8,true}
+func main(){if pair();true {fmt.Println(99)}}
 `,
 			fingerprint: "if with init statement not yet supported",
 		},
