@@ -1,0 +1,126 @@
+package gosla
+
+import (
+	"go/ast"
+	"go/token"
+	"go/types"
+	"strings"
+)
+
+// Use SLA's own Copy tuples for the two-result profile. Only defined,
+// nongeneric local functions with fixed scalar parameters are admitted;
+// there is no multi-result ABI for external or dynamic calls here.
+func (e *emitter) scalarTupleResult(fn *ast.FuncDecl) (result [2]string) {
+	if fn == nil || fn.Recv != nil || fn.Body == nil || fn.Type.TypeParams != nil ||
+		fn.Type.Results == nil || len(fn.Type.Results.List) != len(result) {
+		return result
+	}
+	for _, field := range fn.Type.Params.List {
+		if len(field.Names) == 0 || parallelScalar(e.info.TypeOf(field.Type)) == "" {
+			return result
+		}
+	}
+	for i, field := range fn.Type.Results.List {
+		if len(field.Names) != 0 {
+			return [2]string{}
+		}
+		result[i] = parallelScalar(e.info.TypeOf(field.Type))
+		if result[i] == "" {
+			return [2]string{}
+		}
+	}
+	return result
+}
+
+func (e *emitter) multiResultCall(x ast.Expr) *ast.CallExpr {
+	call := asCall(ast.Unparen(x))
+	if call != nil {
+		if tuple, ok := e.info.TypeOf(call).(*types.Tuple); ok && tuple.Len() > 1 {
+			return call
+		}
+	}
+	return nil
+}
+
+func (e *emitter) localScalarTupleCall(x ast.Expr) (*ast.CallExpr, *ast.Ident, *types.Signature) {
+	call := e.multiResultCall(x)
+	if call != nil {
+		if id, ok := ast.Unparen(call.Fun).(*ast.Ident); ok {
+			if fn, ok := e.info.Uses[id].(*types.Func); ok && e.scalarTupleResult(e.funcDecls[fn])[0] != "" {
+				return call, id, fn.Type().(*types.Signature)
+			}
+		}
+	}
+	return nil, nil, nil
+}
+
+func (e *emitter) tupleAssignmentSlots(st *ast.AssignStmt) ([]parallelSlot, error) {
+	if len(st.Lhs) != 2 || (st.Tok != token.ASSIGN && st.Tok != token.DEFINE) {
+		return nil, e.refuse(st.Pos(), "tuple call results require two plain assignment targets")
+	}
+	slots := make([]parallelSlot, 2)
+	for i, lhs := range st.Lhs {
+		var err error
+		slots[i], err = e.scalarAssignmentSlot(lhs, st.Tok)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return slots, nil
+}
+
+func (e *emitter) stageTupleScalar(x ast.Expr, annotation string) (string, error) {
+	value, err := e.signedScalarValue(x, "nonconstant array len inside a tuple operand must be the whole scalar value")
+	if err != nil {
+		return "", err
+	}
+	name := e.tmp()
+	e.line("let %s: %s = %s;", name, annotation, value)
+	return name, nil
+}
+
+func (e *emitter) returnScalarTuple(st *ast.ReturnStmt) error {
+	if len(st.Results) != 2 {
+		return e.refuse(st.Pos(), "tuple forwarding in return is not yet supported; return two scalar expressions")
+	}
+	var values [2]string
+	for i, x := range st.Results {
+		var err error
+		values[i], err = e.stageTupleScalar(x, e.fnTupleResult[i])
+		if err != nil {
+			return err
+		}
+	}
+	// Evaluate both Go expressions first, then build a native tuple.
+	e.line("return (%s, %s);", values[0], values[1])
+	return nil
+}
+
+func (e *emitter) assignScalarTuple(st *ast.AssignStmt, call *ast.CallExpr, callee *ast.Ident, sig *types.Signature) error {
+	slots, err := e.tupleAssignmentSlots(st)
+	if err != nil {
+		return err
+	}
+	if len(call.Args) != sig.Params().Len() {
+		return e.refuse(call.Pos(), "tuple forwarding in call arguments not yet supported")
+	}
+	args := make([]string, len(call.Args))
+	for i, x := range call.Args {
+		args[i], err = e.stageTupleScalar(x, parallelScalar(sig.Params().At(i).Type()))
+		if err != nil {
+			return err
+		}
+	}
+	var pattern [2]string
+	for i := range slots {
+		pattern[i] = "_"
+		if slots[i].name != "_" {
+			slots[i].saved = e.tmp()
+			pattern[i] = slots[i].saved
+		}
+	}
+	// Destructure one call, then store (or define) the Go variables.
+	e.line("let (%s, %s) = %s(%s);", pattern[0], pattern[1], callee.Name, strings.Join(args, ", "))
+	e.storeParallelSlots(slots)
+	return nil
+}

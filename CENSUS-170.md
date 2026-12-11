@@ -173,7 +173,7 @@
 | 项 | 状态 | 备注 | 验收 |
 |---|---|---|---|
 | 普通函数（单结果/无结果） | 支持 | | 08_funcs |
-| 多返回值 | 缺口-前端 | 声明与 return 两处均拒收 `multiple results/results not yet supported` | 待补 demo（拒收） |
+| 多返回值 | 部分原生差分验证 | 本地固定标量函数的两个无名 int/bool 返回，通过 SLA 元组先求值再写普通目标；其他宽度、具名多结果、转发和动态调用仍拒绝 | `TestScalarTupleResultOracle` |
 | void 函数 | 支持 | | 08_funcs（printTwice） |
 | 参数（int/bool/string/slice/map/chan/array/struct） | 支持 | | 08_funcs、27_goroutine_chan |
 | float/any/pointer/interface 参数 | 缺口-前端 | `slaType` 落空即拒收 `unsupported param type` | 19_floatrefuse_signature（拒收，float） |

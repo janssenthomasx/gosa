@@ -401,8 +401,130 @@ func main() { switch n:=2; n { case len(dims()): fmt.Println(7) } }
 			fingerprint: "unsupported branch statement fallthrough",
 		},
 		{
-			name:        "ordinary_multiple_function_results_remain_explicitly_unsupported",
-			source:      "package main\nfunc pair() (int,bool) { return 7,true }\nfunc main() { n,ok:=pair(); _,_=n,ok }\n",
+			name:        "named_tuple_results_remain_explicitly_unsupported",
+			source:      "package main\nfunc pair() (n int, ok bool) { n=7; ok=true; return }\nfunc main() { n,ok:=pair(); _,_=n,ok }\n",
+			fingerprint: "multiple results not yet supported",
+		},
+		{
+			name: "refuse_three_results",
+			source: goPrintProgram + `
+func pair() (int,bool,int) {return 7,true,8}
+func main(){n,b,m:=pair();fmt.Println(n);fmt.Println(b);fmt.Println(m)}
+`,
+			fingerprint: "multiple results not yet supported",
+		},
+		{
+			name: "refuse_non_int_numeric_width",
+			source: goPrintProgram + `
+func pair() (int64,bool) {return 7,true}
+func main(){n,b:=pair();fmt.Println(n);fmt.Println(b)}
+`,
+			fingerprint: "multiple results not yet supported",
+		},
+		{
+			name: "refuse_str_result",
+			source: goPrintProgram + `
+func pair() (string,bool) {return "pear",true}
+func main(){n,b:=pair();fmt.Println(n);fmt.Println(b)}
+`,
+			fingerprint: "multiple results not yet supported",
+		},
+		{
+			name: "refuse_channel_arg",
+			source: goPrintProgram + `
+func pair(ch chan int) (int,bool) {return <-ch,true}
+func main(){c:=make(chan int,1);c<-7;close(c);n,b:=pair(c);fmt.Println(n);fmt.Println(b)}
+`,
+			fingerprint: "multiple results not yet supported",
+		},
+		{
+			name: "refuse_tuple_forward_in_return",
+			source: goPrintProgram + `
+func pair() (int,bool) {return 7,true}
+func forward() (int,bool) {return pair()}
+func main(){n,b:=forward();fmt.Println(n);fmt.Println(b)}
+`,
+			fingerprint: "tuple forwarding in return is not yet supported",
+		},
+		{
+			name: "refuse_tuple_forward_into_arguments",
+			source: goPrintProgram + `
+func pair() (int,bool) {return 7,true}
+func other(n int,b bool) (int,bool) {return n+1,b}
+func main(){n,b:=other(pair());fmt.Println(n);fmt.Println(b)}
+`,
+			fingerprint: "tuple forwarding in call arguments not yet supported",
+		},
+		{
+			name: "refuse_function_value_dynamic_interop",
+			source: goPrintProgram + `
+func pair() (int,bool) {return 7,true}
+func main(){fn:=pair;n,b:=fn();fmt.Println(n);fmt.Println(b)}
+`,
+			fingerprint: "multi-result function values not yet supported",
+		},
+		{
+			name: "refuse_call_as_statement",
+			source: goPrintProgram + `
+func pair() (int,bool) {fmt.Println(7);return 8,true}
+func main(){pair();fmt.Println(99)}
+`,
+			fingerprint: "multi-result calls require a direct two-scalar assignment",
+		},
+		{
+			name: "refuse_field_target",
+			source: goPrintProgram + `
+type Box struct {Num int}
+func pair() (int,bool) {return 7,true}
+func main(){b:=Box{Num:8};ok:=false;b.Num,ok=pair();fmt.Println(b.Num);fmt.Println(ok)}
+`,
+			fingerprint: "parallel assignment targets must be plain int or bool names",
+		},
+		{
+			name: "refuse_var_tuple_initializer",
+			source: goPrintProgram + `
+func pair() (int,bool) {return 7,true}
+func main(){var n,b=pair();fmt.Println(n);fmt.Println(b)}
+`,
+			fingerprint: "multi-result var initializers not yet supported",
+		},
+		{
+			name: "refuse_tuple_in_if_header",
+			source: goPrintProgram + `
+func pair() (int,bool) {return 7,true}
+func main(){if n,b:=pair();b {fmt.Println(n)}}
+`,
+			fingerprint: "if with init statement not yet supported",
+		},
+		{
+			name: "refuse_spawn_tuple_function",
+			source: goPrintProgram + `
+func pair() (int,bool) {return 7,true}
+func main(){go pair();fmt.Println(8)}
+`,
+			fingerprint: "go of a multi-result function not yet supported",
+		},
+		{
+			name: "refuse_live_channel_returning_tuple",
+			source: goPrintProgram + `
+func pair() (int,bool) {c:=make(chan int,1);close(c);return 7,true}
+func main(){n,b:=pair();fmt.Println(n);fmt.Println(b)}
+`,
+			fingerprint: "return with live goroutines/channels not yet supported",
+		},
+		{
+			name: "refuse_nested_effectful_tuple_operand",
+			source: goPrintProgram + `
+func dims() [2]int {fmt.Println(7);return [2]int{1,2}}
+func pair() (int,bool) {return len(dims())+1,true}
+func main(){n,b:=pair();fmt.Println(n);fmt.Println(b)}`,
+			fingerprint: "nonconstant array len inside a tuple operand must be the whole scalar value",
+		},
+		{
+			name: "refuse_unnamed_input_parameters",
+			source: goPrintProgram + `
+func pair(int) (int,bool) {return 7,true}
+func main(){n,b:=pair(3);fmt.Println(n);fmt.Println(b)}`,
 			fingerprint: "multiple results not yet supported",
 		},
 		{

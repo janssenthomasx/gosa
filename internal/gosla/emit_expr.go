@@ -55,6 +55,9 @@ func (e *emitter) exprText(x ast.Expr) (string, error) {
 		}
 	case *ast.Ident:
 		if obj := e.info.Uses[ex]; obj != nil {
+			if fn, ok := obj.(*types.Func); ok && e.scalarTupleResult(e.funcDecls[fn])[0] != "" {
+				return "", e.refuse(ex.Pos(), "multi-result function values not yet supported")
+			}
 			if _, isConst := obj.(*types.Const); isConst {
 				if lit, ok := constLiteral(obj); ok {
 					return lit, nil
@@ -375,6 +378,9 @@ func (e *emitter) call(c *ast.CallExpr) (string, error) {
 			return e.fmtPrintf(c)
 		}
 		return "", e.refuse(c.Pos(), "unsupported selector call")
+	}
+	if e.multiResultCall(c) != nil {
+		return "", e.refuse(c.Pos(), "multi-result calls require a direct two-scalar assignment")
 	}
 	id, ok := c.Fun.(*ast.Ident)
 	if !ok {

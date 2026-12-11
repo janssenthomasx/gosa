@@ -138,6 +138,9 @@ func (e *emitter) stmt(s ast.Stmt) error {
 		}
 		for _, spec := range gd.Specs {
 			vs := spec.(*ast.ValueSpec)
+			if len(vs.Names) > 1 && len(vs.Values) == 1 && e.multiResultCall(vs.Values[0]) != nil {
+				return e.refuse(vs.Values[0].Pos(), "multi-result var initializers not yet supported")
+			}
 			for i, n := range vs.Names {
 				if i < len(vs.Values) {
 					if err := e.bindValue(n.Name, vs.Values[i], true); err != nil {
@@ -166,6 +169,9 @@ func (e *emitter) stmt(s ast.Stmt) error {
 	case *ast.ReturnStmt:
 		if e.liveGo() {
 			return e.refuse(s.Pos(), "return with live goroutines/channels not yet supported")
+		}
+		if e.fnTupleResult[0] != "" {
+			return e.returnScalarTuple(st)
 		}
 		if len(st.Results) == 0 {
 			if e.fnIsMain {
@@ -423,6 +429,12 @@ func (e *emitter) assign(st *ast.AssignStmt) error {
 	if len(st.Rhs) == 1 {
 		if chX, isRecv := recvChan(st.Rhs[0]); isRecv {
 			return e.recvAssign(st.Lhs, chX, st.Tok == token.DEFINE, st.Pos())
+		}
+		if call, callee, sig := e.localScalarTupleCall(st.Rhs[0]); call != nil {
+			return e.assignScalarTuple(st, call, callee, sig)
+		}
+		if len(st.Lhs) > 1 && e.multiResultCall(st.Rhs[0]) != nil {
+			return e.refuse(st.Rhs[0].Pos(), "multiple assignment not yet supported except for a direct local two-scalar call")
 		}
 	}
 	if len(st.Lhs) != 1 || len(st.Rhs) != 1 {

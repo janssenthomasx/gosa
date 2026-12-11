@@ -29,28 +29,36 @@ func (e *emitter) parallelSlots(st *ast.AssignStmt) ([]parallelSlot, error) {
 	}
 	slots := make([]parallelSlot, len(st.Lhs))
 	for i, lhs := range st.Lhs {
-		id, ok := ast.Unparen(lhs).(*ast.Ident)
-		if !ok {
-			return nil, e.refuse(lhs.Pos(), "parallel assignment targets must be plain int or bool names")
-		}
-		target := &slots[i]
-		target.name = id.Name
-		if id.Name != "_" {
-			obj := e.info.Uses[id]
-			if def := e.info.Defs[id]; st.Tok == token.DEFINE && def != nil {
-				obj, target.define = def, true
-			}
-			if obj == nil || parallelScalar(obj.Type()) == "" {
-				return nil, e.refuse(id.Pos(), "parallel assignment currently requires int or bool targets")
-			}
-			target.obj = obj
+		target, err := e.scalarAssignmentSlot(lhs, st.Tok)
+		if err != nil {
+			return nil, err
 		}
 		target.annotation = parallelScalar(e.info.TypeOf(st.Rhs[i]))
 		if target.annotation == "" {
 			return nil, e.refuse(st.Rhs[i].Pos(), "parallel assignment currently requires int or bool right-hand values")
 		}
+		slots[i] = target
 	}
 	return slots, nil
+}
+
+func (e *emitter) scalarAssignmentSlot(lhs ast.Expr, tok token.Token) (parallelSlot, error) {
+	id, ok := ast.Unparen(lhs).(*ast.Ident)
+	if !ok {
+		return parallelSlot{}, e.refuse(lhs.Pos(), "parallel assignment targets must be plain int or bool names")
+	}
+	target := parallelSlot{name: id.Name}
+	if id.Name != "_" {
+		obj := e.info.Uses[id]
+		if def := e.info.Defs[id]; tok == token.DEFINE && def != nil {
+			obj, target.define = def, true
+		}
+		if obj == nil || parallelScalar(obj.Type()) == "" {
+			return parallelSlot{}, e.refuse(id.Pos(), "parallel assignment currently requires int or bool targets")
+		}
+		target.obj = obj
+	}
+	return target, nil
 }
 
 // Prepared scalar locals and result slots need distinct SLA names even
@@ -81,6 +89,10 @@ func (e *emitter) prepareScalarLocals(file *ast.File) {
 		case *ast.AssignStmt:
 			if len(st.Lhs) >= 2 && len(st.Lhs) == len(st.Rhs) {
 				slots, _ = e.parallelSlots(st)
+			} else if len(st.Lhs) == 2 && len(st.Rhs) == 1 {
+				if call, _, _ := e.localScalarTupleCall(st.Rhs[0]); call != nil {
+					slots, _ = e.tupleAssignmentSlots(st)
+				}
 			}
 		case *ast.IfStmt:
 			slots, _ = e.selectionInitSlots(st.Init)
@@ -133,6 +145,11 @@ func (e *emitter) parallelAssignment(st *ast.AssignStmt) error {
 		target.saved = e.tmp()
 		e.line("let %s: %s = %s;", target.saved, target.annotation, value)
 	}
+	e.storeParallelSlots(slots)
+	return nil
+}
+
+func (e *emitter) storeParallelSlots(slots []parallelSlot) {
 	// Stores are left-to-right too (e.g. x, x = 1, 2). A := may
 	// reuse some old bindings; only actual definitions get a new let.
 	for _, target := range slots {
@@ -140,7 +157,6 @@ func (e *emitter) parallelAssignment(st *ast.AssignStmt) error {
 			e.bind(target.name, target.saved, target.define)
 		}
 	}
-	return nil
 }
 
 func (e *emitter) parallelValue(x ast.Expr) (string, error) {

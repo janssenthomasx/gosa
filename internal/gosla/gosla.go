@@ -44,6 +44,7 @@ type emitter struct {
 	fnMainFlow   bool      // fallthrough can be pruned in this structured main
 
 	fnNamedResult namedScalarResult // current named int/bool result, if any
+	fnTupleResult [2]string         // native types of an admitted two-value result
 
 	needScopedChanMem bool // explicit slot-cleanup dependency under a bare block
 	bareBlockDepth    int  // SLA's macro-import inference does not walk bare blocks
@@ -451,10 +452,14 @@ func (e *emitter) funcDecl(fn *ast.FuncDecl) error {
 	}
 	results := 0
 	ret := "void"
+	tuple := e.scalarTupleResult(fn)
 	if fn.Type.Results != nil {
 		results = fn.Type.Results.NumFields()
 		if results > 1 {
-			return e.refuse(fn.Type.Results.Pos(), "multiple results not yet supported (func %q)", name)
+			if tuple[0] == "" {
+				return e.refuse(fn.Type.Results.Pos(), "multiple results not yet supported (func %q): require two unnamed int/bool results and fixed scalar parameters", name)
+			}
+			ret = "(" + tuple[0] + ", " + tuple[1] + ")"
 		}
 		if results == 1 {
 			rt, ok := e.slaType(e.info.TypeOf(fn.Type.Results.List[0].Type))
@@ -481,6 +486,8 @@ func (e *emitter) funcDecl(fn *ast.FuncDecl) error {
 	// are converted via strExpr in the ReturnStmt case below.
 	prevRetStr, prevNamedResult := e.fnRetStr, e.fnNamedResult
 	prevIsMain, prevMainFlow := e.fnIsMain, e.fnMainFlow
+	prevTupleResult := e.fnTupleResult
+	e.fnTupleResult = tuple
 	e.fnRetStr = results == 1 && e.isString(e.info.TypeOf(fn.Type.Results.List[0].Type))
 	named := e.namedResult(fn)
 	e.fnNamedResult = named
@@ -504,6 +511,7 @@ func (e *emitter) funcDecl(fn *ast.FuncDecl) error {
 	}
 	e.fnRetStr, e.fnNamedResult = prevRetStr, prevNamedResult
 	e.fnIsMain, e.fnMainFlow = prevIsMain, prevMainFlow
+	e.fnTupleResult = prevTupleResult
 	e.ind--
 	e.line("}")
 	e.sb.WriteString("\n")

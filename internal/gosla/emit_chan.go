@@ -107,6 +107,9 @@ func (e *emitter) goStmt(st *ast.GoStmt) error {
 		return e.refuse(st.Pos(), "go of a builtin or indirect function not yet supported")
 	}
 	sig := fn.Type().(*types.Signature)
+	if sig.Results().Len() > 1 {
+		return e.refuse(st.Pos(), "go of a multi-result function not yet supported")
+	}
 	if sig.Variadic() || len(c.Args) != sig.Params().Len() {
 		return e.refuse(st.Pos(), "go with variadic or multi-result arguments not yet supported")
 	}
