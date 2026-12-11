@@ -80,8 +80,11 @@ func (e *emitter) stageTupleScalar(x ast.Expr, annotation string) (string, error
 }
 
 func (e *emitter) returnScalarTuple(st *ast.ReturnStmt) error {
+	if len(st.Results) == 1 {
+		return e.forwardScalarTuple(st.Results[0])
+	}
 	if len(st.Results) != 2 {
-		return e.refuse(st.Pos(), "tuple forwarding in return is not yet supported; return two scalar expressions")
+		return e.refuse(st.Pos(), "two scalar return expressions required")
 	}
 	var values [2]string
 	for i, x := range st.Results {
@@ -96,20 +99,52 @@ func (e *emitter) returnScalarTuple(st *ast.ReturnStmt) error {
 	return nil
 }
 
+func (e *emitter) forwardScalarTuple(x ast.Expr) error {
+	call, callee, sig := e.localScalarTupleCall(x)
+	if call == nil {
+		return e.refuse(x.Pos(), "tuple forwarding in return is not yet supported except for a compatible direct local two-scalar call")
+	}
+	if sig.Results().Len() != len(e.fnTupleResult) {
+		return e.refuse(x.Pos(), "tuple return forwarding requires the same ordered int/bool results")
+	}
+	for i, want := range e.fnTupleResult {
+		if parallelScalar(sig.Results().At(i).Type()) != want {
+			return e.refuse(x.Pos(), "tuple return forwarding requires the same ordered int/bool results")
+		}
+	}
+	text, err := e.stagedScalarTupleCall(call, callee, sig)
+	if err != nil {
+		return err
+	}
+	// Both functions use the same native Copy-tuple layout. Forward
+	// the one call's result without destructuring or rebuilding it.
+	e.line("return %s;", text)
+	return nil
+}
+
+func (e *emitter) stagedScalarTupleCall(call *ast.CallExpr, callee *ast.Ident, sig *types.Signature) (string, error) {
+	if len(call.Args) != sig.Params().Len() {
+		return "", e.refuse(call.Pos(), "tuple forwarding in call arguments not yet supported")
+	}
+	args := make([]string, len(call.Args))
+	for i, x := range call.Args {
+		var err error
+		args[i], err = e.stageTupleScalar(x, parallelScalar(sig.Params().At(i).Type()))
+		if err != nil {
+			return "", err
+		}
+	}
+	return callee.Name + "(" + strings.Join(args, ", ") + ")", nil
+}
+
 func (e *emitter) assignScalarTuple(st *ast.AssignStmt, call *ast.CallExpr, callee *ast.Ident, sig *types.Signature) error {
 	slots, err := e.tupleAssignmentSlots(st)
 	if err != nil {
 		return err
 	}
-	if len(call.Args) != sig.Params().Len() {
-		return e.refuse(call.Pos(), "tuple forwarding in call arguments not yet supported")
-	}
-	args := make([]string, len(call.Args))
-	for i, x := range call.Args {
-		args[i], err = e.stageTupleScalar(x, parallelScalar(sig.Params().At(i).Type()))
-		if err != nil {
-			return err
-		}
+	text, err := e.stagedScalarTupleCall(call, callee, sig)
+	if err != nil {
+		return err
 	}
 	var pattern [2]string
 	for i := range slots {
@@ -120,7 +155,7 @@ func (e *emitter) assignScalarTuple(st *ast.AssignStmt, call *ast.CallExpr, call
 		}
 	}
 	// Destructure one call, then store (or define) the Go variables.
-	e.line("let (%s, %s) = %s(%s);", pattern[0], pattern[1], callee.Name, strings.Join(args, ", "))
+	e.line("let (%s, %s) = %s;", pattern[0], pattern[1], text)
 	e.storeParallelSlots(slots)
 	return nil
 }

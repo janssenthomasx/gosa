@@ -438,13 +438,59 @@ func main(){c:=make(chan int,1);c<-7;close(c);n,b:=pair(c);fmt.Println(n);fmt.Pr
 			fingerprint: "multiple results not yet supported",
 		},
 		{
-			name: "refuse_tuple_forward_in_return",
+			name: "refuse_tuple_forward_from_complex_callee",
 			source: goPrintProgram + `
-func pair() (int,bool) {return 7,true}
-func forward() (int,bool) {return pair()}
+func forward() (int,bool) {return func() (int,bool) {return 7,true}()}
 func main(){n,b:=forward();fmt.Println(n);fmt.Println(b)}
 `,
 			fingerprint: "tuple forwarding in return is not yet supported",
+		},
+		{
+			name: "refuse_dynamic_callee_in_forwarding",
+			source: goPrintProgram + `
+func pair() (int,bool) {return 7,true}
+func forward() (int,bool) {fn:=pair;return fn()}
+func main(){n,b:=forward();fmt.Println(n);fmt.Println(b)}
+`,
+			fingerprint: "multi-result function values not yet supported",
+		},
+		{
+			name: "generic_symbol_even_without_generic_param_or_result",
+			source: goPrintProgram + `
+func pair[T int](n int) (int,bool) {return n,true}
+func forward(n int) (int,bool) {return pair[int](n)}
+func main(){n,b:=forward(7);fmt.Println(n);fmt.Println(b)}
+`,
+			fingerprint: "multiple results not yet supported",
+		},
+		{
+			name: "refuse_tuple_forwarding_into_the_arguments_of_a_returned_call",
+			source: goPrintProgram + `
+func pair() (int,bool) {return 7,true}
+func sink(n int,b bool) (int,bool) {return n+1,b}
+func forward() (int,bool) {return sink(pair())}
+func main(){n,b:=forward();fmt.Println(n);fmt.Println(b)}
+`,
+			fingerprint: "tuple forwarding in call arguments not yet supported",
+		},
+		{
+			name: "refuse_live_channel_before_forwarding",
+			source: goPrintProgram + `
+func pair() (int,bool) {return 7,true}
+func forward() (int,bool) {c:=make(chan int,1);close(c);return pair()}
+func main(){n,b:=forward();fmt.Println(n);fmt.Println(b)}
+`,
+			fingerprint: "return with live goroutines/channels not yet supported",
+		},
+		{
+			name: "refuse_nested_effectful_array_len_in_forwarded_argument",
+			source: goPrintProgram + `
+func dims() [2]int {fmt.Println(7);return [2]int{1,2}}
+func pair(n int) (int,bool) {return n,true}
+func forward() (int,bool) {return pair(len(dims())+1)}
+func main(){n,b:=forward();fmt.Println(n);fmt.Println(b)}
+`,
+			fingerprint: "nonconstant array len inside a tuple operand must be the whole scalar value",
 		},
 		{
 			name: "refuse_tuple_forward_into_arguments",
