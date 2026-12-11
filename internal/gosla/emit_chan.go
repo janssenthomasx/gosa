@@ -592,6 +592,9 @@ func (e *emitter) selectionArmStatements(body []ast.Stmt, target string) error {
 		if err := e.stmt(stmt); err != nil {
 			return err
 		}
+		if target == "switch" && e.mainStops(stmt) {
+			return nil
+		}
 	}
 	return nil
 }

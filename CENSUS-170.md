@@ -158,7 +158,7 @@
 | go 语句 | 支持 | 仅普通函数 Ident 调用；循环体内拒收；块末 join（见 §6） | 27_goroutine_chan |
 | ch <- v 发送语句 | 支持 | | 27_goroutine_chan |
 | v := <-ch / v, ok := <-ch | 支持 | 仅 `:=` 形；向已存在变量赋值拒收 | 27_goroutine_chan |
-| return（0/1 值） | 支持 | 多返回值拒收；带 live goroutine/chan 时拒收 | 08_funcs、26_fib |
+| return（0/1 值） | 支持 | `main` 无值 return 退出码为 0；普通 void 不变。多返回值及带 live goroutine/chan 的 return 仍拒收 | 08_funcs、26_fib、`TestMainReturnOracle` |
 | break/continue（无标签） | 支持 | range 内 `continue` 补增量 | 06_while、07_switch、14_range |
 | break/continue（带标签） | 缺口-前端 | 拒收 `labelled break/continue not yet supported` | 待补 demo（拒收） |
 | goto / fallthrough | 缺口-前端 | 无分支，拒收 `unsupported statement` | 待补 demo（拒收） |

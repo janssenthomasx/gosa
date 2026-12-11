@@ -40,6 +40,8 @@ type emitter struct {
 	scopes       []goScope // goroutine/channel lifetime scopes (emit_chan.go)
 	fnBase       int       // scopes index where the current function starts
 	fnRetStr     bool      // current function's single result is string-typed (declared Str)
+	fnIsMain     bool      // bare Go returns use the i32 entry point ABI
+	fnMainFlow   bool      // fallthrough can be pruned in this structured main
 
 	needScopedChanMem bool // explicit slot-cleanup dependency under a bare block
 	bareBlockDepth    int  // SLA's macro-import inference does not walk bare blocks
@@ -475,8 +477,10 @@ func (e *emitter) funcDecl(fn *ast.FuncDecl) error {
 	}
 	// I2 (G4): a string result is declared Str, so return expressions
 	// are converted via strExpr in the ReturnStmt case below.
-	prevRetStr := e.fnRetStr
+	prevRetStr, prevIsMain, prevMainFlow := e.fnRetStr, e.fnIsMain, e.fnMainFlow
 	e.fnRetStr = results == 1 && e.isString(e.info.TypeOf(fn.Type.Results.List[0].Type))
+	e.fnIsMain = isMain
+	e.fnMainFlow = isMain && canPruneMain(fn.Body)
 	e.line("fn %s(%s) -> %s {", name, strings.Join(params, ", "), ret)
 	e.ind++
 	e.fnBase = len(e.scopes)
@@ -487,10 +491,10 @@ func (e *emitter) funcDecl(fn *ast.FuncDecl) error {
 		}
 	}
 	e.popScopeEmitCleanup()
-	e.fnRetStr = prevRetStr
-	if isMain {
+	if isMain && !e.mainStops(fn.Body) {
 		e.line("return 0;")
 	}
+	e.fnRetStr, e.fnIsMain, e.fnMainFlow = prevRetStr, prevIsMain, prevMainFlow
 	e.ind--
 	e.line("}")
 	e.sb.WriteString("\n")
@@ -517,6 +521,9 @@ func (e *emitter) block(b *ast.BlockStmt, scoped bool) error {
 	for _, s := range b.List {
 		if err := e.stmt(s); err != nil {
 			return err
+		}
+		if e.mainStops(s) {
+			break
 		}
 	}
 	if scoped {

@@ -381,6 +381,31 @@ func main() { switch n:=2; n { case len(dims()): fmt.Println(7) } }
 			fingerprint: "nonconstant array len in a switch case with init not yet supported",
 		},
 		{
+			name:        "bare_main_exit_does_not_skip_live_channel_rule",
+			source:      "package main\nfunc main() { c:=make(chan int,1); close(c); return }\n",
+			fingerprint: "return with live goroutines/channels not yet supported",
+		},
+		{
+			name:        "bare_main_exit_does_not_hide_a_label_target",
+			source:      "package main\nfunc main() { goto reached; return; reached: }\n",
+			fingerprint: "unsupported branch statement goto",
+		},
+		{
+			name:        "main_flow_keeps_defer_outside_its_tail_proof",
+			source:      "package main\nfunc cleanup() {}\nfunc main() { return; defer cleanup() }\n",
+			fingerprint: "unsupported statement *ast.DeferStmt",
+		},
+		{
+			name:        "main_flow_does_not_approximate_fallthrough",
+			source:      "package main\nfunc main() { switch n:=7; n { case 0: return; case 7: fallthrough; default: } }\n",
+			fingerprint: "unsupported branch statement fallthrough",
+		},
+		{
+			name:        "ordinary_multiple_function_results_remain_explicitly_unsupported",
+			source:      "package main\nfunc pair() (int,bool) { return 7,true }\nfunc main() { n,ok:=pair(); _,_=n,ok }\n",
+			fingerprint: "multiple results not yet supported",
+		},
+		{
 			name:        "parallel_assignment_does_not_approximate_index_eval_order",
 			source:      "package main\nfunc main() { arr := [2]int{8,9}; i := 0; i,arr[i] = 1,7; _,_ = i,arr[0] }\n",
 			fingerprint: "parallel assignment targets must be plain int or bool names",

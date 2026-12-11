@@ -168,7 +168,11 @@ func (e *emitter) stmt(s ast.Stmt) error {
 			return e.refuse(s.Pos(), "return with live goroutines/channels not yet supported")
 		}
 		if len(st.Results) == 0 {
-			e.line("return;")
+			if e.fnIsMain {
+				e.line("return 0;")
+			} else {
+				e.line("return;")
+			}
 			return nil
 		}
 		if len(st.Results) > 1 {
@@ -821,7 +825,9 @@ func (e *emitter) forStmtBody(st *ast.ForStmt) error {
 	if err := e.loopBody(st.Body, ""); err != nil {
 		return err
 	}
-	if st.Post != nil {
+	// A proved non-fallthrough main body cannot reach the tail post.
+	// Loops with continue still use the separate leading-post path.
+	if st.Post != nil && !e.mainStops(st.Body) {
 		if err := e.stmt(st.Post); err != nil {
 			return err
 		}
