@@ -216,21 +216,12 @@ func (e *emitter) recvAssign(lhs []ast.Expr, chExpr ast.Expr, define bool, pos t
 // bit (not a zero or false payload) ends the loop. Capture the channel once
 // and use the same result shape as an ordinary comma-ok receive.
 func (e *emitter) rangeChan(st *ast.RangeStmt, ty *types.Chan) error {
-	name, ok := ast.Unparen(st.X).(*ast.Ident)
-	if !ok || name.Name == "nil" {
-		return e.refuse(st.X.Pos(), "channel range requires a named channel")
-	}
 	if ty.Dir() == types.SendOnly || rangeScalar(ty.Elem()) == "" {
 		return e.refuse(st.X.Pos(), "channel range currently requires a receiving int or bool channel")
 	}
-	// The current Go scope cleanup destroys locally made channels
-	// by their binding names. A rebind could change that ownership
-	// bookkeeping even though it would not change the range operand.
-	if e.writesRangePlace(st.Body, e.info.Uses[name]) {
-		return e.refuse(st.X.Pos(), "channel range cannot reassign its operand in the loop body")
-	}
 	var key *ast.Ident
 	if st.Key != nil {
+		var ok bool
 		key, ok = st.Key.(*ast.Ident)
 		if !ok {
 			return e.refuse(st.Key.Pos(), "channel range variable must be a plain name")
@@ -240,11 +231,15 @@ func (e *emitter) rangeChan(st *ast.RangeStmt, ty *types.Chan) error {
 		return e.refuse(st.Value.Pos(), "channel range accepts at most one variable")
 	}
 
+	e.openBareBlock()
+	operand, err := e.rangeChanOperand(st)
+	if err != nil {
+		return err
+	}
 	e.useChan = true
 	e.needScopedChanMem = true
 	carrier, item, closed := e.tmp(), e.tmp(), e.tmp()
-	e.openBareBlock()
-	e.line("let %s = %s;", carrier, name.Name)
+	e.line("let %s = %s;", carrier, operand)
 	e.line("while true {")
 	e.ind++
 	e.line("let (%s, %s) = %s.recv();", item, closed, carrier)
@@ -259,6 +254,103 @@ func (e *emitter) rangeChan(st *ast.RangeStmt, ty *types.Chan) error {
 	e.line("}")
 	e.closeBareBlock()
 	return nil
+}
+
+func (e *emitter) rangeChanOperand(st *ast.RangeStmt) (string, error) {
+	// Scope cleanup destroys locally made channels by their binding
+	// names. A rebind could change the owner but not the saved operand.
+	switch x := ast.Unparen(st.X).(type) {
+	case *ast.Ident:
+		if x.Name == "nil" {
+			break
+		}
+		if e.writesRangePlace(st.Body, e.info.Uses[x]) {
+			return "", e.refuse(st.X.Pos(), "channel range cannot reassign its operand in the loop body")
+		}
+		return x.Name, nil
+	case *ast.CallExpr:
+		if !e.borrowsRangeChannel(x) {
+			return "", e.refuse(st.X.Pos(), "computed channel range requires a direct call returning an unchanged caller-owned channel parameter")
+		}
+		// The returned handle (or its argument) may alias another
+		// local channel. Keep the existing owner bindings stable;
+		// checking only the argument names could miss a rebind.
+		if writesRangeBinding(st.Body, func(id *ast.Ident) bool {
+			v, ok := e.info.Uses[id].(*types.Var)
+			if !ok {
+				return false
+			}
+			_, ok = v.Type().Underlying().(*types.Chan)
+			return ok
+		}) {
+			return "", e.refuse(st.X.Pos(), "computed channel range cannot reassign channels in the loop body")
+		}
+		return e.expr(x)
+	}
+	return "", e.refuse(st.X.Pos(), "channel range requires a named channel or a supported direct call")
+}
+
+// A direct call can return an existing scalar channel without transferring
+// cleanup responsibility. Do not accept newly allocated results, nested
+// channel expressions, or other return provenance under this rule.
+func (e *emitter) borrowsRangeChannel(call *ast.CallExpr) bool {
+	id, ok := call.Fun.(*ast.Ident)
+	if !ok {
+		return false
+	}
+	fn, ok := e.info.Uses[id].(*types.Func)
+	if !ok {
+		return false
+	}
+	decl := e.funcDecls[fn]
+	if decl == nil || decl.Body == nil {
+		return false
+	}
+	sig := fn.Type().(*types.Signature)
+	if sig.Variadic() || sig.TypeParams().Len() != 0 || len(call.Args) != sig.Params().Len() {
+		return false
+	}
+	borrowed := make(map[types.Object]bool)
+	for i, arg := range call.Args {
+		ty := e.info.TypeOf(arg)
+		if ty == nil {
+			return false
+		}
+		if rangeScalar(ty) != "" {
+			continue
+		}
+		channel, isChannel := ty.Underlying().(*types.Chan)
+		name, _ := ast.Unparen(arg).(*ast.Ident)
+		_, isVar := e.info.Uses[name].(*types.Var)
+		if !isChannel || !isVar || rangeScalar(channel.Elem()) == "" {
+			return false
+		}
+		borrowed[sig.Params().At(i)] = true
+	}
+	returned := make(map[types.Object]bool)
+	valid := true
+	ast.Inspect(decl.Body, func(n ast.Node) bool {
+		switch st := n.(type) {
+		case *ast.FuncLit:
+			return false
+		case *ast.ReturnStmt:
+			if len(st.Results) != 1 {
+				valid = false
+				return false
+			}
+			name, _ := ast.Unparen(st.Results[0]).(*ast.Ident)
+			obj := e.info.Uses[name]
+			if !borrowed[obj] {
+				valid = false
+				return false
+			}
+			returned[obj] = true
+		}
+		return valid
+	})
+	return valid && len(returned) > 0 && !writesRangeBinding(decl.Body, func(id *ast.Ident) bool {
+		return returned[e.info.Uses[id]]
+	})
 }
 
 // selectStmt emits a Go select onto an SLA select. Case forms:

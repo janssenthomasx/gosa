@@ -289,11 +289,17 @@ func (e *emitter) rangeArray(st *ast.RangeStmt, ty *types.Array, wantValue bool)
 }
 
 func (e *emitter) writesRangePlace(body *ast.BlockStmt, src types.Object) bool {
+	return writesRangeBinding(body, func(id *ast.Ident) bool {
+		return src != nil && e.info.Uses[id] == src
+	})
+}
+
+func writesRangeBinding(body *ast.BlockStmt, matches func(*ast.Ident) bool) bool {
 	var root func(ast.Expr) bool
 	root = func(x ast.Expr) bool {
 		switch x := ast.Unparen(x).(type) {
 		case *ast.Ident:
-			return src != nil && e.info.Uses[x] == src
+			return matches(x)
 		case *ast.IndexExpr:
 			return root(x.X)
 		case *ast.SelectorExpr:

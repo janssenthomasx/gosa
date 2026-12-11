@@ -251,12 +251,53 @@ func main() { ch := make(chan string); close(ch); for range ch {} }
 			fingerprint: "channel range currently requires a receiving int or bool channel",
 		},
 		{
-			name: "computed_channel_range_operand_needs_binding",
+			name: "channel_range_factory_does_not_transfer_channel_ownership",
+			source: `package main
+func source() chan int {
+	ch := make(chan int)
+	close(ch)
+	return ch
+}
+func main() { for range source() {} }
+`,
+			fingerprint: "return with live goroutines/channels not yet supported",
+		},
+		{
+			name: "computed_channel_range_requires_unchanged_channel_return",
+			source: `package main
+func source(ch, other chan int) chan int { ch = other; return ch }
+func main() {
+	ch := make(chan int); other := make(chan int)
+	close(ch); close(other)
+	for range source(ch, other) {}
+}
+`,
+			fingerprint: "computed channel range requires a direct call returning an unchanged caller-owned channel parameter",
+		},
+		{
+			name: "computed_channel_range_cannot_rebind_aliased_owner",
 			source: `package main
 func identity(ch chan int) chan int { return ch }
-func main() { ch := make(chan int); close(ch); for range identity(ch) {} }
+func main() {
+	ch := make(chan int, 1); other := make(chan int)
+	ch <- 1; close(ch); close(other)
+	borrow := ch
+	for range identity(borrow) { ch = other }
+}
 `,
-			fingerprint: "channel range requires a named channel",
+			fingerprint: "computed channel range cannot reassign channels in the loop body",
+		},
+		{
+			name: "computed_channel_range_cannot_use_selector",
+			source: `package main
+type Holder struct { C chan int }
+func main() {
+	ch := make(chan int); close(ch)
+	holder := Holder{C: ch}
+	for range holder.C {}
+}
+`,
+			fingerprint: "channel range requires a named channel or a supported direct call",
 		},
 		{
 			name: "reassignment_cannot_redirect_owned_channel_cleanup",

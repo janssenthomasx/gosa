@@ -36,9 +36,10 @@ type emitter struct {
 	loopContinue []string        // one entry per loop; range loops carry an increment
 	tmpSeq       int
 	sourceNames  map[string]bool // reserve source identifiers when naming temporaries
-	scopes       []goScope       // goroutine/channel lifetime scopes (emit_chan.go)
-	fnBase       int             // scopes index where the current function starts
-	fnRetStr     bool            // current function's single result is string-typed (declared Str)
+	funcDecls    map[*types.Func]*ast.FuncDecl
+	scopes       []goScope // goroutine/channel lifetime scopes (emit_chan.go)
+	fnBase       int       // scopes index where the current function starts
+	fnRetStr     bool      // current function's single result is string-typed (declared Str)
 
 	needScopedChanMem bool // explicit slot-cleanup dependency under a bare block
 	bareBlockDepth    int  // SLA's macro-import inference does not walk bare blocks
@@ -84,7 +85,18 @@ func Transpile(path string) (string, error) {
 	if _, err := conf.Check("main", fset, []*ast.File{file}, info); err != nil {
 		return "", &Refusal{Pos: fset.Position(file.Pos()), Msg: "go/types: " + err.Error()}
 	}
-	e := &emitter{fset: fset, info: info, sourceNames: make(map[string]bool)}
+	e := &emitter{
+		fset: fset, info: info,
+		sourceNames: make(map[string]bool),
+		funcDecls:   make(map[*types.Func]*ast.FuncDecl),
+	}
+	for _, d := range file.Decls {
+		if decl, ok := d.(*ast.FuncDecl); ok {
+			if fn, ok := info.Defs[decl.Name].(*types.Func); ok {
+				e.funcDecls[fn] = decl
+			}
+		}
+	}
 	ast.Inspect(file, func(n ast.Node) bool {
 		if id, ok := n.(*ast.Ident); ok && strings.HasPrefix(id.Name, "__t") {
 			e.sourceNames[id.Name] = true
