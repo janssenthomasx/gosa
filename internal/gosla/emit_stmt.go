@@ -1030,7 +1030,7 @@ func (e *emitter) switchString(st *ast.SwitchStmt) error {
 			defBody = cc.Body
 			continue
 		}
-		if hasSwitchBreak(cc.Body) {
+		if hasSelectionBreak(cc.Body) {
 			return e.refuse(st.Pos(), "switch on string with break not yet supported (I5)")
 		}
 		for _, p := range cc.List {
@@ -1040,7 +1040,7 @@ func (e *emitter) switchString(st *ast.SwitchStmt) error {
 		}
 		cases = append(cases, switchCase{pats: cc.List, body: cc.Body})
 	}
-	if hasDefault && hasSwitchBreak(defBody) {
+	if hasDefault && hasSelectionBreak(defBody) {
 		return e.refuse(st.Pos(), "switch on string with break not yet supported (I5)")
 	}
 	if len(cases) == 0 {
@@ -1094,32 +1094,31 @@ func (e *emitter) switchString(st *ast.SwitchStmt) error {
 	return nil
 }
 
-// hasSwitchBreak reports whether a case body contains an unlabelled break
-// that would target the enclosing switch (not enclosed in a for/range/
-// select/switch/funcLit). Such a break cannot survive the if/else-chain
-// lowering of switchString.
-func hasSwitchBreak(body []ast.Stmt) bool {
+// hasSelectionBreak reports whether an unlabelled break targets the
+// enclosing switch or select, not a construct nested inside its arm.
+// Such a break cannot be emitted unchanged in conditional dispatch.
+func hasSelectionBreak(body []ast.Stmt) bool {
 	for _, s := range body {
-		if stmtHasSwitchBreak(s, false) {
+		if stmtHasSelectionBreak(s) {
 			return true
 		}
 	}
 	return false
 }
 
-func stmtHasSwitchBreak(s ast.Stmt, enclosed bool) bool {
+func stmtHasSelectionBreak(s ast.Stmt) bool {
 	switch n := s.(type) {
 	case *ast.BranchStmt:
-		return n.Tok == token.BREAK && n.Label == nil && !enclosed
+		return n.Tok == token.BREAK && n.Label == nil
 	case *ast.BlockStmt:
 		for _, x := range n.List {
-			if stmtHasSwitchBreak(x, enclosed) {
+			if stmtHasSelectionBreak(x) {
 				return true
 			}
 		}
 	case *ast.IfStmt:
 		for _, x := range n.Body.List {
-			if stmtHasSwitchBreak(x, enclosed) {
+			if stmtHasSelectionBreak(x) {
 				return true
 			}
 		}
@@ -1127,12 +1126,12 @@ func stmtHasSwitchBreak(s ast.Stmt, enclosed bool) bool {
 			switch els := n.Else.(type) {
 			case *ast.BlockStmt:
 				for _, x := range els.List {
-					if stmtHasSwitchBreak(x, enclosed) {
+					if stmtHasSelectionBreak(x) {
 						return true
 					}
 				}
 			case *ast.IfStmt:
-				if stmtHasSwitchBreak(els, enclosed) {
+				if stmtHasSelectionBreak(els) {
 					return true
 				}
 			}
@@ -1142,7 +1141,7 @@ func stmtHasSwitchBreak(s ast.Stmt, enclosed bool) bool {
 	case *ast.SwitchStmt, *ast.SelectStmt:
 		return false // breaks inside target the inner switch/select
 	case *ast.LabeledStmt:
-		return stmtHasSwitchBreak(n.Stmt, enclosed)
+		return stmtHasSelectionBreak(n.Stmt)
 	}
 	return false
 }

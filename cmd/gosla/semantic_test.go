@@ -198,6 +198,30 @@ func main() { fmt.Println(([2]int{1: marker(1), 0: marker(2)})[0]) }
 			source:      "package main\nfunc worker() {}\nfunc main() { for i := 0; i < 1; i++ { go worker(); continue } }\n",
 			fingerprint: "go statement inside a loop body not yet supported",
 		},
+		{
+			name: "multiple_communication_arms_with_default_need_go_policy",
+			source: `package main
+func main() {
+	first := make(chan int, 1); second := make(chan int, 1)
+	first <- 1; second <- 2
+	select { case <-first: case <-second: default: }
+}
+`,
+			fingerprint: "select with default and multiple communication arms requires Go's ready-arm selection policy",
+		},
+		{
+			name:        "select_break_does_not_exit_an_enclosing_loop",
+			source:      "package main\nfunc main() { for i := 0; i < 1; i++ { select { default: break } } }\n",
+			fingerprint: "break targeting a select with default is not yet supported",
+		},
+		{
+			name: "computed_default_select_channel_requires_explicit_binding",
+			source: `package main
+func choice(c chan int) chan int { return c }
+func main() { c := make(chan int, 1); select { case <-choice(c): default: } }
+`,
+			fingerprint: "select with default requires a named channel",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

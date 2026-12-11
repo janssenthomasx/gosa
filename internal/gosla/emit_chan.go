@@ -219,9 +219,19 @@ func (e *emitter) recvAssign(lhs []ast.Expr, chExpr ast.Expr, define bool, pos t
 //	case <-ch:         -> case let (__t, __cl) = ch.recv() {
 //	case ch <- v:      -> case ch.send(v) {
 //
-// A default clause is refused (its non-blocking semantics have no
-// verified SLA select form yet).
+// With default, admit at most one communication arm. The SLA runtime
+// can try it without parking, but cannot duplicate Go's uniform choice
+// among multiple ready arms.
 func (e *emitter) selectStmt(st *ast.SelectStmt) error {
+	fallback, err := e.selectDefault(st)
+	if err != nil {
+		return err
+	}
+	if fallback != nil && len(st.Body.List) == 1 {
+		// Without a communication arm the fallback always runs. Keep
+		// its Go clause scope without calling the channel runtime.
+		return e.block(&ast.BlockStmt{List: fallback.Body}, true)
+	}
 	e.useChan = true
 	e.line("select {")
 	e.ind++
@@ -231,7 +241,11 @@ func (e *emitter) selectStmt(st *ast.SelectStmt) error {
 			return e.refuse(s.Pos(), "unsupported select clause %T", s)
 		}
 		if cc.Comm == nil {
-			return e.refuse(cc.Pos(), "select default clause not yet supported")
+			e.line("default {")
+			if err := e.selectBody(cc.Body, nil, true); err != nil {
+				return err
+			}
+			continue
 		}
 		var preBody []string
 		switch comm := cc.Comm.(type) {
@@ -256,7 +270,7 @@ func (e *emitter) selectStmt(st *ast.SelectStmt) error {
 				}
 				return id.Name, nil
 			}
-			ch, err := e.expr(chX)
+			ch, err := e.selectChannel(chX, fallback != nil)
 			if err != nil {
 				return err
 			}
@@ -278,13 +292,13 @@ func (e *emitter) selectStmt(st *ast.SelectStmt) error {
 			if !isRecv {
 				return e.refuse(comm.Pos(), "unsupported select comm expression")
 			}
-			ch, err := e.expr(chX)
+			ch, err := e.selectChannel(chX, fallback != nil)
 			if err != nil {
 				return err
 			}
 			e.line("case let (%s, %s) = %s.recv() {", e.tmp(), e.tmp(), ch)
 		case *ast.SendStmt:
-			ch, err := e.expr(comm.Chan)
+			ch, err := e.selectChannel(comm.Chan, fallback != nil)
 			if err != nil {
 				return err
 			}
@@ -296,17 +310,80 @@ func (e *emitter) selectStmt(st *ast.SelectStmt) error {
 		default:
 			return e.refuse(cc.Comm.Pos(), "unsupported select comm %T", cc.Comm)
 		}
-		e.ind++
-		for _, l := range preBody {
-			e.line("%s", l)
+		if err := e.selectBody(cc.Body, preBody, fallback != nil); err != nil {
+			return err
 		}
-		for _, bs := range cc.Body {
-			if err := e.stmt(bs); err != nil {
-				return err
-			}
+	}
+	e.ind--
+	e.line("}")
+	return nil
+}
+
+func (e *emitter) selectDefault(st *ast.SelectStmt) (*ast.CommClause, error) {
+	var fallback *ast.CommClause
+	for _, stmt := range st.Body.List {
+		cc, ok := stmt.(*ast.CommClause)
+		if !ok {
+			return nil, e.refuse(stmt.Pos(), "unsupported select clause %T", stmt)
 		}
-		e.ind--
-		e.line("}")
+		if cc.Comm == nil {
+			fallback = cc
+		}
+	}
+	if fallback == nil {
+		return nil, nil
+	}
+	if len(st.Body.List) > 2 {
+		return nil, e.refuse(fallback.Pos(), "select with default and multiple communication arms requires Go's ready-arm selection policy")
+	}
+	for _, stmt := range st.Body.List {
+		cc := stmt.(*ast.CommClause)
+		if hasSelectionBreak(cc.Body) {
+			// SLA lowers select to conditional dispatch, not to a
+			// construct that can be the target of break.
+			return nil, e.refuse(cc.Pos(), "break targeting a select with default is not yet supported")
+		}
+	}
+	return fallback, nil
+}
+
+func (e *emitter) selectChannel(x ast.Expr, nonblocking bool) (string, error) {
+	if nonblocking {
+		id, ok := ast.Unparen(x).(*ast.Ident)
+		if !ok || id.Name == "nil" {
+			return "", e.refuse(x.Pos(), "select with default requires a named channel")
+		}
+		t := e.info.TypeOf(x)
+		if t == nil {
+			return "", e.refuse(x.Pos(), "select with default has unknown channel type")
+		}
+		ch, ok := t.Underlying().(*types.Chan)
+		if !ok {
+			return "", e.refuse(x.Pos(), "select with default requires a channel operand")
+		}
+		elem, ok := ch.Elem().Underlying().(*types.Basic)
+		if !ok || (elem.Kind() != types.Int && elem.Kind() != types.Bool) {
+			return "", e.refuse(x.Pos(), "select with default currently requires int or bool channel elements")
+		}
+	}
+	return e.expr(x)
+}
+
+func (e *emitter) selectBody(body []ast.Stmt, preBody []string, scoped bool) error {
+	e.ind++
+	if scoped {
+		e.pushScope()
+	}
+	for _, l := range preBody {
+		e.line("%s", l)
+	}
+	for _, stmt := range body {
+		if err := e.stmt(stmt); err != nil {
+			return err
+		}
+	}
+	if scoped {
+		e.popScopeEmitCleanup()
 	}
 	e.ind--
 	e.line("}")
