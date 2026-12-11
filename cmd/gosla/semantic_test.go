@@ -1,0 +1,211 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/layola13/gosa/internal/gosla"
+)
+
+const goPrintProgram = "package main\nimport \"fmt\"\n"
+
+func checkCommand(t *testing.T, dir string, exe string, args ...string) []byte {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, exe, args...)
+	cmd.Dir = dir
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("%s %v: %v (context: %v)\nstdout: %s\nstderr: %s", exe, args, err, ctx.Err(), out, &stderr)
+	}
+	return out
+}
+
+func writeSemanticInput(t *testing.T, dir, file, text string) string {
+	t.Helper()
+	path := filepath.Join(dir, file)
+	if err := os.WriteFile(path, []byte(text), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func emitSemanticInput(t *testing.T, source, out string) string {
+	t.Helper()
+	if rc := runMain([]string{"emit", source, "-o", out}); rc != 0 {
+		t.Fatalf("gosla emit exited %d", rc)
+	}
+	sla, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(sla)
+}
+
+func goOracle(t *testing.T, dir, source string) []byte {
+	t.Helper()
+	goBin := filepath.Join(runtime.GOROOT(), "bin", "go")
+	if runtime.GOOS == "windows" {
+		goBin += ".exe"
+	}
+	return checkCommand(t, dir, goBin, "run", source)
+}
+
+func checkNativeOracle(t *testing.T, dir string, oracle []byte) {
+	t.Helper()
+	if os.Getenv("GOSLA_NATIVE") != "1" {
+		t.Skip("set GOSLA_NATIVE=1 with matching sla, sa and native link tools on PATH")
+	}
+	checkCommand(t, dir, "sla", "check", "main.sla")
+	checkCommand(t, dir, "sla", "build", "main.sla", "--out", "main.sa")
+	checkCommand(t, dir, "sa", "check", "main.sa")
+	exe := "program"
+	if runtime.GOOS == "windows" {
+		exe += ".exe"
+	}
+	checkCommand(t, dir, "sa", "build-exe", "main.sa", "--no-incremental", "-o", exe)
+	if got := checkCommand(t, dir, filepath.Join(dir, exe)); !bytes.Equal(got, oracle) {
+		t.Errorf("native stdout = %q, Go stdout = %q", got, oracle)
+	}
+}
+
+func TestSemanticOracle(t *testing.T) {
+	cases := []struct {
+		name      string
+		source    string
+		control   string
+		wantInSLA []string // Fragments required in this order, not a generated golden.
+	}{
+		{
+			name: "blank_assignment_evaluates_rhs",
+			source: goPrintProgram + `
+func marker() int { fmt.Println(7); return 1 }
+func main() { _ = (marker() + 2); v := 9; _ = v; fmt.Println(v) }
+`,
+			control: goPrintProgram + `
+func marker() int { fmt.Println(7); return 1 }
+func main() { v := 9; _ = v; fmt.Println(v) }
+`,
+			wantInSLA: []string{"let _ = (marker() + 2);", `println("{}", v);`},
+		},
+		{
+			name: "mixed_array_advances_from_last_explicit_index",
+			source: goPrintProgram + `
+const slot = 1 << 1
+func main() { a := [4]int{slot: 7, 8}; fmt.Println(a[0]); fmt.Println(a[3]) }
+`,
+			// This is the array the old two-pass emitter produced.
+			control: goPrintProgram + `
+const slot = 1 << 1
+func main() { a := [4]int{8, 0, 7, 0}; fmt.Println(a[0]); fmt.Println(a[3]) }
+`,
+			wantInSLA: []string{"let a = [0, 0, 7, 8];"},
+		},
+		{
+			name: "reordered_array_values_keep_source_order",
+			source: goPrintProgram + `
+func marker(x int) int { fmt.Println(x); return x }
+func main() {
+	__t1 := 99
+	a := ([5]int{0x2: marker(7), marker(8), 0: marker(5), marker(6)})
+	fmt.Println(a[0])
+	fmt.Println(a[1])
+	fmt.Println(a[2])
+	fmt.Println(a[3])
+	fmt.Println(a[4])
+	fmt.Println(__t1)
+}
+`,
+			wantInSLA: []string{
+				"let __t1 = 99;",
+				"let __t2 = marker(7);", "let __t3 = marker(8);", "let __t4 = marker(5);", "let __t5 = marker(6);",
+				"let a = [__t4, __t5, __t2, __t3, 0];",
+			},
+		},
+		{
+			name: "blank_does_not_force_short_circuit_rhs",
+			source: goPrintProgram + `
+func marker() bool { fmt.Println(7); return true }
+func main() { _ = false && marker(); _ = true || marker(); _ = true && marker(); fmt.Println(9) }
+`,
+			wantInSLA: []string{"let _ = (false && marker());", "let _ = (true || marker());", "let _ = (true && marker());"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := writeSemanticInput(t, dir, "main.go", tc.source)
+			oracle := goOracle(t, dir, path)
+			sla := emitSemanticInput(t, path, filepath.Join(dir, "main.sla"))
+			if tc.control != "" {
+				control := writeSemanticInput(t, dir, "control.go", tc.control)
+				controlOracle := goOracle(t, dir, control)
+				controlSLA := emitSemanticInput(t, control, filepath.Join(dir, "control.sla"))
+				if bytes.Equal(oracle, controlOracle) {
+					t.Fatalf("invalid differential fixture: Go outputs were both %q", oracle)
+				}
+				if sla == controlSLA {
+					t.Errorf("different Go outputs (%q and %q) produced identical SLA:\n%s", oracle, controlOracle, sla)
+				}
+			}
+			rest := sla
+			for _, fragment := range tc.wantInSLA {
+				i := strings.Index(rest, fragment)
+				if i < 0 {
+					t.Errorf("missing or out-of-order %q in emitted SLA:\n%s", fragment, sla)
+					break
+				}
+				rest = rest[i+len(fragment):]
+			}
+			t.Run("native", func(t *testing.T) { checkNativeOracle(t, dir, oracle) })
+		})
+	}
+}
+
+func TestUnsupportedSemanticShapesRefuse(t *testing.T) {
+	cases := []struct{ name, source, fingerprint string }{
+		{
+			name:        "discard_append_is_not_in_place_assignment",
+			source:      "package main\nfunc main() { s := []int{1}; _ = append(s, 2) }\n",
+			fingerprint: "append is only supported in statement position",
+		},
+		{
+			name: "nested_keyed_effects_are_not_hoisted",
+			source: goPrintProgram + `
+func marker(x int) int { fmt.Println(x); return x }
+func main() { fmt.Println(([2]int{1: marker(1), 0: marker(2)})[0]) }
+`,
+			fingerprint: "bind a reordered array literal with nonconstant values before using it in an expression",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := writeSemanticInput(t, dir, "main.go", tc.source)
+			goOracle(t, dir, path) // Make sure this is legal Go, not go/types rejecting it for us.
+			_, err := gosla.Transpile(path)
+			var refuse *gosla.Refusal
+			if !errors.As(err, &refuse) || !refuse.Pos.IsValid() || !strings.Contains(refuse.Msg, tc.fingerprint) {
+				t.Errorf("wanted a positioned refusal containing %q; got %v", tc.fingerprint, err)
+			}
+			target := filepath.Join(dir, "main.sla")
+			if rc := runMain([]string{"emit", path, "-o", target}); rc != 1 {
+				t.Errorf("gosla emit exit = %d; want 1", rc)
+			}
+			if _, err := os.Stat(target); !os.IsNotExist(err) {
+				t.Errorf("failed translation left an output at %s: stat error %v", target, err)
+			}
+		})
+	}
+}

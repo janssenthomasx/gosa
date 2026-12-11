@@ -15,5 +15,17 @@ Go 前端新线（2026-11-25 定）：`.go` → `.sla` →（sla 编译器）→
 前端只做 AST→AST 翻译与 Go 语义映射；类型检查、所有权推断、chan/select、
 动态值（any）等语义面复用 SLA 编译器与其运行时，不在前端重造。
 
-门禁：demos/run.sh 待按新管线重写（main.go -> emit .sla -> sla build-exe -> diff expected.stdout）；
-转不过的形状用 expect.refused 定位拒收，永不静默错码。
+### 验收
+
+- `bash demos/run.sh` 检查入仓译文快照和 `expect.refused` 拒绝指纹。
+- `go test ./cmd/... ./internal/...` 运行 Go 真值与前端译文回归；不把故意
+  非法的 `demos/` 样例当 Go 包编译。
+- 安装同一套 `sla`、`sa`、标准库和链接工具后，运行
+  `GOSLA_NATIVE=1 go test ./cmd/... ./internal/...`。同一 Go 源先用 Go
+  运行取真值，再用 gosla 发射、SLA 生成 SA、SA 编译运行；逐字节比 stdout。
+  不设该开关会明确跳过目标执行，不计为端到端通过。
+
+混合显式下标和顺序元素的数组字面量遵循 Go 的索引规则。下标乱序且值不是
+常量时，直接绑定的 `int`/`bool` 数组先按源码顺序求值；嵌入到更大表达式而
+不能安全提升求值顺序的形状会定位拒绝。空标识符赋值保留已支持的右端求值，
+不会替丢弃结果的 `append` 擅自修改原变量。

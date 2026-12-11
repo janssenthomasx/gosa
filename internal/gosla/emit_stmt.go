@@ -351,7 +351,7 @@ func (e *emitter) bindValue(name string, val ast.Expr, define bool) error {
 			e.strVars[name] = true
 		}
 	}
-	v, err := e.expr(val)
+	v, err := e.assignmentExpr(val)
 	if err != nil {
 		return err
 	}
@@ -389,6 +389,21 @@ func (e *emitter) assign(st *ast.AssignStmt) error {
 		return e.refuse(st.Pos(), "multiple assignment not yet supported")
 	}
 	rhs := st.Rhs[0]
+	lhs := st.Lhs[0]
+	if id, ok := lhs.(*ast.Ident); ok && id.Name == "_" {
+		// Discard the result, not its evaluation. In particular, this
+		// must not use the in-place append lowering for a real target.
+		v, err := e.assignmentExpr(rhs)
+		if err != nil {
+			return err
+		}
+		// Reading a bare name cannot have effects. Do not turn this
+		// no-op into an SLA move/discard of a live Go binding.
+		if _, isName := ast.Unparen(rhs).(*ast.Ident); !isName && v != "" {
+			e.line("let _ = %s;", v)
+		}
+		return nil
+	}
 	// s = append(s, v) → s.push(v); a string element is converted to
 	// Str when the slice holds strings (Vec<Str>).
 	if c := asCall(rhs); builtinName(c) == "append" {
@@ -412,13 +427,8 @@ func (e *emitter) assign(st *ast.AssignStmt) error {
 		e.line("%s.push(%s);", sv, vv)
 		return nil
 	}
-	lhs := st.Lhs[0]
 	switch lt := lhs.(type) {
 	case *ast.Ident:
-		if lt.Name == "_" {
-			_, err := e.expr(rhs)
-			return err
-		}
 		if st.Tok == token.DEFINE {
 			return e.bindValue(lt.Name, rhs, true)
 		}

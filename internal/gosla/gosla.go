@@ -23,22 +23,23 @@ type Refusal struct {
 func (r *Refusal) Error() string { return fmt.Sprintf("%s: gosla: %s", r.Pos, r.Msg) }
 
 type emitter struct {
-	fset      *token.FileSet
-	info      *types.Info
-	sb        strings.Builder
-	ind       int
-	useVec    bool
-	useMap    bool
-	useChan   bool
-	useStr     bool            // Str surface used: emit sla_std/str.sla imports
-	strVars    map[string]bool // locals currently holding Str values (vs native String)
-	strTargets map[string]bool // locals that must hold Str from their first binding (pre-scan)
-	rangeIncr []string // increment lines for enclosing range loops (continue support)
-	tmpSeq    int
-	scopes    []goScope // goroutine/channel lifetime scopes (emit_chan.go)
-	fnBase    int       // scopes index where the current function starts
-	loopDepth int
-	fnRetStr  bool      // current function's single result is string-typed (declared Str)
+	fset        *token.FileSet
+	info        *types.Info
+	sb          strings.Builder
+	ind         int
+	useVec      bool
+	useMap      bool
+	useChan     bool
+	useStr      bool            // Str surface used: emit sla_std/str.sla imports
+	strVars     map[string]bool // locals currently holding Str values (vs native String)
+	strTargets  map[string]bool // locals that must hold Str from their first binding (pre-scan)
+	rangeIncr   []string        // increment lines for enclosing range loops (continue support)
+	tmpSeq      int
+	sourceNames map[string]bool // reserve source identifiers when naming temporaries
+	scopes      []goScope       // goroutine/channel lifetime scopes (emit_chan.go)
+	fnBase      int             // scopes index where the current function starts
+	loopDepth   int
+	fnRetStr    bool // current function's single result is string-typed (declared Str)
 }
 
 func (e *emitter) refuse(pos token.Pos, format string, args ...any) *Refusal {
@@ -52,8 +53,13 @@ func (e *emitter) line(format string, args ...any) {
 }
 
 func (e *emitter) tmp() string {
-	e.tmpSeq++
-	return fmt.Sprintf("__t%d", e.tmpSeq)
+	for {
+		e.tmpSeq++
+		name := fmt.Sprintf("__t%d", e.tmpSeq)
+		if !e.sourceNames[name] {
+			return name
+		}
+	}
 }
 
 // Transpile reads a .go file and returns SLA source text.
@@ -76,7 +82,13 @@ func Transpile(path string) (string, error) {
 	if _, err := conf.Check("main", fset, []*ast.File{file}, info); err != nil {
 		return "", &Refusal{Pos: fset.Position(file.Pos()), Msg: "go/types: " + err.Error()}
 	}
-	e := &emitter{fset: fset, info: info}
+	e := &emitter{fset: fset, info: info, sourceNames: make(map[string]bool)}
+	ast.Inspect(file, func(n ast.Node) bool {
+		if id, ok := n.(*ast.Ident); ok && strings.HasPrefix(id.Name, "__t") {
+			e.sourceNames[id.Name] = true
+		}
+		return true
+	})
 	if err := e.refuseInterfaces(); err != nil {
 		return "", err
 	}

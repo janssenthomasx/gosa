@@ -9,7 +9,6 @@ import (
 	"strings"
 )
 
-
 func (e *emitter) expr(x ast.Expr) (string, error) {
 	switch ex := x.(type) {
 	case *ast.BasicLit:
@@ -311,41 +310,7 @@ func (e *emitter) compositeLit(ex *ast.CompositeLit) (string, error) {
 		}
 		return fmt.Sprintf("%s { %s }", named.Obj().Name(), strings.Join(parts, ", ")), nil
 	case *types.Array:
-		ez, _ := e.zeroValue(u.Elem())
-		vals := make([]string, u.Len())
-		for i := range vals {
-			vals[i] = ez
-		}
-		for _, elt := range ex.Elts {
-			if kv, ok := elt.(*ast.KeyValueExpr); ok {
-				idx, err := e.expr(kv.Key)
-				if err != nil {
-					return "", err
-				}
-				var n int
-				if _, err := fmt.Sscanf(idx, "%d", &n); err != nil {
-					return "", e.refuse(ex.Pos(), "array literal key must be a constant index")
-				}
-				v, err := e.expr(kv.Value)
-				if err != nil {
-					return "", err
-				}
-				vals[n] = v
-			}
-		}
-		pos := 0
-		for _, elt := range ex.Elts {
-			if _, ok := elt.(*ast.KeyValueExpr); ok {
-				continue
-			}
-			v, err := e.expr(elt)
-			if err != nil {
-				return "", err
-			}
-			vals[pos] = v
-			pos++
-		}
-		return "[" + strings.Join(vals, ", ") + "]", nil
+		return e.arrayLiteral(ex, u, false)
 	default:
 		return "", e.refuse(ex.Pos(), "composite literal of %T not yet supported", t.Underlying())
 	}
