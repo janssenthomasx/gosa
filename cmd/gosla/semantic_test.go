@@ -252,6 +252,30 @@ func main() { c := make(chan int, 1); select { case <-choice(c): default: } }
 			fingerprint: "select with default requires a named channel",
 		},
 		{
+			name: "switch_fallthrough_into_default_still_refuses",
+			source: goPrintProgram + `
+func main() {
+	switch 1 {
+	case 1: fmt.Println(7); fallthrough
+	default: fmt.Println(8)
+	}
+}
+`,
+			fingerprint: "unsupported branch statement fallthrough",
+		},
+		{
+			name: "switch_default_fallthrough_to_next_still_refuses",
+			source: goPrintProgram + `
+func main() {
+	switch 0 {
+	default: fmt.Println(7); fallthrough
+	case 1: fmt.Println(8)
+	}
+}
+`,
+			fingerprint: "unsupported branch statement fallthrough",
+		},
+		{
 			name: "range_with_growth_and_possible_backing_write_refuses",
 			source: goPrintProgram + `
 func main() {

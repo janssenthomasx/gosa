@@ -46,6 +46,10 @@ Go 前端新线（2026-11-25 定）：`.go` → `.sla` →（sla 编译器）→
 `if 条件 { break }`，只退出当前 select，不会跳出外层循环。条件只在选中该臂后
 求值一次。带标签或更复杂的 select 退出形态仍明确拒绝。
 
+带表达式的 `switch` 按源码顺序检查有标签的 `case`，命中后不再求值其余
+`case`。即使 `default` 写在最前或中间，也只有在所有 `case` 都未命中时才
+进入。`fallthrough` 仍明确拒绝。
+
 SLA 降低通信臂后的槽位清理使用 `MEM_FORGET_U64`。普通作用域块（包括
 `for`/`range` 生成的外层块）中的非阻塞通信 `select` 显式导入已有的
 `sa_std/mem.sa`，弥补当前 Zig SLA 的宏依赖扫描不遍历该块；仅有 default

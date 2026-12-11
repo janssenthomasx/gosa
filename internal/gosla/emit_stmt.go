@@ -914,18 +914,11 @@ func (e *emitter) switchStmt(st *ast.SwitchStmt) error {
 	}
 	e.line("switch %s {", tag)
 	e.ind++
-	hasDefault := false
+	var fallback *ast.CaseClause
 	for _, cs := range st.Body.List {
 		cc := cs.(*ast.CaseClause)
 		if cc.List == nil {
-			hasDefault = true
-			e.line("default => {")
-			e.ind++
-			if err := e.caseBody(cc.Body); err != nil {
-				return err
-			}
-			e.ind--
-			e.line("},")
+			fallback = cc
 			continue
 		}
 		for _, cv := range cc.List {
@@ -942,8 +935,18 @@ func (e *emitter) switchStmt(st *ast.SwitchStmt) error {
 			e.line("},")
 		}
 	}
-	if !hasDefault {
+	// Go chooses default only after every labeled case misses, no
+	// matter where it was written. SLA tries its arms in output order.
+	if fallback == nil {
 		e.line("default => {},")
+	} else {
+		e.line("default => {")
+		e.ind++
+		if err := e.caseBody(fallback.Body); err != nil {
+			return err
+		}
+		e.ind--
+		e.line("},")
 	}
 	e.ind--
 	e.line("};")
