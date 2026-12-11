@@ -123,6 +123,37 @@ func (e *emitter) forwardScalarTuple(x ast.Expr) error {
 }
 
 func (e *emitter) stagedScalarTupleCall(call *ast.CallExpr, callee *ast.Ident, sig *types.Signature) (string, error) {
+	params := sig.Params()
+	if len(call.Args) == 1 && params.Len() == 2 && !sig.Variadic() && call.Ellipsis == token.NoPos {
+		inner, innerCallee, innerSig := e.localScalarTupleCall(call.Args[0])
+		if inner != nil {
+			results := innerSig.Results()
+			if results.Len() != params.Len() {
+				return "", e.refuse(inner.Pos(), "tuple forwarding in call arguments requires the same ordered int/bool types")
+			}
+			for i := 0; i < params.Len(); i++ {
+				got := parallelScalar(results.At(i).Type())
+				if got == "" || got != parallelScalar(params.At(i).Type()) {
+					return "", e.refuse(inner.Pos(), "tuple forwarding in call arguments requires the same ordered int/bool types")
+				}
+			}
+			value, err := e.stagedExplicitScalarTupleCall(inner, innerCallee, innerSig)
+			if err != nil {
+				return "", err
+			}
+			first, second := e.tmp(), e.tmp()
+			// Evaluate the inner call once, before invoking the outer callee.
+			// The native Copy tuple's elements already match its Go parameters.
+			e.line("let (%s, %s) = %s;", first, second, value)
+			return callee.Name + "(" + first + ", " + second + ")", nil
+		}
+	}
+	return e.stagedExplicitScalarTupleCall(call, callee, sig)
+}
+
+// Only one tuple argument group is expanded; the inner call retains the
+// explicit scalar operand path, including all its evaluation checks.
+func (e *emitter) stagedExplicitScalarTupleCall(call *ast.CallExpr, callee *ast.Ident, sig *types.Signature) (string, error) {
 	if len(call.Args) != sig.Params().Len() {
 		return "", e.refuse(call.Pos(), "tuple forwarding in call arguments not yet supported")
 	}

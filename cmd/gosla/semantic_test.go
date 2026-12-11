@@ -464,11 +464,11 @@ func main(){n,b:=forward(7);fmt.Println(n);fmt.Println(b)}
 			fingerprint: "multiple results not yet supported",
 		},
 		{
-			name: "refuse_tuple_forwarding_into_the_arguments_of_a_returned_call",
+			name: "refuse_more_than_one_tuple_argument_expansion_in_return",
 			source: goPrintProgram + `
 func pair() (int,bool) {return 7,true}
 func sink(n int,b bool) (int,bool) {return n+1,b}
-func forward() (int,bool) {return sink(pair())}
+func forward() (int,bool) {return sink(sink(pair()))}
 func main(){n,b:=forward();fmt.Println(n);fmt.Println(b)}
 `,
 			fingerprint: "tuple forwarding in call arguments not yet supported",
@@ -493,13 +493,50 @@ func main(){n,b:=forward();fmt.Println(n);fmt.Println(b)}
 			fingerprint: "nonconstant array len inside a tuple operand must be the whole scalar value",
 		},
 		{
-			name: "refuse_tuple_forward_into_arguments",
+			name: "refuse_dynamic_inner_call_in_tuple_argument_position",
 			source: goPrintProgram + `
-func pair() (int,bool) {return 7,true}
 func other(n int,b bool) (int,bool) {return n+1,b}
-func main(){n,b:=other(pair());fmt.Println(n);fmt.Println(b)}
+func main(){n,b:=other(func() (int,bool) {return 7,true}());fmt.Println(n);fmt.Println(b)}
 `,
 			fingerprint: "tuple forwarding in call arguments not yet supported",
+		},
+		{
+			name: "refuse_tuple_arguments_in_arbitrary_scalar_expression",
+			source: goPrintProgram + `
+func pair() (int,bool) {return 7,true}
+func other(n int,b bool) bool {return b&&n>0}
+func main(){fmt.Println(false&&other(pair()))}
+`,
+			fingerprint: "multi-result calls require a direct two-scalar assignment",
+		},
+		{
+			name: "refuse_tuple_arguments_to_variadic_tuple_callee",
+			source: goPrintProgram + `
+func pair() (int,int) {return 7,8}
+func other(v ...int) (int,bool) {return v[0]+v[1],true}
+func main(){n,b:=other(pair());fmt.Println(n);fmt.Println(b)}
+`,
+			fingerprint: "multiple results not yet supported",
+		},
+		{
+			name: "refuse_expanded_return_with_live_channel",
+			source: goPrintProgram + `
+func pair() (int,bool) {return 7,true}
+func sink(n int,b bool) (int,bool) {return n+1,b}
+func forward() (int,bool) {ch:=make(chan int,1);close(ch);return sink(pair())}
+func main(){n,b:=forward();fmt.Println(n);fmt.Println(b)}
+`,
+			fingerprint: "return with live goroutines/channels not yet supported",
+		},
+		{
+			name: "refuse_nested_effectful_array_len_in_expanded_arguments",
+			source: goPrintProgram + `
+func dims() [2]int {fmt.Println(7);return [2]int{1,2}}
+func pair(n int) (int,bool) {return n,true}
+func sink(n int,b bool) (int,bool) {return n+1,b}
+func main(){n,b:=sink(pair(len(dims())+1));fmt.Println(n);fmt.Println(b)}
+`,
+			fingerprint: "nonconstant array len inside a tuple operand must be the whole scalar value",
 		},
 		{
 			name: "refuse_function_value_dynamic_interop",
@@ -553,11 +590,11 @@ func main(){
 			fingerprint: "if with init statement not yet supported",
 		},
 		{
-			name: "refuse_tuple_argument_forwarding_in_init",
+			name: "refuse_more_than_one_tuple_argument_expansion_in_init",
 			source: goPrintProgram + `
 func pair() (int,bool) {return 7,true}
 func other(n int,b bool) (int,bool) {return n+1,b}
-func main(){ if n,b:=other(pair());b {fmt.Println(n)} }
+func main(){ if n,b:=other(other(pair()));b {fmt.Println(n)} }
 `,
 			fingerprint: "tuple forwarding in call arguments not yet supported",
 		},
