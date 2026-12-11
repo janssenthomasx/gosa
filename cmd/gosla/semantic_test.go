@@ -700,6 +700,43 @@ func main() { fmt.Println(value()) }
 			fingerprint: "nonconstant array len in a named int result must be the whole value",
 		},
 		{
+			name: "unnamed_int_return_does_not_stage_array_len_division",
+			source: goPrintProgram + `
+func dims() [2]int {fmt.Println(7);return [2]int{3,4}}
+func value() int {return len(dims())/2}
+func main(){fmt.Println(value())}
+`,
+			fingerprint: "nonconstant array len in an unnamed int return requires supported ordered int arithmetic",
+		},
+		{
+			name: "unnamed_int_return_remains_fail_closed_for_lazy_call_argument",
+			source: goPrintProgram + `
+func dims() [2]int {fmt.Println(7);return [2]int{3,4}}
+func choose(b bool) int {fmt.Println(b);return 9}
+func value(take bool) int {return choose(take&&len(dims())==2)}
+func main(){fmt.Println(value(false));fmt.Println(value(true))}
+`,
+			fingerprint: "nonconstant array len in an unnamed int return requires supported ordered int arithmetic",
+		},
+		{
+			name: "unnamed_int_ordered_return_does_not_skip_live_channel_guard",
+			source: goPrintProgram + `
+func dims() [2]int {fmt.Println(7);return [2]int{3,4}}
+func value() int {ch:=make(chan int,1);close(ch);return len(dims())+1}
+func main(){fmt.Println(value())}
+`,
+			fingerprint: "return with live goroutines/channels not yet supported",
+		},
+		{
+			name: "unnamed_int64_is_not_an_unnamed_go_int",
+			source: goPrintProgram + `
+func dims() [2]int {fmt.Println(7);return [2]int{3,4}}
+func value() int64 {return int64(len(dims())+1)}
+func main(){fmt.Println(value())}
+`,
+			fingerprint: "unsupported result type",
+		},
+		{
 			name: "named_result_assignment_does_not_use_return_only_staging",
 			source: goPrintProgram + `
 func dims() [2]int { fmt.Println(7); return [2]int{3,4} }

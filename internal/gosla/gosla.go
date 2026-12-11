@@ -23,25 +23,26 @@ type Refusal struct {
 func (r *Refusal) Error() string { return fmt.Sprintf("%s: gosla: %s", r.Pos, r.Msg) }
 
 type emitter struct {
-	fset         *token.FileSet
-	info         *types.Info
-	sb           strings.Builder
-	ind          int
-	useVec       bool
-	useMap       bool
-	useChan      bool
-	useStr       bool            // Str surface used: emit sla_std/str.sla imports
-	strVars      map[string]bool // locals currently holding Str values (vs native String)
-	strTargets   map[string]bool // locals that must hold Str from their first binding (pre-scan)
-	loopContinue []string        // one entry per loop; range loops carry an increment
-	tmpSeq       int
-	sourceNames  map[string]bool // reserve source identifiers when naming temporaries
-	funcDecls    map[*types.Func]*ast.FuncDecl
-	scopes       []goScope // goroutine/channel lifetime scopes (emit_chan.go)
-	fnBase       int       // scopes index where the current function starts
-	fnRetStr     bool      // current function's single result is string-typed (declared Str)
-	fnIsMain     bool      // bare Go returns use the i32 entry point ABI
-	fnMainFlow   bool      // fallthrough can be pruned in this structured main
+	fset            *token.FileSet
+	info            *types.Info
+	sb              strings.Builder
+	ind             int
+	useVec          bool
+	useMap          bool
+	useChan         bool
+	useStr          bool            // Str surface used: emit sla_std/str.sla imports
+	strVars         map[string]bool // locals currently holding Str values (vs native String)
+	strTargets      map[string]bool // locals that must hold Str from their first binding (pre-scan)
+	loopContinue    []string        // one entry per loop; range loops carry an increment
+	tmpSeq          int
+	sourceNames     map[string]bool // reserve source identifiers when naming temporaries
+	funcDecls       map[*types.Func]*ast.FuncDecl
+	scopes          []goScope // goroutine/channel lifetime scopes (emit_chan.go)
+	fnBase          int       // scopes index where the current function starts
+	fnRetStr        bool      // current function's single result is string-typed (declared Str)
+	fnRetUnnamedInt bool      // current function's single result is exactly unnamed Go int
+	fnIsMain        bool      // bare Go returns use the i32 entry point ABI
+	fnMainFlow      bool      // fallthrough can be pruned in this structured main
 
 	fnNamedResult namedScalarResult // current named int/bool result, if any
 	fnTupleResult [2]string         // native types of an admitted two-value result
@@ -484,11 +485,13 @@ func (e *emitter) funcDecl(fn *ast.FuncDecl) error {
 	}
 	// I2 (G4): a string result is declared Str, so return expressions
 	// are converted via strExpr in the ReturnStmt case below.
-	prevRetStr, prevNamedResult := e.fnRetStr, e.fnNamedResult
+	prevRetStr, prevRetUnnamedInt, prevNamedResult := e.fnRetStr, e.fnRetUnnamedInt, e.fnNamedResult
 	prevIsMain, prevMainFlow := e.fnIsMain, e.fnMainFlow
 	prevTupleResult := e.fnTupleResult
 	e.fnTupleResult = tuple
 	e.fnRetStr = results == 1 && e.isString(e.info.TypeOf(fn.Type.Results.List[0].Type))
+	e.fnRetUnnamedInt = results == 1 && len(fn.Type.Results.List[0].Names) == 0 &&
+		types.Unalias(e.info.TypeOf(fn.Type.Results.List[0].Type)) == types.Typ[types.Int]
 	named := e.namedResult(fn)
 	e.fnNamedResult = named
 	e.fnIsMain = isMain
@@ -509,7 +512,7 @@ func (e *emitter) funcDecl(fn *ast.FuncDecl) error {
 	if isMain && !e.mainStops(fn.Body) {
 		e.line("return 0;")
 	}
-	e.fnRetStr, e.fnNamedResult = prevRetStr, prevNamedResult
+	e.fnRetStr, e.fnRetUnnamedInt, e.fnNamedResult = prevRetStr, prevRetUnnamedInt, prevNamedResult
 	e.fnIsMain, e.fnMainFlow = prevIsMain, prevMainFlow
 	e.fnTupleResult = prevTupleResult
 	e.ind--

@@ -13,62 +13,62 @@ const orderedNamedIntReturnMessage = "nonconstant array len in a named int resul
 func (e *emitter) namedReturnValue(x ast.Expr) (string, error) {
 	if e.fnNamedResult.annotation == "i64" && e.info.Types[x].Value == nil && e.nonconstantArrayLenOperand(x) == nil {
 		if call := e.firstNonconstantArrayLen(x); call != nil {
-			return e.stageOrderedNamedInt(x, call.Pos())
+			return e.stageOrderedIntReturn(x, call.Pos(), orderedNamedIntReturnMessage)
 		}
 	}
 	return e.namedResultValue(x)
 }
 
-func (e *emitter) stageOrderedNamedInt(x ast.Expr, lenPos token.Pos) (string, error) {
+func (e *emitter) stageOrderedIntReturn(x ast.Expr, lenPos token.Pos, message string) (string, error) {
 	if parallelScalar(e.info.TypeOf(x)) != "i64" {
-		return "", e.refuse(lenPos, "%s", orderedNamedIntReturnMessage)
+		return "", e.refuse(lenPos, "%s", message)
 	}
 	var value string
 	var err error
 	switch operand := e.nonconstantArrayLenOperand(x); {
 	case e.info.Types[x].Value != nil:
-		value, err = e.signedScalarValue(x, orderedNamedIntReturnMessage)
+		value, err = e.signedScalarValue(x, message)
 	case operand != nil:
-		if !e.namedReturnStaticCall(operand) {
-			return "", e.refuse(lenPos, "%s", orderedNamedIntReturnMessage)
+		if !e.orderedIntReturnStaticCall(operand) {
+			return "", e.refuse(lenPos, "%s", message)
 		}
-		value, err = e.signedScalarValue(x, orderedNamedIntReturnMessage)
+		value, err = e.signedScalarValue(x, message)
 	default:
 		switch ex := ast.Unparen(x).(type) {
 		case *ast.Ident:
 			if _, ok := e.info.Uses[ex].(*types.Var); !ok {
-				return "", e.refuse(lenPos, "%s", orderedNamedIntReturnMessage)
+				return "", e.refuse(lenPos, "%s", message)
 			}
 			value, err = e.exprWithSignedInt(x)
 		case *ast.CallExpr:
-			if !e.namedReturnStaticCall(x) {
-				return "", e.refuse(lenPos, "%s", orderedNamedIntReturnMessage)
+			if !e.orderedIntReturnStaticCall(x) {
+				return "", e.refuse(lenPos, "%s", message)
 			}
 			value, err = e.exprWithSignedInt(x)
 		case *ast.UnaryExpr:
 			if ex.Op != token.SUB {
-				return "", e.refuse(lenPos, "%s", orderedNamedIntReturnMessage)
+				return "", e.refuse(lenPos, "%s", message)
 			}
-			operand, err := e.stageOrderedNamedInt(ex.X, lenPos)
+			operand, err := e.stageOrderedIntReturn(ex.X, lenPos, message)
 			if err != nil {
 				return "", err
 			}
 			value = "(-" + operand + ")"
 		case *ast.BinaryExpr:
 			if ex.Op != token.ADD && ex.Op != token.SUB && ex.Op != token.MUL {
-				return "", e.refuse(lenPos, "%s", orderedNamedIntReturnMessage)
+				return "", e.refuse(lenPos, "%s", message)
 			}
-			left, err := e.stageOrderedNamedInt(ex.X, lenPos)
+			left, err := e.stageOrderedIntReturn(ex.X, lenPos, message)
 			if err != nil {
 				return "", err
 			}
-			right, err := e.stageOrderedNamedInt(ex.Y, lenPos)
+			right, err := e.stageOrderedIntReturn(ex.Y, lenPos, message)
 			if err != nil {
 				return "", err
 			}
 			value = "(" + left + " " + ex.Op.String() + " " + right + ")"
 		default:
-			return "", e.refuse(lenPos, "%s", orderedNamedIntReturnMessage)
+			return "", e.refuse(lenPos, "%s", message)
 		}
 	}
 	if err != nil {
@@ -84,7 +84,7 @@ func (e *emitter) stageOrderedNamedInt(x ast.Expr, lenPos token.Pos) (string, er
 // Calls at these leaves are fixed local functions. Only plain constant
 // scalar arguments are admitted so this path cannot reorder effects in an
 // argument list or move an owner/borrow across staged operands.
-func (e *emitter) namedReturnStaticCall(x ast.Expr) bool {
+func (e *emitter) orderedIntReturnStaticCall(x ast.Expr) bool {
 	call := asCall(ast.Unparen(x))
 	if call == nil {
 		return false
