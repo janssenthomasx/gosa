@@ -691,10 +691,48 @@ func main(){n,b:=pair(3);fmt.Println(n);fmt.Println(b)}`,
 			fingerprint: "return with live goroutines/channels not yet supported",
 		},
 		{
-			name: "named_int_return_does_not_drop_nested_effectful_array_length",
+			name: "named_int_return_does_not_extend_ordered_len_to_division",
 			source: goPrintProgram + `
 func dims() [2]int { fmt.Println(7); return [2]int{3,4} }
-func value() (out int) { return len(dims())+1 }
+func value() (out int) { return len(dims())/2 }
+func main() { fmt.Println(value()) }
+`,
+			fingerprint: "nonconstant array len in a named int result must be the whole value",
+		},
+		{
+			name: "named_result_assignment_does_not_use_return_only_staging",
+			source: goPrintProgram + `
+func dims() [2]int { fmt.Println(7); return [2]int{3,4} }
+func value() (out int) { out = len(dims())+1; return }
+func main() { fmt.Println(value()) }
+`,
+			fingerprint: "nonconstant array len in a named int result must be the whole value",
+		},
+		{
+			name: "named_int_return_does_not_hoist_lazy_call_argument",
+			source: goPrintProgram + `
+func dims() [2]int { fmt.Println(7); return [2]int{3,4} }
+func choose(b bool) int { fmt.Println(b);return 9 }
+func value() (out int) { return choose(false&&len(dims())==2) }
+func main() { fmt.Println(value()) }
+`,
+			fingerprint: "nonconstant array len in a named int result must be the whole value",
+		},
+		{
+			name: "named_int_return_does_not_reorder_nested_effectful_call_argument",
+			source: goPrintProgram + `
+func stamp() int { fmt.Println(7); return 2 }
+func dims(n int) [2]int { fmt.Println(n); return [2]int{3,4} }
+func value() (out int) { return len(dims(stamp()))+1 }
+func main() { fmt.Println(value()) }
+`,
+			fingerprint: "nonconstant array len in a named int result must be the whole value",
+		},
+		{
+			name: "named_int_return_does_not_stage_owned_array_producer_argument",
+			source: goPrintProgram + `
+func dims(s string) [2]int { fmt.Println(s); return [2]int{3,4} }
+func value() (out int) { return len(dims("pear"))+1 }
 func main() { fmt.Println(value()) }
 `,
 			fingerprint: "nonconstant array len in a named int result must be the whole value",

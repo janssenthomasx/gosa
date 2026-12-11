@@ -194,7 +194,7 @@ func (e *emitter) stmt(s ast.Stmt) error {
 		var v string
 		var err error
 		if e.fnNamedResult.ident != nil {
-			v, err = e.namedResultValue(st.Results[0])
+			v, err = e.namedReturnValue(st.Results[0])
 		} else if e.fnRetStr && e.isString(e.info.TypeOf(st.Results[0])) {
 			v, err = e.strExpr(st.Results[0])
 		} else {
