@@ -28,11 +28,7 @@ func (e *emitter) prepareBareScalarShadows(file *ast.File, names map[types.Objec
 				continue
 			}
 			for _, sub := range block.List {
-				as, ok := sub.(*ast.AssignStmt)
-				if !ok || as.Tok != token.DEFINE || len(as.Lhs) != 1 || len(as.Rhs) != 1 {
-					continue
-				}
-				id, _ := as.Lhs[0].(*ast.Ident)
+				id := bareScalarDeclIdent(sub)
 				if id == nil || id.Name == "_" {
 					continue
 				}
@@ -44,6 +40,28 @@ func (e *emitter) prepareBareScalarShadows(file *ast.File, names map[types.Objec
 		}
 		return true
 	})
+}
+
+// Match a single short declaration or an explicit, ungrouped typed var.
+// The caller uses the checked object to restrict these to int/bool.
+func bareScalarDeclIdent(stmt ast.Stmt) *ast.Ident {
+	switch st := stmt.(type) {
+	case *ast.AssignStmt:
+		if st.Tok == token.DEFINE && len(st.Lhs) == 1 && len(st.Rhs) == 1 {
+			id, _ := st.Lhs[0].(*ast.Ident)
+			return id
+		}
+	case *ast.DeclStmt:
+		decl, ok := st.Decl.(*ast.GenDecl)
+		if !ok || decl.Tok != token.VAR || decl.Lparen.IsValid() || len(decl.Specs) != 1 {
+			return nil
+		}
+		spec, ok := decl.Specs[0].(*ast.ValueSpec)
+		if ok && spec.Type != nil && len(spec.Names) == 1 && len(spec.Values) <= 1 {
+			return spec.Names[0]
+		}
+	}
+	return nil
 }
 
 func unrenamedScalarAncestor(v *types.Var, names map[types.Object]string) bool {
