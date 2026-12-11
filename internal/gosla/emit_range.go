@@ -120,10 +120,35 @@ func (e *emitter) freshRangeSlice(x ast.Expr) bool {
 		return true
 	case *ast.CallExpr:
 		if e.rangeBuiltin(val, "make") {
-			// The existing make lowering repeats its bound in the
-			// fill loop; here that is safe for an already checked
-			// constant length, not for a computed length.
-			return len(val.Args) == 2 && e.info.Types[val.Args[1]].Value != nil
+			if len(val.Args) != 2 {
+				return false
+			}
+			bound := val.Args[1]
+			if e.info.Types[bound].Value != nil {
+				return true
+			}
+			// A slice's builtin len cannot be negative, and needs the
+			// operand's runtime value. SLA may fold an array len even
+			// when Go still has to evaluate its operand.
+			length := asCall(ast.Unparen(bound))
+			if !e.rangeBuiltin(length, "len") || len(length.Args) != 1 {
+				return false
+			}
+			sourceType := e.info.TypeOf(length.Args[0])
+			resultType := e.info.TypeOf(val)
+			if sourceType == nil || resultType == nil {
+				return false
+			}
+			_, sourceIsSlice := sourceType.Underlying().(*types.Slice)
+			result, resultIsSlice := resultType.Underlying().(*types.Slice)
+			if !sourceIsSlice || !resultIsSlice || rangeScalar(result.Elem()) == "" {
+				return false
+			}
+			// Reuse the already admitted freshness check instead of
+			// moving a potentially aliased Vec through an arbitrary call.
+			source := ast.Unparen(length.Args[0])
+			_, named := source.(*ast.Ident)
+			return named || e.freshRangeSlice(source)
 		}
 		id, ok := val.Fun.(*ast.Ident)
 		if !ok {

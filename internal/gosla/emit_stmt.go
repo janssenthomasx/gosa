@@ -61,6 +61,23 @@ func (e *emitter) emitMakeSlice(name string, c *ast.CallExpr, define bool) error
 	if !ok {
 		return e.refuse(c.Pos(), "make: unsupported slice type")
 	}
+	var n string
+	if len(c.Args) == 2 {
+		length := c.Args[1]
+		var err error
+		n, err = e.expr(length)
+		if err != nil {
+			return err
+		}
+		// Evaluate the length before binding the new Vec (it can read
+		// the old destination), and never repeat a computation in the
+		// zero-fill loop. A constant or plain scalar name is stable.
+		if _, named := ast.Unparen(length).(*ast.Ident); !named && e.info.Types[length].Value == nil {
+			bound := e.tmp()
+			e.line("let %s = %s;", bound, n)
+			n = bound
+		}
+	}
 	// A []string Vec is annotated Vec<Str> at declaration (see
 	// bindVec): the annotation pins the element type before any push
 	// or indexed use, so the codegen can resolve indexed field access
@@ -90,10 +107,6 @@ func (e *emitter) emitMakeSlice(name string, c *ast.CallExpr, define bool) error
 		if e.isString(st.Elem()) {
 			e.useStr = true
 			zv = `Str { ptr: STR_PTR("") as u64, len: STR_LEN("") }`
-		}
-		n, err := e.expr(c.Args[1])
-		if err != nil {
-			return err
 		}
 		ctr := e.tmp()
 		e.line("let %s = 0;", ctr)

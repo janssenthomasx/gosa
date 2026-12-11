@@ -273,6 +273,48 @@ func main() { xs := []int{1, 2}; for _, v := range alias(xs) { fmt.Println(v) } 
 			fingerprint: "bind this computed slice before ranging; its backing cannot be captured here",
 		},
 		{
+			name: "direct_make_range_does_not_admit_unknown_sign",
+			source: `package main
+func bound(n int) int { return n }
+func main() { for range make([]int, bound(2)) {} }
+`,
+			fingerprint: "bind this computed slice before ranging; its backing cannot be captured here",
+		},
+		{
+			name: "direct_make_range_does_not_hide_array_len_effects",
+			source: goPrintProgram + `
+func dimensions() [2]int { fmt.Println(7); return [2]int{1, 2} }
+func main() { for range make([]int, len(dimensions())) {} }
+`,
+			fingerprint: "bind this computed slice before ranging; its backing cannot be captured here",
+		},
+		{
+			name: "direct_make_range_keeps_aliased_len_operand_refused",
+			source: goPrintProgram + `
+func alias(xs []int) []int { return xs }
+func main() {
+	xs := []int{1, 2}
+	for range make([]int, len(alias(xs))) {}
+	fmt.Println(len(xs))
+}
+`,
+			fingerprint: "bind this computed slice before ranging; its backing cannot be captured here",
+		},
+		{
+			name: "computed_go_string_does_not_expand_capture_profile",
+			source: goPrintProgram + `
+func label() string { fmt.Println(6); return "immutable" }
+func worker(text string, done chan bool) { fmt.Println(text); done <- true }
+func main() {
+	done := make(chan bool)
+	go worker(label(), done)
+	ok := <-done
+	fmt.Println(ok)
+}
+`,
+			fingerprint: "computed go arguments currently require int or bool; bind the argument explicitly",
+		},
+		{
 			name: "channel_range_non_scalar_payload_is_not_admitted",
 			source: `package main
 func main() { ch := make(chan string); close(ch); for range ch {} }

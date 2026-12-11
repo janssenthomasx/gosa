@@ -4,11 +4,12 @@
 
 fn main() -> i32 {
     let n = 20;
+    let __t1 = (n + 1);
     let comp = Vec::new();
-    let __t1 = 0;
-    while __t1 < (n + 1) {
+    let __t2 = 0;
+    while __t2 < __t1 {
         comp.push(false);
-        __t1 = __t1 + 1;
+        __t2 = __t2 + 1;
     }
     {
         let i = 2;
