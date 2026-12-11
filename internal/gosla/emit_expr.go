@@ -161,6 +161,9 @@ func (e *emitter) exprText(x ast.Expr) (string, error) {
 	case *ast.SliceExpr:
 		return e.sliceExpr(ex)
 	case *ast.SelectorExpr:
+		if member := e.info.Selections[ex]; member != nil && member.Kind() != types.FieldVal {
+			return "", e.refuse(ex.Pos(), "method values and expressions not yet supported; use a direct call")
+		}
 		xv, err := e.expr(ex.X)
 		if err != nil {
 			return "", err
@@ -337,6 +340,11 @@ func (e *emitter) compositeLit(ex *ast.CompositeLit) (string, error) {
 }
 
 func (e *emitter) call(c *ast.CallExpr) (string, error) {
+	if sel, ok := ast.Unparen(c.Fun).(*ast.SelectorExpr); ok {
+		if member := e.info.Selections[sel]; member != nil && member.Kind() != types.FieldVal {
+			return e.callValueMethod(c, sel)
+		}
+	}
 	if sel, ok := c.Fun.(*ast.SelectorExpr); ok {
 		if pkg, ok := sel.X.(*ast.Ident); ok && pkg.Name == "fmt" && sel.Sel.Name == "Println" {
 			if len(c.Args) != 1 {

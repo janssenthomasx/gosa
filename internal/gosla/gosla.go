@@ -57,6 +57,9 @@ type emitter struct {
 	mapCommaOKSites    map[*ast.AssignStmt]mapLookupSite  // proved local map lookup statements
 	mapLiteralSites    map[*ast.AssignStmt]mapLiteralSite // proved resident map literals
 	typedEmptyMapMakes map[*ast.CallExpr]bool             // local empty maps with only single-value index reads
+
+	valueMethods         map[*types.Func]*valueMethod
+	valueMethodReceivers map[*types.Var]bool
 }
 
 func (e *emitter) refuse(pos token.Pos, format string, args ...any) *Refusal {
@@ -120,6 +123,7 @@ func Transpile(path string) (string, error) {
 	if err := e.refuseInterfaces(); err != nil {
 		return "", err
 	}
+	e.prepareValueMethods(file)
 	e.prepareLocalMaps(file)
 	e.prepareScalarLocals(file)
 	for _, decl := range file.Decls {
@@ -433,7 +437,7 @@ func (e *emitter) genDecl(d *ast.GenDecl) error {
 
 func (e *emitter) funcDecl(fn *ast.FuncDecl) error {
 	if fn.Recv != nil {
-		return e.refuse(fn.Pos(), "methods not yet supported")
+		return e.emitValueMethod(fn)
 	}
 	name := fn.Name.Name
 	// Str bookkeeping is per-function: fresh maps each time, so a Str local

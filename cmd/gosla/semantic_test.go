@@ -1147,6 +1147,99 @@ func main() {
 			fingerprint: "composite literal of *types.Map not yet supported",
 		},
 		{
+			name: "value_method_does_not_enable_pointer_receivers",
+			source: goPrintProgram + `
+type Score struct { Count int }
+func (value *Score) total() int { return value.Count }
+func main(){v:=Score{Count:7};fmt.Println(v.total())}
+`,
+			fingerprint: "methods not yet supported except read-only value methods",
+		},
+		{
+			name: "value_method_does_not_take_ownership_through_a_pointer",
+			source: goPrintProgram + `
+type Score struct { Count int }
+func (value Score) total() int { return value.Count }
+func main(){v:=Score{Count:7};fmt.Println((&v).total())}
+`,
+			fingerprint: "value method calls require a direct nonescaping local record",
+		},
+		{
+			name: "value_method_does_not_admit_record_copies_or_parameters",
+			source: goPrintProgram + `
+type Score struct { Count int }
+func (value Score) total() int { return value.Count }
+func main(){v:=Score{Count:7}; w:=v;fmt.Println(w.total());fmt.Println(v.Count)}
+`,
+			fingerprint: "value method calls require a direct nonescaping local record",
+		},
+		{
+			name: "value_method_keeps_mutable_receiver_bodies_outside_profile",
+			source: goPrintProgram + `
+type Score struct { Count int }
+func (value Score) bump() int { value.Count++;return value.Count }
+func main(){v:=Score{Count:7};fmt.Println(v.bump());fmt.Println(v.Count)}
+`,
+			fingerprint: "methods not yet supported except read-only value methods",
+		},
+		{
+			name: "value_method_does_not_pass_owning_fields",
+			source: goPrintProgram + `
+type Score struct { Count int; Label string }
+func (value Score) total() int { return value.Count }
+func main(){v:=Score{Count:7,Label:"score"};fmt.Println(v.total())}
+`,
+			fingerprint: "methods not yet supported except read-only value methods",
+		},
+		{
+			name: "value_method_is_not_a_method_value",
+			source: goPrintProgram + `
+type Score struct { Count int }
+func (value Score) total() int { return value.Count }
+func main(){v:=Score{Count:7};f:=v.total;fmt.Println(f())}
+`,
+			fingerprint: "method values and expressions not yet supported",
+		},
+		{
+			name: "value_method_is_not_a_method_expression",
+			source: goPrintProgram + `
+type Score struct { Count int }
+func (value Score) total() int { return value.Count }
+func main(){v:=Score{Count:7};fmt.Println(Score.total(v))}
+`,
+			fingerprint: "value method calls require a direct nonescaping local record",
+		},
+		{
+			name: "value_method_does_not_repeat_a_computed_receiver",
+			source: goPrintProgram + `
+type Score struct { Count int }
+func (value Score) total() int { return value.Count }
+func fresh() Score {fmt.Println(88);return Score{Count:7}}
+func main(){fmt.Println(fresh().total())}
+`,
+			fingerprint: "value method calls require a direct nonescaping local record",
+		},
+		{
+			name: "value_method_does_not_hoist_argument_effects",
+			source: goPrintProgram + `
+type Score struct { Count int }
+func (value Score) total(n int) int { return value.Count+n }
+func mark() int { fmt.Println(88);return 2 }
+func main(){v:=Score{Count:7};fmt.Println(v.total(mark()))}
+`,
+			fingerprint: "value method arguments currently require side-effect-free int/bool expressions",
+		},
+		{
+			name: "value_method_does_not_admit_promoted_dispatch",
+			source: goPrintProgram + `
+type Score struct { Count int }
+type Wrapper struct { Score }
+func (value Score) total() int { return value.Count }
+func main(){v:=Wrapper{Score:Score{Count:7}};fmt.Println(v.total())}
+`,
+			fingerprint: "value method calls require a direct nonescaping local record",
+		},
+		{
 			name: "parallel_assignment_does_not_hoist_array_len_within_rhs",
 			source: goPrintProgram + `
 func dims() [2]int { fmt.Println(8); return [2]int{1,2} }
