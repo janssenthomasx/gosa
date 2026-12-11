@@ -972,16 +972,7 @@ func (e *emitter) switchCaseExpr(x ast.Expr, tagless bool) (string, error) {
 	if tagless {
 		// Unlike a whole tag, a case operand may not be evaluated at
 		// all. Do not hoist it or let SLA fold away its side effects.
-		var unsupported *ast.CallExpr
-		ast.Inspect(x, func(n ast.Node) bool {
-			if call, ok := n.(*ast.CallExpr); ok && unsupported == nil {
-				if operand, _ := e.nonconstantArrayLen(call); operand != nil {
-					unsupported = call
-				}
-			}
-			return unsupported == nil
-		})
-		if unsupported != nil {
+		if unsupported := e.firstNonconstantArrayLen(x); unsupported != nil {
 			return "", e.refuse(unsupported.Pos(), "nonconstant array len in tagless switch case not yet supported")
 		}
 	}

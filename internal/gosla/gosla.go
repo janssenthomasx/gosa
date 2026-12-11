@@ -43,6 +43,8 @@ type emitter struct {
 
 	needScopedChanMem bool // explicit slot-cleanup dependency under a bare block
 	bareBlockDepth    int  // SLA's macro-import inference does not walk bare blocks
+
+	signedRangeBound bool // Go int operands in the current integer range bound
 }
 
 func (e *emitter) refuse(pos token.Pos, format string, args ...any) *Refusal {

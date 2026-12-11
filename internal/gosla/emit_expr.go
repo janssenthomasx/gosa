@@ -10,6 +10,18 @@ import (
 )
 
 func (e *emitter) expr(x ast.Expr) (string, error) {
+	v, err := e.exprText(x)
+	if err == nil && e.signedRangeBound && types.Unalias(e.info.TypeOf(x)) == types.Typ[types.Int] {
+		// In this bound, use Go's signed int at every operand, not
+		// only at the destination. SLA len and locals inferred from
+		// len can be unsigned; casting their arithmetic result is too
+		// late for division of a negative intermediate, for example.
+		return "((" + v + ") as i64)", nil
+	}
+	return v, err
+}
+
+func (e *emitter) exprText(x ast.Expr) (string, error) {
 	switch ex := x.(type) {
 	case *ast.BasicLit:
 		switch ex.Kind {

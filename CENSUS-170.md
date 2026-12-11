@@ -147,6 +147,7 @@
 | for 条件式（while 形） | 支持 | | 06_while |
 | for {} 无限循环 | 部分 | 条件缺省为 `true` 已实现，但无限形无端到端 demo（06_while 只跑条件形）；按“支持”定义（须 demo 真跑过）改记部分，待补 demo 后转正 | 06_while（条件形；无限形待补 demo） |
 | range over slice（key/value/_/break/continue） | 支持 | 计数器循环 + `continue` 时补增量 | 14_range |
+| range over int（Go 1.22+） | 原生差分验证 | 支持有符号 `int`、对应整数常量和普通单变量；上界入口只求值一次，循环变量不控制隐藏计数器；其他整数类型及复杂赋值目标明确拒绝 | `TestIntegerRangeOracle` |
 | range over map | 缺口-前端 | 未按 go/types 守卫：当前会漏过去编出按整数键 0..len-1 迭代的错误代码（键不连续即错）；须在 gosla 层拒收（集成前置阻塞项，见 §11） | 待补 demo（拒收；先加守卫再补） |
 | range over string/chan | 缺口-前端 | string：下标位已拒收（响亮）；chan：`len(ch)` + `ch[i]` 未守卫，漏到 SLA 层报错；须在 gosla 层拒收 | 待补 demo（拒收） |
 | switch（tag、多 case、default、case 内 break/continue） | 支持 | 无 default 时补空 default；case 内 break 截断后续语句（Go 语义） | 07_switch |

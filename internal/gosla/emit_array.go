@@ -47,6 +47,19 @@ func (e *emitter) nonconstantArrayLenOperand(x ast.Expr) ast.Expr {
 	return operand
 }
 
+func (e *emitter) firstNonconstantArrayLen(x ast.Expr) *ast.CallExpr {
+	var found *ast.CallExpr
+	ast.Inspect(x, func(n ast.Node) bool {
+		if call, ok := n.(*ast.CallExpr); ok && found == nil {
+			if operand, _ := e.nonconstantArrayLen(call); operand != nil {
+				found = call
+			}
+		}
+		return found == nil
+	})
+	return found
+}
+
 // bindArrayLen is used only where the whole expression is already
 // evaluated at a binding point. SLA can fold an array len without
 // evaluating the operand, including when Go requires that evaluation.

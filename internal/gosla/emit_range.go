@@ -19,6 +19,9 @@ func (e *emitter) rangeStmt(st *ast.RangeStmt) error {
 	if ch, ok := typ.Underlying().(*types.Chan); ok {
 		return e.rangeChan(st, ch)
 	}
+	if b, ok := typ.Underlying().(*types.Basic); ok && b.Info()&types.IsInteger != 0 {
+		return e.rangeInteger(st, typ)
+	}
 	val, plainValue := st.Value.(*ast.Ident)
 	wantValue := st.Value != nil && (!plainValue || val.Name != "_")
 	e.openBareBlock()

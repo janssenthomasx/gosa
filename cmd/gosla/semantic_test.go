@@ -345,6 +345,29 @@ func main() {
 			fingerprint: "switch with init statement not yet supported",
 		},
 		{
+			name:        "integer_range_typed_bound_does_not_silently_widen",
+			source:      "package main\nfunc main() { var n int32 = 2; for range n {} }\n",
+			fingerprint: "integer range bound currently requires int",
+		},
+		{
+			name:        "integer_range_assignment_destination_must_be_native_int",
+			source:      "package main\nfunc main() { var i uint8; for i = range 2 {}; _ = i }\n",
+			fingerprint: "integer range iteration variable currently requires int",
+		},
+		{
+			name:        "integer_range_does_not_approximate_field_lvalue",
+			source:      "package main\ntype Box struct { Value int }\nfunc main() { b := Box{Value: 9}; for b.Value = range 2 {}; _ = b }\n",
+			fingerprint: "integer range assignment target must be a plain int name",
+		},
+		{
+			name: "integer_range_nested_effectful_array_len_refuses_instead_of_hoisting",
+			source: goPrintProgram + `
+func dims() [2]int { fmt.Println(7); return [2]int{3,4} }
+func main() { for i := range len(dims())+1 { fmt.Println(i) } }
+`,
+			fingerprint: "nonconstant array len in an integer range must be the entire bound and use int or bool elements",
+		},
+		{
 			name: "range_with_growth_and_possible_backing_write_refuses",
 			source: goPrintProgram + `
 func main() {
