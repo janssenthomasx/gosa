@@ -163,6 +163,11 @@ func (e *emitter) sendStmt(st *ast.SendStmt) error {
 		return err
 	}
 	e.line("%s.send(%s);", ch, v)
+	if e.bareBlockDepth > 0 {
+		// Like receive, send retires a slot via the standard memory macro.
+		// SLA's inferred import can miss this below a bare block.
+		e.needScopedChanMem = true
+	}
 	return nil
 }
 

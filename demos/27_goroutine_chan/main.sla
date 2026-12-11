@@ -3,6 +3,7 @@
 @import "sa_std/task.sai"
 @import "sa_std/thread.sa"
 @import "sa_std/core/result.sa"
+@import "sa_std/mem.sa"
 
 fn producer(out: Chan<i64>, done: Chan<bool>) -> void {
     let i = 1;
