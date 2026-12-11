@@ -41,6 +41,15 @@ func (e *emitter) prepareBareScalarShadows(file *ast.File, names map[types.Objec
 					reserve(id)
 					continue
 				}
+				// Only this scalar hygiene pass admits a single inferred
+				// var. The separate String pass retains its own shape.
+				if spec := singleLocalVarSpec(sub); spec != nil && spec.Type == nil && len(spec.Values) == 1 {
+					id := spec.Names[0]
+					if v, ok := e.info.Defs[id].(*types.Var); ok && scalarOuterBindingsOnly(v) {
+						reserve(id)
+					}
+					continue
+				}
 				for _, id := range e.bareCommaOKScalarDecls(sub) {
 					reserve(id)
 				}
@@ -53,21 +62,28 @@ func (e *emitter) prepareBareScalarShadows(file *ast.File, names map[types.Objec
 // Match a single short declaration or an explicit, ungrouped typed var.
 // The caller uses the checked object to restrict the admitted types.
 func bareScalarDeclIdent(stmt ast.Stmt) *ast.Ident {
-	switch st := stmt.(type) {
-	case *ast.AssignStmt:
-		if st.Tok == token.DEFINE && len(st.Lhs) == 1 && len(st.Rhs) == 1 {
-			id, _ := st.Lhs[0].(*ast.Ident)
-			return id
-		}
-	case *ast.DeclStmt:
-		decl, ok := st.Decl.(*ast.GenDecl)
-		if !ok || decl.Tok != token.VAR || decl.Lparen.IsValid() || len(decl.Specs) != 1 {
-			return nil
-		}
-		spec, ok := decl.Specs[0].(*ast.ValueSpec)
-		if ok && spec.Type != nil && len(spec.Names) == 1 && len(spec.Values) <= 1 {
-			return spec.Names[0]
-		}
+	if st, ok := stmt.(*ast.AssignStmt); ok && st.Tok == token.DEFINE && len(st.Lhs) == 1 && len(st.Rhs) == 1 {
+		id, _ := st.Lhs[0].(*ast.Ident)
+		return id
+	}
+	if spec := singleLocalVarSpec(stmt); spec != nil && spec.Type != nil {
+		return spec.Names[0]
+	}
+	return nil
+}
+
+func singleLocalVarSpec(stmt ast.Stmt) *ast.ValueSpec {
+	st, ok := stmt.(*ast.DeclStmt)
+	if !ok {
+		return nil
+	}
+	decl, ok := st.Decl.(*ast.GenDecl)
+	if !ok || decl.Tok != token.VAR || decl.Lparen.IsValid() || len(decl.Specs) != 1 {
+		return nil
+	}
+	spec, ok := decl.Specs[0].(*ast.ValueSpec)
+	if ok && len(spec.Names) == 1 && len(spec.Values) <= 1 {
+		return spec
 	}
 	return nil
 }
