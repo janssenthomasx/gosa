@@ -580,6 +580,18 @@ func main(){ a:=[1]int{9}; ok:=false; if a[0],ok=pair();ok {fmt.Println(a[0])} }
 			fingerprint: "if with init statement not yet supported",
 		},
 		{
+			name: "refuse_scoped_receive_into_existing_binding",
+			source: goPrintProgram + `
+func main(){
+    ch:=make(chan int,1);close(ch)
+    n:=7
+    {n=<-ch}
+    fmt.Println(n)
+}
+`,
+			fingerprint: "receive assignment to existing variables not yet supported",
+		},
+		{
 			name: "refuse_double_channel_init",
 			source: goPrintProgram + `
 func main(){

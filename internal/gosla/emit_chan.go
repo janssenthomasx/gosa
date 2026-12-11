@@ -212,6 +212,11 @@ func (e *emitter) recvAssign(lhs []ast.Expr, chExpr ast.Expr, define bool, pos t
 		}
 		e.line("let %s = %s == false;", okn, cl)
 	}
+	if e.bareBlockDepth > 0 {
+		// The inferred SLA import can miss receive slot cleanup beneath
+		// a bare block. Keep the existing receive and supply its macro.
+		e.needScopedChanMem = true
+	}
 	return nil
 }
 
