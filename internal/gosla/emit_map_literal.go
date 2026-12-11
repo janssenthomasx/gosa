@@ -47,6 +47,13 @@ func (e *emitter) bindNewMap(name string, define bool) {
 	e.bind(name, "HashMap::new()", define)
 }
 
+func (e *emitter) bindEmptyStringIntMap(name string) {
+	// No insert may constrain the generics. Pin the existing String/i64
+	// layout used for a nonempty map, without inserting a synthetic key.
+	e.useMap = true
+	e.line("let %s: HashMap<String, i64> = HashMap::new();", name)
+}
+
 func (e *emitter) assignMapLiteral(st *ast.AssignStmt, lit *ast.CompositeLit) error {
 	site, ok := e.mapLiteralSites[st]
 	if !ok {
@@ -57,10 +64,7 @@ func (e *emitter) assignMapLiteral(st *ast.AssignStmt, lit *ast.CompositeLit) er
 	}
 	name := site.owner.Name
 	if len(site.entries) == 0 {
-		// No insert may constrain the generics. Pin the same String/i64
-		// layout as a nonempty literal, but do not add a synthetic entry.
-		e.useMap = true
-		e.line("let %s: HashMap<String, i64> = HashMap::new();", name)
+		e.bindEmptyStringIntMap(name)
 		return nil
 	}
 	e.bindNewMap(name, true)

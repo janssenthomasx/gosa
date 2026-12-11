@@ -13,6 +13,7 @@ import (
 func TestLocalStringIntMapLiteralOracle(t *testing.T) {
 	cases := []struct {
 		name, literal, explicit, body, want, emptyName string
+		explicitTyped                                  bool
 	}{
 		{
 			name:     "one_zero_value_and_presence",
@@ -35,7 +36,7 @@ func main() {
     BIND
     fmt.Println(m["missing"])
 }
-`, want: "0\n", emptyName: "m",
+`, want: "0\n", emptyName: "m", explicitTyped: true,
 		},
 		{
 			name:     "empty_missing_status_then_insert",
@@ -126,10 +127,13 @@ func main() { check(true);check(false) }
 				if strings.Count(sla, typed) != 1 {
 					t.Fatalf("empty literal must pin exactly one type: %s", sla)
 				}
-				sla = strings.Replace(sla, typed, "let "+tc.emptyName+" = HashMap::new();", 1)
+				if !tc.explicitTyped {
+					sla = strings.Replace(sla, typed, "let "+tc.emptyName+" = HashMap::new();", 1)
+				}
 			}
-			// The only allowed difference is an empty literal's type.
-			// In particular, preserve insert order and count exactly.
+			// A read-only empty make now shares the empty literal's
+			// annotation. Otherwise only an empty literal may differ
+			// in its annotation. Preserve insert order and count.
 			if sla != ordinarySLA {
 				t.Errorf("map literal lowered differently from the explicit constructor and inserts:\n%s\nexplicit:\n%s", sla, ordinarySLA)
 			}

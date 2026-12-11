@@ -101,6 +101,7 @@ func (e *emitter) plainMapInt(x ast.Expr) bool {
 func (e *emitter) prepareLocalMaps(file *ast.File) {
 	e.mapCommaOKSites = make(map[*ast.AssignStmt]mapLookupSite)
 	e.mapLiteralSites = make(map[*ast.AssignStmt]mapLiteralSite)
+	e.typedEmptyMapMakes = make(map[*ast.CallExpr]bool)
 	for _, decl := range file.Decls {
 		fn, ok := decl.(*ast.FuncDecl)
 		if !ok || fn.Recv != nil || fn.Body == nil {
@@ -108,16 +109,25 @@ func (e *emitter) prepareLocalMaps(file *ast.File) {
 		}
 		locals := make(map[string]*types.Var)
 		literals := make(map[*ast.AssignStmt]mapLiteralSite)
+		makes := make(map[*types.Var]*ast.CallExpr)
 		for _, stmt := range fn.Body.List {
 			if v, literal := e.localStringIntMap(stmt); v != nil {
 				locals[v.Name()] = v
+				assignment := stmt.(*ast.AssignStmt)
 				if literal.owner != nil {
-					literals[stmt.(*ast.AssignStmt)] = literal
+					literals[assignment] = literal
+				} else {
+					makes[v] = asCall(assignment.Rhs[0])
 				}
 			}
 		}
 		if len(locals) != 0 {
-			e.checkMapLocalUses(fn, locals)
+			plainReads := e.checkMapLocalUses(fn, locals)
+			for v, call := range makes {
+				if locals[v.Name()] == v && plainReads[v] {
+					e.typedEmptyMapMakes[call] = true
+				}
+			}
 			for stmt, site := range literals {
 				if v := locals[site.owner.Name]; v != nil && e.info.Defs[site.owner] == v {
 					e.mapLiteralSites[stmt] = site
@@ -130,13 +140,19 @@ func (e *emitter) prepareLocalMaps(file *ast.File) {
 
 // Admit only resident maps whose values are copied out through indexing.
 // A use of the whole map, a rebind, a capture, or another declaration
-// sharing its emitted name cannot establish this proof. This does not
-// change the representation, name, or emission of map owners.
-func (e *emitter) checkMapLocalUses(fn *ast.FuncDecl, locals map[string]*types.Var) {
+// sharing its emitted name cannot establish this proof. Also record
+// which owners have only ordinary single-result reads and no writes.
+func (e *emitter) checkMapLocalUses(fn *ast.FuncDecl, locals map[string]*types.Var) map[*types.Var]bool {
 	indexed := make(map[*ast.Ident]bool)
-	blockWrite := func(target ast.Expr) {
+	plainReads := make(map[*types.Var]bool)
+	otherUses := make(map[*types.Var]bool)
+	recordWrite := func(target ast.Expr, supported bool) {
 		if id, v := e.mapIndexVar(target); id != nil && v != nil && locals[id.Name] == v {
-			delete(locals, id.Name)
+			if supported {
+				otherUses[v] = true
+			} else {
+				delete(locals, id.Name)
+			}
 		}
 	}
 	ast.Inspect(fn.Body, func(n ast.Node) bool {
@@ -147,20 +163,24 @@ func (e *emitter) checkMapLocalUses(fn *ast.FuncDecl, locals map[string]*types.V
 			id, v := e.mapIndexVar(st)
 			if id != nil && v != nil && locals[id.Name] == v && plainMapKey(st.Index) != "" {
 				indexed[id] = true
+				// go/types records a tuple, not int, for a comma-ok read.
+				if types.Unalias(e.info.TypeOf(st)) == types.Typ[types.Int] {
+					plainReads[v] = true
+				} else {
+					otherUses[v] = true
+				}
 			}
 		case *ast.AssignStmt:
 			for _, lhs := range st.Lhs {
 				_, direct := lhs.(*ast.IndexExpr)
-				if !direct || st.Tok != token.ASSIGN || len(st.Lhs) != 1 ||
-					len(st.Rhs) != 1 || !e.plainMapInt(st.Rhs[0]) {
-					blockWrite(lhs)
-				}
+				recordWrite(lhs, direct && st.Tok == token.ASSIGN && len(st.Lhs) == 1 &&
+					len(st.Rhs) == 1 && e.plainMapInt(st.Rhs[0]))
 			}
 		case *ast.IncDecStmt:
-			blockWrite(st.X)
+			recordWrite(st.X, false)
 		case *ast.RangeStmt:
-			blockWrite(st.Key)
-			blockWrite(st.Value)
+			recordWrite(st.Key, false)
+			recordWrite(st.Value, false)
 		}
 		return true
 	})
@@ -175,6 +195,10 @@ func (e *emitter) checkMapLocalUses(fn *ast.FuncDecl, locals map[string]*types.V
 		}
 		return true
 	})
+	for v := range otherUses {
+		delete(plainReads, v)
+	}
+	return plainReads
 }
 
 func (e *emitter) recordMapLookupSites(stmt ast.Stmt, locals map[string]*types.Var) {

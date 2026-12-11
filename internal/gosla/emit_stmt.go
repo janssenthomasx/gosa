@@ -425,7 +425,11 @@ func (e *emitter) bindMake(name string, c *ast.CallExpr, define bool) error {
 	case *types.Chan:
 		return e.makeChan(name, c, define)
 	case *types.Map:
-		e.bindNewMap(name, define)
+		if define && e.typedEmptyMapMakes[c] {
+			e.bindEmptyStringIntMap(name)
+		} else {
+			e.bindNewMap(name, define)
+		}
 		return nil
 	default:
 		return e.refuse(c.Pos(), "make of %T not yet supported", ct.Underlying())
