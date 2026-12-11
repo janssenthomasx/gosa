@@ -59,7 +59,7 @@ func (e *emitter) makeChan(name string, c *ast.CallExpr, define bool) error {
 	if !define {
 		return e.refuse(c.Pos(), "channel re-make (assignment form) not yet supported")
 	}
-	if e.loopDepth > 0 {
+	if len(e.loopContinue) > 0 {
 		return e.refuse(c.Pos(), "make(chan) inside a loop body not yet supported")
 	}
 	ct := e.info.TypeOf(c)
@@ -94,7 +94,7 @@ func (e *emitter) makeChan(name string, c *ast.CallExpr, define bool) error {
 // goStmt emits `go f(args)` as a thread::spawn with a generated handle
 // registered for block-end join.
 func (e *emitter) goStmt(st *ast.GoStmt) error {
-	if e.loopDepth > 0 {
+	if len(e.loopContinue) > 0 {
 		return e.refuse(st.Pos(), "go statement inside a loop body not yet supported")
 	}
 	c := st.Call
@@ -102,11 +102,43 @@ func (e *emitter) goStmt(st *ast.GoStmt) error {
 	if !ok {
 		return e.refuse(st.Pos(), "go of a method value or builtin not yet supported")
 	}
+	fn, ok := e.info.Uses[id].(*types.Func)
+	if !ok {
+		return e.refuse(st.Pos(), "go of a builtin or indirect function not yet supported")
+	}
+	sig := fn.Type().(*types.Signature)
+	if sig.Variadic() || len(c.Args) != sig.Params().Len() {
+		return e.refuse(st.Pos(), "go with variadic or multi-result arguments not yet supported")
+	}
 	var args []string
 	for _, a := range c.Args {
+		tv := e.info.Types[a]
+		_, isName := ast.Unparen(a).(*ast.Ident)
+		materialize := tv.Value == nil && !isName
+		if materialize {
+			// We can snapshot these Copy values without guessing how
+			// an aggregate owner should be captured by the SLA closure.
+			if tv.Type == nil {
+				return e.refuse(a.Pos(), "unknown go argument type")
+			}
+			bt, ok := tv.Type.Underlying().(*types.Basic)
+			if !ok || (bt.Kind() != types.Int && bt.Kind() != types.Bool) {
+				return e.refuse(a.Pos(), "computed go arguments currently require int or bool; bind the argument explicitly")
+			}
+		}
 		v, err := e.expr(a)
 		if err != nil {
 			return err
+		}
+		if v == "" {
+			return e.refuse(a.Pos(), "unsupported go argument value")
+		}
+		if materialize {
+			// Source expressions are evaluated in the caller in
+			// argument order. The closure receives the saved values.
+			name := e.tmp()
+			e.line("let %s = %s;", name, v)
+			v = name
 		}
 		args = append(args, v)
 	}
@@ -181,10 +213,12 @@ func (e *emitter) recvAssign(lhs []ast.Expr, chExpr ast.Expr, define bool, pos t
 }
 
 // selectStmt emits a Go select onto an SLA select. Case forms:
-//   case v := <-ch:    -> case let (v, __cl) = ch.recv() {
-//   case v, ok := <-ch:-> same, plus `let ok = __cl == false;` inside
-//   case <-ch:         -> case let (__t, __cl) = ch.recv() {
-//   case ch <- v:      -> case ch.send(v) {
+//
+//	case v := <-ch:    -> case let (v, __cl) = ch.recv() {
+//	case v, ok := <-ch:-> same, plus `let ok = __cl == false;` inside
+//	case <-ch:         -> case let (__t, __cl) = ch.recv() {
+//	case ch <- v:      -> case ch.send(v) {
+//
 // A default clause is refused (its non-blocking semantics have no
 // verified SLA select form yet).
 func (e *emitter) selectStmt(st *ast.SelectStmt) error {

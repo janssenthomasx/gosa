@@ -212,8 +212,8 @@ func (e *emitter) stmt(s ast.Stmt) error {
 			if st.Label != nil {
 				return e.refuse(s.Pos(), "labelled continue not yet supported")
 			}
-			if len(e.rangeIncr) > 0 {
-				e.line("%s", e.rangeIncr[len(e.rangeIncr)-1])
+			if n := len(e.loopContinue); n > 0 && e.loopContinue[n-1] != "" {
+				e.line("%s", e.loopContinue[n-1])
 			}
 			e.line("continue;")
 			return nil
@@ -719,6 +719,28 @@ func (e *emitter) forStmt(st *ast.ForStmt) error {
 	return err
 }
 
+func (e *emitter) loopBody(body *ast.BlockStmt, beforeContinue string) error {
+	e.loopContinue = append(e.loopContinue, beforeContinue)
+	defer func() { e.loopContinue = e.loopContinue[:len(e.loopContinue)-1] }()
+	return e.block(body, false)
+}
+
+// Nested loops have their own continue target. A continue under an if,
+// switch, select or plain block still targets the enclosing loop.
+func loopHasContinue(body *ast.BlockStmt) bool {
+	found := false
+	ast.Inspect(body, func(n ast.Node) bool {
+		switch st := n.(type) {
+		case *ast.ForStmt, *ast.RangeStmt, *ast.FuncLit:
+			return false
+		case *ast.BranchStmt:
+			found = found || (st.Tok == token.CONTINUE && st.Label == nil)
+		}
+		return !found
+	})
+	return found
+}
+
 func (e *emitter) forStmtBody(st *ast.ForStmt) error {
 	if st.Init != nil {
 		if name, ok := e.countdownCounter(st); ok {
@@ -743,18 +765,46 @@ func (e *emitter) forStmtBody(st *ast.ForStmt) error {
 		}
 		cond = c
 	}
+	if st.Post != nil && loopHasContinue(st.Body) {
+		return e.forWithContinue(st, cond)
+	}
 	e.line("while %s {", cond)
 	e.ind++
-	e.loopDepth++
-	err := e.block(st.Body, false)
-	e.loopDepth--
-	if err != nil {
+	if err := e.loopBody(st.Body, ""); err != nil {
 		return err
 	}
 	if st.Post != nil {
 		if err := e.stmt(st.Post); err != nil {
 			return err
 		}
+	}
+	e.ind--
+	e.line("}")
+	return nil
+}
+
+// Start each subsequent pass with the post statement, before testing the
+// condition. Falling through or continuing reaches this point, but break
+// and return do not. Keeping post outside the body also avoids resolving its
+// names in a scope nested under the body.
+func (e *emitter) forWithContinue(st *ast.ForStmt, cond string) error {
+	first := e.tmp()
+	e.line("let %s = true;", first)
+	e.line("while true {")
+	e.ind++
+	e.line("if !%s {", first)
+	e.ind++
+	if err := e.stmt(st.Post); err != nil {
+		return err
+	}
+	e.ind--
+	e.line("};")
+	e.line("%s = false;", first)
+	if st.Cond != nil {
+		e.line("if !(%s) { break; };", cond)
+	}
+	if err := e.loopBody(st.Body, ""); err != nil {
+		return err
 	}
 	e.ind--
 	e.line("}")
@@ -803,12 +853,7 @@ func (e *emitter) rangeStmt(st *ast.RangeStmt) error {
 			return err
 		}
 	}
-	e.rangeIncr = append(e.rangeIncr, incr)
-	e.loopDepth++
-	err = e.block(st.Body, false)
-	e.loopDepth--
-	e.rangeIncr = e.rangeIncr[:len(e.rangeIncr)-1]
-	if err != nil {
+	if err := e.loopBody(st.Body, incr); err != nil {
 		return err
 	}
 	e.line("%s", incr)
@@ -825,7 +870,7 @@ func (e *emitter) rangeStmt(st *ast.RangeStmt) error {
 // match Go's range semantics. The string is bound once (evaluated once,
 // like Go's range). The decode binding sits at the top of the body so a
 // `continue` in the body jumps to the increment with the step already
-// bound (rangeIncr). Single-var `for i := range s` binds the byte index
+// bound. Single-var `for i := range s` binds the byte index
 // only; `for range s` binds nothing.
 func (e *emitter) rangeString(st *ast.RangeStmt) error {
 	sv, err := e.strExpr(st.X)
@@ -873,12 +918,7 @@ func (e *emitter) rangeString(st *ast.RangeStmt) error {
 		}
 	}
 	incr := fmt.Sprintf("%s = %s + %s.w;", ctr, ctr, rs)
-	e.rangeIncr = append(e.rangeIncr, incr)
-	e.loopDepth++
-	err = e.block(st.Body, false)
-	e.loopDepth--
-	e.rangeIncr = e.rangeIncr[:len(e.rangeIncr)-1]
-	if err != nil {
+	if err := e.loopBody(st.Body, incr); err != nil {
 		return err
 	}
 	e.line("%s", incr)

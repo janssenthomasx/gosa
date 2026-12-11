@@ -23,23 +23,22 @@ type Refusal struct {
 func (r *Refusal) Error() string { return fmt.Sprintf("%s: gosla: %s", r.Pos, r.Msg) }
 
 type emitter struct {
-	fset        *token.FileSet
-	info        *types.Info
-	sb          strings.Builder
-	ind         int
-	useVec      bool
-	useMap      bool
-	useChan     bool
-	useStr      bool            // Str surface used: emit sla_std/str.sla imports
-	strVars     map[string]bool // locals currently holding Str values (vs native String)
-	strTargets  map[string]bool // locals that must hold Str from their first binding (pre-scan)
-	rangeIncr   []string        // increment lines for enclosing range loops (continue support)
-	tmpSeq      int
-	sourceNames map[string]bool // reserve source identifiers when naming temporaries
-	scopes      []goScope       // goroutine/channel lifetime scopes (emit_chan.go)
-	fnBase      int             // scopes index where the current function starts
-	loopDepth   int
-	fnRetStr    bool // current function's single result is string-typed (declared Str)
+	fset         *token.FileSet
+	info         *types.Info
+	sb           strings.Builder
+	ind          int
+	useVec       bool
+	useMap       bool
+	useChan      bool
+	useStr       bool            // Str surface used: emit sla_std/str.sla imports
+	strVars      map[string]bool // locals currently holding Str values (vs native String)
+	strTargets   map[string]bool // locals that must hold Str from their first binding (pre-scan)
+	loopContinue []string        // one entry per loop; range loops carry an increment
+	tmpSeq       int
+	sourceNames  map[string]bool // reserve source identifiers when naming temporaries
+	scopes       []goScope       // goroutine/channel lifetime scopes (emit_chan.go)
+	fnBase       int             // scopes index where the current function starts
+	fnRetStr     bool            // current function's single result is string-typed (declared Str)
 }
 
 func (e *emitter) refuse(pos token.Pos, format string, args ...any) *Refusal {

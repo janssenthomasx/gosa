@@ -188,6 +188,16 @@ func main() { fmt.Println(([2]int{1: marker(1), 0: marker(2)})[0]) }
 `,
 			fingerprint: "bind a reordered array literal with nonconstant values before using it in an expression",
 		},
+		{
+			name:        "computed_go_aggregate_requires_explicit_binding",
+			source:      "package main\nfunc worker(xs []int) {}\nfunc main() { go worker([]int{1}) }\n",
+			fingerprint: "computed go arguments currently require int or bool",
+		},
+		{
+			name:        "go_in_loop_still_refused",
+			source:      "package main\nfunc worker() {}\nfunc main() { for i := 0; i < 1; i++ { go worker(); continue } }\n",
+			fingerprint: "go statement inside a loop body not yet supported",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
