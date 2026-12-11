@@ -75,7 +75,7 @@ func (e *emitter) prepareScalarLocals(file *ast.File) {
 		var slots []parallelSlot
 		switch st := n.(type) {
 		case *ast.FuncDecl:
-			if id := e.namedIntResult(st); id != nil && id.Name != "_" {
+			if id := e.namedResult(st).ident; id != nil && id.Name != "_" {
 				reserve(e.info.Defs[id])
 			}
 		case *ast.AssignStmt:

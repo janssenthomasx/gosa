@@ -178,7 +178,7 @@
 | 参数（int/bool/string/slice/map/chan/array/struct） | 支持 | | 08_funcs、27_goroutine_chan |
 | float/any/pointer/interface 参数 | 缺口-前端 | `slaType` 落空即拒收 `unsupported param type` | 19_floatrefuse_signature（拒收，float） |
 | 递归 | 支持 | | 26_fib |
-| 具名结果参数 | 部分原生差分验证 | 单个 `int` 结果按词法身份绑定，调用入口清零，无值 return 读当前值，显式 return 仍求表达式；其他具名结果类型和多返回值未扩展 | `TestNamedIntResultOracle` |
+| 具名结果参数 | 部分原生差分验证 | 单个 `int`/`bool` 结果按词法身份绑定，调用入口初始化为零值，无值 return 读当前值，显式 return 仍求表达式；其他具名类型和多返回值未扩展 | `TestNamedIntResultOracle`、`TestNamedBoolResultOracle` |
 | 可变参数 ...T | 缺口-前端 | `slaType` 会把 `...T` 当 slice 映射（静默错形）；须拒收 | 待补 demo（拒收） |
 | 闭包/函数值作参数或返回值 | 缺口-前端 | 无函数类型映射 | 待补 demo（拒收） |
 | 函数值调用（变量作函数） | 缺口-前端 | `call` 只认 Ident/Selector；变量调用会漏到 SLA 层报错；须 gosla 层拒收 | 待补 demo（拒收） |

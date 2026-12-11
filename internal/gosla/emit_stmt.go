@@ -170,8 +170,8 @@ func (e *emitter) stmt(s ast.Stmt) error {
 		if len(st.Results) == 0 {
 			if e.fnIsMain {
 				e.line("return 0;")
-			} else if e.fnNamedInt != "" {
-				e.line("return %s;", e.fnNamedInt)
+			} else if value := e.fnNamedResult.bareValue(); value != "" {
+				e.line("return %s;", value)
 			} else {
 				e.line("return;")
 			}
@@ -187,8 +187,8 @@ func (e *emitter) stmt(s ast.Stmt) error {
 		// field-by-field copy for Vec<Str> elements).
 		var v string
 		var err error
-		if e.fnNamedInt != "" {
-			v, err = e.namedIntValue(st.Results[0])
+		if e.fnNamedResult.ident != nil {
+			v, err = e.namedResultValue(st.Results[0])
 		} else if e.fnRetStr && e.isString(e.info.TypeOf(st.Results[0])) {
 			v, err = e.strExpr(st.Results[0])
 		} else {
@@ -342,10 +342,11 @@ func (e *emitter) emitSliceLit(name string, ex *ast.CompositeLit, define bool) e
 }
 
 func (e *emitter) bindValue(name string, val ast.Expr, define bool) error {
-	if e.signedLocalNames[name] {
+	named := e.fnNamedResult.binds(name)
+	if named || e.signedLocalNames[name] {
 		render := e.parallelValue
-		if name == e.fnNamedInt {
-			render = e.namedIntValue
+		if named {
+			render = e.namedResultValue
 		}
 		value, err := render(val)
 		if err != nil {
@@ -492,8 +493,8 @@ func (e *emitter) assign(st *ast.AssignStmt) error {
 			return nil
 		}
 		render := e.expr
-		if lt.Name == e.fnNamedInt {
-			render = e.namedIntValue
+		if e.fnNamedResult.binds(lt.Name) {
+			render = e.namedResultValue
 		}
 		v, err := render(rhs)
 		if err != nil {

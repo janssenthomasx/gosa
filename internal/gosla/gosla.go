@@ -40,9 +40,10 @@ type emitter struct {
 	scopes       []goScope // goroutine/channel lifetime scopes (emit_chan.go)
 	fnBase       int       // scopes index where the current function starts
 	fnRetStr     bool      // current function's single result is string-typed (declared Str)
-	fnNamedInt   string    // value to return for a bare return from a named int result
 	fnIsMain     bool      // bare Go returns use the i32 entry point ABI
 	fnMainFlow   bool      // fallthrough can be pruned in this structured main
+
+	fnNamedResult namedScalarResult // current named int/bool result, if any
 
 	needScopedChanMem bool // explicit slot-cleanup dependency under a bare block
 	bareBlockDepth    int  // SLA's macro-import inference does not walk bare blocks
@@ -478,25 +479,19 @@ func (e *emitter) funcDecl(fn *ast.FuncDecl) error {
 	}
 	// I2 (G4): a string result is declared Str, so return expressions
 	// are converted via strExpr in the ReturnStmt case below.
-	prevRetStr, prevNamedInt := e.fnRetStr, e.fnNamedInt
+	prevRetStr, prevNamedResult := e.fnRetStr, e.fnNamedResult
 	prevIsMain, prevMainFlow := e.fnIsMain, e.fnMainFlow
 	e.fnRetStr = results == 1 && e.isString(e.info.TypeOf(fn.Type.Results.List[0].Type))
-	e.fnNamedInt = ""
-	named := e.namedIntResult(fn)
-	if named != nil {
-		e.fnNamedInt = named.Name
-		if named.Name == "_" {
-			e.fnNamedInt = "0" // a blank named result cannot be written
-		}
-	}
+	named := e.namedResult(fn)
+	e.fnNamedResult = named
 	e.fnIsMain = isMain
 	e.fnMainFlow = isMain && canPruneMain(fn.Body)
 	e.line("fn %s(%s) -> %s {", name, strings.Join(params, ", "), ret)
 	e.ind++
 	e.fnBase = len(e.scopes)
 	e.pushScope()
-	if named != nil && named.Name != "_" {
-		e.line("let %s: i64 = 0;", named.Name)
+	if named.ident != nil && named.ident.Name != "_" {
+		e.line("let %s: %s = %s;", named.ident.Name, named.annotation, named.zero)
 	}
 	if fn.Body != nil {
 		if err := e.block(fn.Body, false); err != nil {
@@ -507,7 +502,7 @@ func (e *emitter) funcDecl(fn *ast.FuncDecl) error {
 	if isMain && !e.mainStops(fn.Body) {
 		e.line("return 0;")
 	}
-	e.fnRetStr, e.fnNamedInt = prevRetStr, prevNamedInt
+	e.fnRetStr, e.fnNamedResult = prevRetStr, prevNamedResult
 	e.fnIsMain, e.fnMainFlow = prevIsMain, prevMainFlow
 	e.ind--
 	e.line("}")
