@@ -21,23 +21,33 @@ func (e *emitter) assignmentExpr(x ast.Expr) (string, error) {
 	return e.expr(x)
 }
 
-// bindArrayLen is used only where the whole RHS is evaluated at this
-// binding point. SLA can fold an array len without evaluating the operand,
-// including in cases where Go requires that evaluation. Save the array
-// once first, rather than hoisting an effect out of a general expression.
-func (e *emitter) bindArrayLen(name string, rhs ast.Expr, define bool) (bool, error) {
-	call := asCall(ast.Unparen(rhs))
-	if name == "_" || !e.rangeBuiltin(call, "len") || len(call.Args) != 1 ||
+func (e *emitter) nonconstantArrayLenOperand(x ast.Expr) ast.Expr {
+	call := asCall(ast.Unparen(x))
+	if !e.rangeBuiltin(call, "len") || len(call.Args) != 1 ||
 		e.info.Types[call].Value != nil {
-		return false, nil
+		return nil
 	}
 	operand := call.Args[0]
 	typ := e.info.TypeOf(operand)
 	if typ == nil {
-		return false, nil
+		return nil
 	}
 	array, ok := typ.Underlying().(*types.Array)
 	if !ok || rangeScalar(array.Elem()) == "" || !e.arrayLenRequiresOperand(operand) {
+		return nil
+	}
+	return operand
+}
+
+// bindArrayLen is used only where the whole expression is already
+// evaluated at a binding point. SLA can fold an array len without
+// evaluating the operand, including when Go requires that evaluation.
+func (e *emitter) bindArrayLen(name string, rhs ast.Expr, define bool) (bool, error) {
+	if name == "_" {
+		return false, nil
+	}
+	operand := e.nonconstantArrayLenOperand(rhs)
+	if operand == nil {
 		return false, nil
 	}
 	value, err := e.expr(operand)

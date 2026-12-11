@@ -900,17 +900,9 @@ func (e *emitter) switchStmt(st *ast.SwitchStmt) error {
 	if e.switchNeedsStr(st) {
 		return e.switchString(st)
 	}
-	tag, err := e.expr(st.Tag)
+	tag, err := e.switchTag(st.Tag)
 	if err != nil {
 		return err
-	}
-	// bind non-trivial tags once
-	if _, ok := st.Tag.(*ast.Ident); !ok {
-		if _, ok := st.Tag.(*ast.BasicLit); !ok {
-			tv := e.tmp()
-			e.line("let %s = %s;", tv, tag)
-			tag = tv
-		}
 	}
 	e.line("switch %s {", tag)
 	e.ind++
@@ -951,6 +943,28 @@ func (e *emitter) switchStmt(st *ast.SwitchStmt) error {
 	e.ind--
 	e.line("};")
 	return nil
+}
+
+func (e *emitter) switchTag(x ast.Expr) (string, error) {
+	// An ordinary switch evaluates its whole tag here, before any
+	// case expressions. Only normalize an array len at this point.
+	if e.nonconstantArrayLenOperand(x) != nil {
+		tag := e.tmp()
+		if handled, err := e.bindArrayLen(tag, x, true); handled {
+			return tag, err
+		}
+	}
+	tag, err := e.expr(x)
+	if err != nil {
+		return "", err
+	}
+	switch x.(type) {
+	case *ast.Ident, *ast.BasicLit:
+		return tag, nil
+	}
+	tv := e.tmp()
+	e.bind(tv, tag, true)
+	return tv, nil
 }
 
 // switchNeedsStr reports whether a string switch needs the Str chain
