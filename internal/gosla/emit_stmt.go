@@ -331,6 +331,9 @@ func (e *emitter) emitSliceLit(name string, ex *ast.CompositeLit, define bool) e
 }
 
 func (e *emitter) bindValue(name string, val ast.Expr, define bool) error {
+	if handled, err := e.bindArrayLen(name, val, define); handled {
+		return err
+	}
 	if c := asCall(val); c != nil {
 		switch builtinName(c) {
 		case "make":
