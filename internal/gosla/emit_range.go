@@ -16,6 +16,9 @@ func (e *emitter) rangeStmt(st *ast.RangeStmt) error {
 	if e.isString(typ) {
 		return e.rangeString(st)
 	}
+	if ch, ok := typ.Underlying().(*types.Chan); ok {
+		return e.rangeChan(st, ch)
+	}
 	val, plainValue := st.Value.(*ast.Ident)
 	wantValue := st.Value != nil && (!plainValue || val.Name != "_")
 	e.openBareBlock()
@@ -257,7 +260,7 @@ func (e *emitter) rangeArray(st *ast.RangeStmt, ty *types.Array, wantValue bool)
 		e.line("let %s = %s;", carrier, v)
 		return carrier, limit, nil
 	}
-	if ty.Len() == 0 || !e.writesArrayPlace(st.Body, e.info.Uses[id]) {
+	if ty.Len() == 0 || !e.writesRangePlace(st.Body, e.info.Uses[id]) {
 		// A named array with no writes to its storage has the same
 		// observations as a copy. Go array value aliases are copies;
 		// address-taking and non-string slice views are not admitted.
@@ -285,7 +288,7 @@ func (e *emitter) rangeArray(st *ast.RangeStmt, ty *types.Array, wantValue bool)
 	return "", "", e.refuse(st.X.Pos(), "mutated array range value snapshots currently require int or bool elements")
 }
 
-func (e *emitter) writesArrayPlace(body *ast.BlockStmt, src types.Object) bool {
+func (e *emitter) writesRangePlace(body *ast.BlockStmt, src types.Object) bool {
 	var root func(ast.Expr) bool
 	root = func(x ast.Expr) bool {
 		switch x := ast.Unparen(x).(type) {

@@ -243,6 +243,32 @@ func main() { xs := []int{1, 2}; for _, v := range alias(xs) { fmt.Println(v) } 
 `,
 			fingerprint: "bind this computed slice before ranging; its backing cannot be captured here",
 		},
+		{
+			name: "channel_range_non_scalar_payload_is_not_admitted",
+			source: `package main
+func main() { ch := make(chan string); close(ch); for range ch {} }
+`,
+			fingerprint: "channel range currently requires a receiving int or bool channel",
+		},
+		{
+			name: "computed_channel_range_operand_needs_binding",
+			source: `package main
+func identity(ch chan int) chan int { return ch }
+func main() { ch := make(chan int); close(ch); for range identity(ch) {} }
+`,
+			fingerprint: "channel range requires a named channel",
+		},
+		{
+			name: "reassignment_cannot_redirect_owned_channel_cleanup",
+			source: `package main
+func main() {
+	ch := make(chan int, 1); other := make(chan int)
+	ch <- 1; close(ch); close(other)
+	for range ch { ch = other }
+}
+`,
+			fingerprint: "channel range cannot reassign its operand in the loop body",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

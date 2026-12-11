@@ -212,6 +212,55 @@ func (e *emitter) recvAssign(lhs []ast.Expr, chExpr ast.Expr, define bool, pos t
 	return nil
 }
 
+// rangeChan receives one message before each iteration. Only the closed
+// bit (not a zero or false payload) ends the loop. Capture the channel once
+// and use the same result shape as an ordinary comma-ok receive.
+func (e *emitter) rangeChan(st *ast.RangeStmt, ty *types.Chan) error {
+	name, ok := ast.Unparen(st.X).(*ast.Ident)
+	if !ok || name.Name == "nil" {
+		return e.refuse(st.X.Pos(), "channel range requires a named channel")
+	}
+	if ty.Dir() == types.SendOnly || rangeScalar(ty.Elem()) == "" {
+		return e.refuse(st.X.Pos(), "channel range currently requires a receiving int or bool channel")
+	}
+	// The current Go scope cleanup destroys locally made channels
+	// by their binding names. A rebind could change that ownership
+	// bookkeeping even though it would not change the range operand.
+	if e.writesRangePlace(st.Body, e.info.Uses[name]) {
+		return e.refuse(st.X.Pos(), "channel range cannot reassign its operand in the loop body")
+	}
+	var key *ast.Ident
+	if st.Key != nil {
+		key, ok = st.Key.(*ast.Ident)
+		if !ok {
+			return e.refuse(st.Key.Pos(), "channel range variable must be a plain name")
+		}
+	}
+	if st.Value != nil {
+		return e.refuse(st.Value.Pos(), "channel range accepts at most one variable")
+	}
+
+	e.useChan = true
+	e.needScopedChanMem = true
+	carrier, item, closed := e.tmp(), e.tmp(), e.tmp()
+	e.openBareBlock()
+	e.line("let %s = %s;", carrier, name.Name)
+	e.line("while true {")
+	e.ind++
+	e.line("let (%s, %s) = %s.recv();", item, closed, carrier)
+	e.line("if %s { break; };", closed)
+	if key != nil && key.Name != "_" {
+		e.bind(key.Name, item, st.Tok == token.DEFINE)
+	}
+	if err := e.loopBody(st.Body, ""); err != nil {
+		return err
+	}
+	e.ind--
+	e.line("}")
+	e.closeBareBlock()
+	return nil
+}
+
 // selectStmt emits a Go select onto an SLA select. Case forms:
 //
 //	case v := <-ch:    -> case let (v, __cl) = ch.recv() {
@@ -237,7 +286,7 @@ func (e *emitter) selectStmt(st *ast.SelectStmt) error {
 		// whose retirement emits MEM_FORGET_U64. Its inferred import
 		// walker misses these calls under our bare scope blocks.
 		// Use the standard macro, without changing dispatch.
-		e.needSelectMem = true
+		e.needScopedChanMem = true
 	}
 	e.useChan = true
 	e.line("select {")

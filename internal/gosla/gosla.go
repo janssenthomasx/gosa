@@ -40,8 +40,8 @@ type emitter struct {
 	fnBase       int             // scopes index where the current function starts
 	fnRetStr     bool            // current function's single result is string-typed (declared Str)
 
-	needSelectMem  bool // explicit dependency for lowered nonblocking select under a bare block
-	bareBlockDepth int  // SLA's macro-import inference does not walk bare blocks
+	needScopedChanMem bool // explicit slot-cleanup dependency under a bare block
+	bareBlockDepth    int  // SLA's macro-import inference does not walk bare blocks
 }
 
 func (e *emitter) refuse(pos token.Pos, format string, args ...any) *Refusal {
@@ -123,7 +123,7 @@ func Transpile(path string) (string, error) {
 	if e.useChan {
 		hdr += "@import \"sa_std/task.sai\"\n@import \"sa_std/thread.sa\"\n@import \"sa_std/core/result.sa\"\n"
 	}
-	if e.needSelectMem {
+	if e.needScopedChanMem {
 		hdr += "@import \"sa_std/mem.sa\"\n"
 	}
 	return hdr + "\n" + e.sb.String(), nil
