@@ -383,7 +383,14 @@ func (e *emitter) selectStmt(st *ast.SelectStmt) error {
 	if fallback != nil && len(st.Body.List) == 1 {
 		// Without a communication arm the fallback always runs. Keep
 		// its Go clause scope without calling the channel runtime.
-		return e.block(&ast.BlockStmt{List: fallback.Body}, true)
+		e.openBareBlock()
+		e.pushScope()
+		if err := e.selectArmStatements(fallback.Body, true); err != nil {
+			return err
+		}
+		e.popScopeEmitCleanup()
+		e.closeBareBlock()
+		return nil
 	}
 	if fallback != nil && e.bareBlockDepth > 0 {
 		// SLA lowers a communication arm through slot temporaries
@@ -496,14 +503,6 @@ func (e *emitter) selectDefault(st *ast.SelectStmt) (*ast.CommClause, error) {
 	if len(st.Body.List) > 2 {
 		return nil, e.refuse(fallback.Pos(), "select with default and multiple communication arms requires Go's ready-arm selection policy")
 	}
-	for _, stmt := range st.Body.List {
-		cc := stmt.(*ast.CommClause)
-		if hasSelectionBreak(cc.Body) {
-			// SLA lowers select to conditional dispatch, not to a
-			// construct that can be the target of break.
-			return nil, e.refuse(cc.Pos(), "break targeting a select with default is not yet supported")
-		}
-	}
 	return fallback, nil
 }
 
@@ -529,23 +528,71 @@ func (e *emitter) selectChannel(x ast.Expr, nonblocking bool) (string, error) {
 	return e.expr(x)
 }
 
-func (e *emitter) selectBody(body []ast.Stmt, preBody []string, scoped bool) error {
+func (e *emitter) selectBody(body []ast.Stmt, preBody []string, withDefault bool) error {
 	e.ind++
-	if scoped {
+	if withDefault {
 		e.pushScope()
 	}
 	for _, l := range preBody {
 		e.line("%s", l)
 	}
-	for _, stmt := range body {
-		if err := e.stmt(stmt); err != nil {
-			return err
-		}
+	if err := e.selectArmStatements(body, withDefault); err != nil {
+		return err
 	}
-	if scoped {
+	if withDefault {
 		e.popScopeEmitCleanup()
 	}
 	e.ind--
 	e.line("}")
 	return nil
+}
+
+// SLA selects lower to conditional dispatch, so a bare target-side break
+// would exit an unrelated enclosing loop (or be rejected outside one).
+// Finish a straight-line arm at its break; a simple guard instead skips
+// the rest of this arm when true, without introducing a new loop target.
+func (e *emitter) selectArmStatements(body []ast.Stmt, withDefault bool) error {
+	for i, stmt := range body {
+		if isUnlabelledSelectBreak(stmt) {
+			return nil
+		}
+		if stmtHasSelectionBreak(stmt) {
+			guard, ok := stmt.(*ast.IfStmt)
+			if !ok || guard.Init != nil || guard.Else != nil ||
+				len(guard.Body.List) != 1 || !isUnlabelledSelectBreak(guard.Body.List[0]) {
+				if withDefault {
+					return e.refuse(stmt.Pos(), "complex break targeting a select with default is not yet supported")
+				}
+				return e.refuse(stmt.Pos(), "complex break targeting a select is not yet supported")
+			}
+			cond, err := e.expr(guard.Cond)
+			if err != nil {
+				return err
+			}
+			if i+1 == len(body) {
+				// An empty tail still evaluates the guard's side effects.
+				e.line("let _ = %s;", cond)
+				return nil
+			}
+			e.line("if !(%s) {", cond)
+			e.ind++
+			e.pushScope()
+			if err := e.selectArmStatements(body[i+1:], withDefault); err != nil {
+				return err
+			}
+			e.popScopeEmitCleanup()
+			e.ind--
+			e.line("};")
+			return nil
+		}
+		if err := e.stmt(stmt); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func isUnlabelledSelectBreak(s ast.Stmt) bool {
+	branch, ok := s.(*ast.BranchStmt)
+	return ok && branch.Tok == token.BREAK && branch.Label == nil
 }

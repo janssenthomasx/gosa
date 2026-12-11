@@ -64,6 +64,13 @@ func goOracle(t *testing.T, dir, source string) []byte {
 
 func checkNativeOracle(t *testing.T, dir string, oracle []byte) {
 	t.Helper()
+	if got := nativeSemanticOutput(t, dir); !bytes.Equal(got, oracle) {
+		t.Errorf("native stdout = %q, Go stdout = %q", got, oracle)
+	}
+}
+
+func nativeSemanticOutput(t *testing.T, dir string) []byte {
+	t.Helper()
 	if os.Getenv("GOSLA_NATIVE") != "1" {
 		t.Skip("set GOSLA_NATIVE=1 with matching sla, sa and native link tools on PATH")
 	}
@@ -75,9 +82,7 @@ func checkNativeOracle(t *testing.T, dir string, oracle []byte) {
 		exe += ".exe"
 	}
 	checkCommand(t, dir, "sa", "build-exe", "main.sa", "--no-incremental", "-o", exe)
-	if got := checkCommand(t, dir, filepath.Join(dir, exe)); !bytes.Equal(got, oracle) {
-		t.Errorf("native stdout = %q, Go stdout = %q", got, oracle)
-	}
+	return checkCommand(t, dir, filepath.Join(dir, exe))
 }
 
 func TestSemanticOracle(t *testing.T) {
@@ -210,9 +215,33 @@ func main() {
 			fingerprint: "select with default and multiple communication arms requires Go's ready-arm selection policy",
 		},
 		{
-			name:        "select_break_does_not_exit_an_enclosing_loop",
-			source:      "package main\nfunc main() { for i := 0; i < 1; i++ { select { default: break } } }\n",
+			name:        "complex_default_select_break_refuses",
+			source:      "package main\nfunc main() { for i := 0; i < 1; i++ { select { default: if i == 0 { i++; break } } } }\n",
 			fingerprint: "break targeting a select with default is not yet supported",
+		},
+		{
+			name: "complex_blocking_select_break_must_not_exit_enclosing_loop",
+			source: goPrintProgram + `
+func main() {
+    ch := make(chan int, 2)
+    ch <- 1
+    ch <- 2
+    close(ch)
+    i := 0
+    for i < 2 {
+        i++
+        select {
+        case v := <-ch:
+            fmt.Println(v)
+            if v == 1 { fmt.Println(30); break } else { fmt.Println(88) }
+            fmt.Println(80)
+        }
+        fmt.Println(10+i)
+    }
+    fmt.Println(99)
+}
+`,
+			fingerprint: "complex break targeting a select is not yet supported",
 		},
 		{
 			name: "computed_default_select_channel_requires_explicit_binding",
