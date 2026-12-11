@@ -222,6 +222,27 @@ func main() { c := make(chan int, 1); select { case <-choice(c): default: } }
 `,
 			fingerprint: "select with default requires a named channel",
 		},
+		{
+			name: "range_with_growth_and_possible_backing_write_refuses",
+			source: goPrintProgram + `
+func main() {
+	xs := []int{1, 2}
+	for i, v := range xs {
+		if i == 0 { xs = append(xs, 3); xs[1] = 8 }
+		fmt.Println(v)
+	}
+}
+`,
+			fingerprint: "slice range cannot preserve shared backing after growth or reassignment with possible element writes",
+		},
+		{
+			name: "range_over_computed_slice_that_may_be_alias_refuses",
+			source: goPrintProgram + `
+func alias(xs []int) []int { return xs }
+func main() { xs := []int{1, 2}; for _, v := range alias(xs) { fmt.Println(v) } }
+`,
+			fingerprint: "bind this computed slice before ranging; its backing cannot be captured here",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

@@ -13,35 +13,44 @@ fn main() -> i32 {
     s.push(20);
     s.push(30);
     let sum = 0;
-    let __t2 = 0;
-    while __t2 < len(s) {
-        let i = __t2;
-        let v = s[__t2];
-        sum = ((sum + i) + v);
-        __t2 = __t2 + 1;
+    {
+        let __t2 = len(s);
+        let __t3 = 0;
+        while __t3 < __t2 {
+            let i = __t3;
+            let v = s[__t3];
+            sum = ((sum + i) + v);
+            __t3 = __t3 + 1;
+        }
     }
     println("{}", sum);
     let prod = 0;
-    let __t3 = 0;
-    while __t3 < len(s) {
-        let i = __t3;
-        prod = (prod + i);
-        if (i == 1) {
-            break;
-        };
-        __t3 = __t3 + 1;
+    {
+        let __t4 = len(s);
+        let __t5 = 0;
+        while __t5 < __t4 {
+            let i = __t5;
+            prod = (prod + i);
+            if (i == 1) {
+                break;
+            };
+            __t5 = __t5 + 1;
+        }
     }
     println("{}", prod);
     let cnt = 0;
-    let __t4 = 0;
-    while __t4 < len(s) {
-        let v = s[__t4];
-        if (v == 20) {
-            __t4 = __t4 + 1;
-            continue;
-        };
-        cnt = (cnt + v);
-        __t4 = __t4 + 1;
+    {
+        let __t6 = len(s);
+        let __t7 = 0;
+        while __t7 < __t6 {
+            let v = s[__t7];
+            if (v == 20) {
+                __t7 = __t7 + 1;
+                continue;
+            };
+            cnt = (cnt + v);
+            __t7 = __t7 + 1;
+        }
     }
     println("{}", cnt);
     return 0;

@@ -811,57 +811,6 @@ func (e *emitter) forWithContinue(st *ast.ForStmt, cond string) error {
 	return nil
 }
 
-func (e *emitter) rangeStmt(st *ast.RangeStmt) error {
-	if e.isString(e.info.TypeOf(st.X)) {
-		return e.rangeString(st)
-	}
-	xv, err := e.expr(st.X)
-	if err != nil {
-		return err
-	}
-	ctr := e.tmp()
-	incr := fmt.Sprintf("%s = %s + 1;", ctr, ctr)
-	e.line("let %s = 0;", ctr)
-	e.line("while %s < len(%s) {", ctr, xv)
-	e.ind++
-	bindOne := func(tok ast.Expr, isValue bool) error {
-		id, ok := tok.(*ast.Ident)
-		if !ok {
-			return e.refuse(st.Pos(), "range variable must be a plain name")
-		}
-		if id.Name == "_" {
-			return nil
-		}
-		src := ctr
-		if isValue {
-			src = fmt.Sprintf("%s[%s]", xv, ctr)
-		}
-		if st.Tok == token.DEFINE {
-			e.line("let %s = %s;", id.Name, src)
-		} else {
-			e.line("%s = %s;", id.Name, src)
-		}
-		return nil
-	}
-	if st.Key != nil {
-		if err := bindOne(st.Key, false); err != nil {
-			return err
-		}
-	}
-	if st.Value != nil {
-		if err := bindOne(st.Value, true); err != nil {
-			return err
-		}
-	}
-	if err := e.loopBody(st.Body, incr); err != nil {
-		return err
-	}
-	e.line("%s", incr)
-	e.ind--
-	e.line("}")
-	return nil
-}
-
 // rangeString emits `for k, v := range s` over a string as a rune-iteration
 // loop (G3, I4b). Go yields (byte index, rune) pairs: the index is the
 // byte offset of the rune start, the value is the decoded rune. The loop
