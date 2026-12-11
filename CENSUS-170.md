@@ -137,7 +137,7 @@
 |---|---|---|---|
 | 局部 var 声明（有值/无值） | 支持 | 无值时零值（int/bool/string/array；slice/map/chan 须走 make，见 `zeroValue` 落空拒收） | 03_vars、26_fib |
 | := / = 单赋值 | 支持 | | 03_vars |
-| 多重赋值 | 缺口-前端 | 拒收 `multiple assignment not yet supported` | 待补 demo（拒收） |
+| 多重赋值 | 原生差分验证 | 等长 RHS 与普通 int/bool/空标识符的 `=`、混合 `:=`；分两阶段保留求值及写入顺序。复杂目标、其他类型和普通多结果仍拒收 | `TestParallelAssignmentOracle` |
 | 复合赋值 += -= *= /= %=（变量/字段） | 支持 | | 03_vars、11_struct |
 | 复合赋值到下标 | 缺口-前端 | 拒收 `compound assignment to an index not yet supported` | 待补 demo（拒收） |
 | ++ / -- | 支持 | | 05_for、06_while |

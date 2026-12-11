@@ -83,8 +83,5 @@ func (e *emitter) integerRangeBound(x ast.Expr) (string, error) {
 	if lenCall := e.firstNonconstantArrayLen(x); lenCall != nil {
 		return "", e.refuse(lenCall.Pos(), "nonconstant array len in an integer range must be the entire bound and use int or bool elements")
 	}
-	previous := e.signedRangeBound
-	e.signedRangeBound = true
-	defer func() { e.signedRangeBound = previous }()
-	return e.expr(x)
+	return e.exprWithSignedInt(x)
 }

@@ -25,9 +25,12 @@ func builtinName(c *ast.CallExpr) string {
 	return ""
 }
 
-// bindTarget emits a let/assignment of value to name, handling make() specially.
+// bind emits an assignment or a declaration; parallel int targets keep
+// signed storage even if an initializer such as len would infer usize.
 func (e *emitter) bind(name, value string, define bool) {
-	if define {
+	if define && e.parallelIntNames[name] {
+		e.line("let %s: i64 = %s;", name, value)
+	} else if define {
 		e.line("let %s = %s;", name, value)
 	} else {
 		e.line("%s = %s;", name, value)
@@ -331,6 +334,14 @@ func (e *emitter) emitSliceLit(name string, ex *ast.CompositeLit, define bool) e
 }
 
 func (e *emitter) bindValue(name string, val ast.Expr, define bool) error {
+	if e.parallelIntNames[name] {
+		value, err := e.parallelValue(val)
+		if err != nil {
+			return err
+		}
+		e.bind(name, value, define)
+		return nil
+	}
 	if handled, err := e.bindArrayLen(name, val, define); handled {
 		return err
 	}
@@ -402,7 +413,7 @@ func (e *emitter) assign(st *ast.AssignStmt) error {
 		}
 	}
 	if len(st.Lhs) != 1 || len(st.Rhs) != 1 {
-		return e.refuse(st.Pos(), "multiple assignment not yet supported")
+		return e.parallelAssignment(st)
 	}
 	rhs := st.Rhs[0]
 	lhs := st.Lhs[0]
@@ -762,7 +773,13 @@ func (e *emitter) forStmtBody(st *ast.ForStmt) error {
 			// signed Go int, so it is emitted as i64. See
 			// countdownCounter for why the annotation is needed.
 			as := st.Init.(*ast.AssignStmt)
-			rhs, err := e.expr(as.Rhs[0])
+			render := e.expr
+			if e.parallelIntNames[name] {
+				// This path emits the binding directly, bypassing
+				// bindValue's signed expression for parallel targets.
+				render = e.parallelValue
+			}
+			rhs, err := render(as.Rhs[0])
 			if err != nil {
 				return err
 			}

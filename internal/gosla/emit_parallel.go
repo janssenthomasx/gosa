@@ -1,0 +1,155 @@
+package gosla
+
+import (
+	"go/ast"
+	"go/token"
+	"go/types"
+)
+
+func parallelScalar(t types.Type) string {
+	switch types.Unalias(t) {
+	case types.Typ[types.Int], types.Typ[types.UntypedInt]:
+		return "i64"
+	case types.Typ[types.Bool], types.Typ[types.UntypedBool]:
+		return "bool"
+	default:
+		return ""
+	}
+}
+
+type parallelSlot struct {
+	name, annotation, saved string
+	obj                     types.Object
+	define                  bool
+}
+
+func (e *emitter) parallelSlots(st *ast.AssignStmt) ([]parallelSlot, error) {
+	if len(st.Lhs) != len(st.Rhs) || (st.Tok != token.ASSIGN && st.Tok != token.DEFINE) {
+		return nil, e.refuse(st.Pos(), "multiple assignment not yet supported")
+	}
+	slots := make([]parallelSlot, len(st.Lhs))
+	for i, lhs := range st.Lhs {
+		id, ok := ast.Unparen(lhs).(*ast.Ident)
+		if !ok {
+			return nil, e.refuse(lhs.Pos(), "parallel assignment targets must be plain int or bool names")
+		}
+		target := &slots[i]
+		target.name = id.Name
+		if id.Name != "_" {
+			obj := e.info.Uses[id]
+			if def := e.info.Defs[id]; st.Tok == token.DEFINE && def != nil {
+				obj, target.define = def, true
+			}
+			if obj == nil || parallelScalar(obj.Type()) == "" {
+				return nil, e.refuse(id.Pos(), "parallel assignment currently requires int or bool targets")
+			}
+			target.obj = obj
+		}
+		target.annotation = parallelScalar(e.info.TypeOf(st.Rhs[i]))
+		if target.annotation == "" {
+			return nil, e.refuse(st.Rhs[i].Pos(), "parallel assignment currently requires int or bool right-hand values")
+		}
+	}
+	return slots, nil
+}
+
+// Parallel targets need distinct SLA locals even when their Go names
+// shadow each other. Prepare only supported scalar targets. Resolve by
+// object identity, not spelling, and keep the checked identifier nodes
+// themselves so their go/types entries and source positions still apply.
+func (e *emitter) prepareParallelLocals(file *ast.File) {
+	names := make(map[types.Object]string)
+	ast.Inspect(file, func(n ast.Node) bool {
+		st, ok := n.(*ast.AssignStmt)
+		if !ok || len(st.Lhs) < 2 || len(st.Lhs) != len(st.Rhs) {
+			return true
+		}
+		slots, err := e.parallelSlots(st)
+		if err != nil {
+			return true // emission reports the positioned refusal
+		}
+		for _, slot := range slots {
+			if slot.obj == nil || names[slot.obj] != "" {
+				continue
+			}
+			name := e.tmp()
+			names[slot.obj] = name
+			if parallelScalar(slot.obj.Type()) == "i64" {
+				if e.parallelIntNames == nil {
+					e.parallelIntNames = make(map[string]bool)
+				}
+				e.parallelIntNames[name] = true
+			}
+		}
+		return true
+	})
+	if len(names) == 0 {
+		return
+	}
+	ast.Inspect(file, func(n ast.Node) bool {
+		if id, ok := n.(*ast.Ident); ok {
+			obj := e.info.Defs[id]
+			if obj == nil {
+				obj = e.info.Uses[id]
+			}
+			if name := names[obj]; name != "" {
+				id.Name = name
+			}
+		}
+		return true
+	})
+}
+
+func (e *emitter) parallelAssignment(st *ast.AssignStmt) error {
+	slots, err := e.parallelSlots(st)
+	if err != nil {
+		return err
+	}
+
+	// Go evaluates the RHS expressions before assigning any left side.
+	// Plain names have no address/index expression to evaluate first.
+	for i, rhs := range st.Rhs {
+		target := &slots[i]
+		if _, isName := ast.Unparen(rhs).(*ast.Ident); target.name == "_" && isName {
+			continue // a discarded bare name has no evaluation effects
+		}
+		value, err := e.parallelValue(rhs)
+		if err != nil {
+			return err
+		}
+		if target.name == "_" {
+			e.line("let _ = %s;", value)
+			continue
+		}
+		target.saved = e.tmp()
+		e.line("let %s: %s = %s;", target.saved, target.annotation, value)
+	}
+	// Stores are left-to-right too (e.g. x, x = 1, 2). A := may
+	// reuse some old bindings; only actual definitions get a new let.
+	for _, target := range slots {
+		if target.name != "_" {
+			e.bind(target.name, target.saved, target.define)
+		}
+	}
+	return nil
+}
+
+func (e *emitter) parallelValue(x ast.Expr) (string, error) {
+	if c := e.info.Types[x].Value; c != nil {
+		if text := c.ExactString(); text != "-9223372036854775808" {
+			return text, nil
+		}
+		return "(-9223372036854775807 - 1)", nil
+	}
+	if e.nonconstantArrayLenOperand(x) != nil {
+		// The whole RHS is evaluated at its position, so it is safe to
+		// stage the array operand here, but not from a nested len.
+		name := e.tmp()
+		_, err := e.bindArrayLen(name, x, true)
+		return name + " as i64", err
+	}
+	if lenCall := e.firstNonconstantArrayLen(x); lenCall != nil {
+		return "", e.refuse(lenCall.Pos(), "nonconstant array len in a parallel assignment must be a whole right-hand expression and use int or bool elements")
+	}
+	return e.exprWithSignedInt(x)
+}

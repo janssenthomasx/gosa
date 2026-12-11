@@ -345,6 +345,39 @@ func main() {
 			fingerprint: "switch with init statement not yet supported",
 		},
 		{
+			name:        "parallel_assignment_does_not_approximate_index_eval_order",
+			source:      "package main\nfunc main() { arr := [2]int{8,9}; i := 0; i,arr[i] = 1,7; _,_ = i,arr[0] }\n",
+			fingerprint: "parallel assignment targets must be plain int or bool names",
+		},
+		{
+			name:        "parallel_assignment_field_target_remains_explicitly_unsupported",
+			source:      "package main\ntype Box struct { Value int }\nfunc main() { box := Box{Value:8}; i := 3; i,box.Value = 7,i; _,_ = i,box.Value }\n",
+			fingerprint: "parallel assignment targets must be plain int or bool names",
+		},
+		{
+			name:        "parallel_assignment_does_not_admit_array_moves",
+			source:      "package main\nfunc main() { a := [1]int{1}; b := [1]int{2}; a,b = b,a; _,_ = a[0],b[0] }\n",
+			fingerprint: "parallel assignment currently requires int or bool targets",
+		},
+		{
+			name:        "parallel_assignment_does_not_skip_unsupported_blank_value",
+			source:      "package main\nfunc main() { _,n := \"text\",7; _ = n }\n",
+			fingerprint: "parallel assignment currently requires int or bool right-hand values",
+		},
+		{
+			name:        "parallel_assignment_does_not_change_map_comma_ok_results",
+			source:      "package main\nfunc main() { m := make(map[int]int); v,ok := m[1]; _,_ = v,ok }\n",
+			fingerprint: "multiple assignment not yet supported",
+		},
+		{
+			name: "parallel_assignment_does_not_hoist_array_len_within_rhs",
+			source: goPrintProgram + `
+func dims() [2]int { fmt.Println(8); return [2]int{1,2} }
+func main() { n,q := len(dims())+1,6; fmt.Println(n); fmt.Println(q) }
+`,
+			fingerprint: "nonconstant array len in a parallel assignment must be a whole right-hand expression",
+		},
+		{
 			name:        "integer_range_typed_bound_does_not_silently_widen",
 			source:      "package main\nfunc main() { var n int32 = 2; for range n {} }\n",
 			fingerprint: "integer range bound currently requires int",
