@@ -39,30 +39,36 @@ func plainMapKey(x ast.Expr) string {
 	return ""
 }
 
-func (e *emitter) localStringIntMap(st ast.Stmt) *types.Var {
+func (e *emitter) localStringIntMap(st ast.Stmt) (*types.Var, mapLiteralSite) {
 	as, ok := st.(*ast.AssignStmt)
 	if !ok || as.Tok != token.DEFINE || len(as.Lhs) != 1 || len(as.Rhs) != 1 {
-		return nil
+		return nil, mapLiteralSite{}
 	}
 	id, ok := as.Lhs[0].(*ast.Ident)
 	if !ok || id.Name == "_" {
-		return nil
+		return nil, mapLiteralSite{}
+	}
+	v, ok := e.info.Defs[id].(*types.Var)
+	if !ok || !isStringIntMap(v.Type()) {
+		return nil, mapLiteralSite{}
+	}
+	if literal := e.stringIntMapLiteral(as.Rhs[0]); literal != nil {
+		if entries, err := e.mapLiteralEntries(literal); err == nil {
+			return v, mapLiteralSite{owner: id, entries: entries}
+		}
+		return nil, mapLiteralSite{}
 	}
 	call := asCall(as.Rhs[0])
 	if builtinName(call) != "make" || len(call.Args) != 1 {
-		return nil
+		return nil, mapLiteralSite{}
 	}
 	if _, ok := e.info.Uses[call.Fun.(*ast.Ident)].(*types.Builtin); !ok {
-		return nil
+		return nil, mapLiteralSite{}
 	}
 	if _, ok := call.Args[0].(*ast.MapType); !ok {
-		return nil
+		return nil, mapLiteralSite{}
 	}
-	v, ok := e.info.Defs[id].(*types.Var)
-	if ok && isStringIntMap(v.Type()) {
-		return v
-	}
-	return nil
+	return v, mapLiteralSite{}
 }
 
 func (e *emitter) mapIndexVar(x ast.Expr) (*ast.Ident, *types.Var) {
@@ -92,21 +98,31 @@ func (e *emitter) plainMapInt(x ast.Expr) bool {
 	return false
 }
 
-func (e *emitter) prepareMapCommaOK(file *ast.File) {
+func (e *emitter) prepareLocalMaps(file *ast.File) {
 	e.mapCommaOKSites = make(map[*ast.AssignStmt]mapLookupSite)
+	e.mapLiteralSites = make(map[*ast.AssignStmt]mapLiteralSite)
 	for _, decl := range file.Decls {
 		fn, ok := decl.(*ast.FuncDecl)
 		if !ok || fn.Recv != nil || fn.Body == nil {
 			continue
 		}
 		locals := make(map[string]*types.Var)
+		literals := make(map[*ast.AssignStmt]mapLiteralSite)
 		for _, stmt := range fn.Body.List {
-			if v := e.localStringIntMap(stmt); v != nil {
+			if v, literal := e.localStringIntMap(stmt); v != nil {
 				locals[v.Name()] = v
+				if literal.owner != nil {
+					literals[stmt.(*ast.AssignStmt)] = literal
+				}
 			}
 		}
 		if len(locals) != 0 {
 			e.checkMapLocalUses(fn, locals)
+			for stmt, site := range literals {
+				if v := locals[site.owner.Name]; v != nil && e.info.Defs[site.owner] == v {
+					e.mapLiteralSites[stmt] = site
+				}
+			}
 			e.recordMapLookupSites(fn.Body, locals)
 		}
 	}
@@ -186,7 +202,7 @@ func (e *emitter) recordMapLookupSites(stmt ast.Stmt, locals map[string]*types.V
 
 func (e *emitter) mapLookupSlots(st *ast.AssignStmt) ([]parallelSlot, error) {
 	if _, ok := e.mapCommaOKSites[st]; !ok {
-		return nil, e.refuse(st.Pos(), "multiple assignment not yet supported for this map comma-ok lookup: use plain literal keys on a non-escaping local make(map[string]int) and an ordinary short declaration")
+		return nil, e.refuse(st.Pos(), "multiple assignment not yet supported for this map comma-ok lookup: use plain literal keys on a non-escaping local make(map[string]int) or supported map literal, and an ordinary short declaration")
 	}
 	slots := make([]parallelSlot, 2)
 	expected := [2]types.Type{types.Typ[types.Int], types.Typ[types.Bool]}

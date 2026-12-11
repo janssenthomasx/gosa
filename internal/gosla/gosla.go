@@ -53,8 +53,9 @@ type emitter struct {
 	signedIntOperands bool            // preserve Go int in a context with known signed scalar types
 	signedLocalNames  map[string]bool // Go int locals prepared for scalar assignment or an initializer
 
-	literalIntLocals map[*types.Var]bool               // emitted direct integer-literal int bindings
-	mapCommaOKSites  map[*ast.AssignStmt]mapLookupSite // proved local map lookup statements
+	literalIntLocals map[*types.Var]bool                // emitted direct integer-literal int bindings
+	mapCommaOKSites  map[*ast.AssignStmt]mapLookupSite  // proved local map lookup statements
+	mapLiteralSites  map[*ast.AssignStmt]mapLiteralSite // proved resident map literals
 }
 
 func (e *emitter) refuse(pos token.Pos, format string, args ...any) *Refusal {
@@ -118,7 +119,7 @@ func Transpile(path string) (string, error) {
 	if err := e.refuseInterfaces(); err != nil {
 		return "", err
 	}
-	e.prepareMapCommaOK(file)
+	e.prepareLocalMaps(file)
 	e.prepareScalarLocals(file)
 	for _, decl := range file.Decls {
 		switch d := decl.(type) {

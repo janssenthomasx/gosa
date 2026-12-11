@@ -425,8 +425,7 @@ func (e *emitter) bindMake(name string, c *ast.CallExpr, define bool) error {
 	case *types.Chan:
 		return e.makeChan(name, c, define)
 	case *types.Map:
-		e.useMap = true
-		e.bind(name, "HashMap::new()", define)
+		e.bindNewMap(name, define)
 		return nil
 	default:
 		return e.refuse(c.Pos(), "make of %T not yet supported", ct.Underlying())
@@ -494,6 +493,9 @@ func (e *emitter) assign(st *ast.AssignStmt) error {
 	switch lt := lhs.(type) {
 	case *ast.Ident:
 		if st.Tok == token.DEFINE {
+			if literal := e.stringIntMapLiteral(rhs); literal != nil {
+				return e.assignMapLiteral(st, literal)
+			}
 			if err := e.bindValue(lt.Name, rhs, true); err != nil {
 				return err
 			}

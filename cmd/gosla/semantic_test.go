@@ -1044,6 +1044,109 @@ func main() {
 			fingerprint: "non-escaping local make(map[string]int)",
 		},
 		{
+			name: "map_literal_refuses_calculated_keys_instead_of_dropping_effects",
+			source: goPrintProgram + `
+func key() string { fmt.Println(88); return "key" }
+func main() {
+    m := map[string]int{key(): 7}
+    fmt.Println(m["key"])
+}
+`,
+			fingerprint: "local map literal keys currently require unescaped quoted string literals",
+		},
+		{
+			name: "map_literal_refuses_calculated_integer_values",
+			source: goPrintProgram + `
+func marker() int { fmt.Println(88); return 7 }
+func main() {
+    m := map[string]int{"key": marker()}
+    fmt.Println(m["key"])
+}
+`,
+			fingerprint: "local map literal values currently require signed decimal integer literals",
+		},
+		{
+			name: "map_literal_refuses_escaped_keys_outside_the_plain_string_profile",
+			source: goPrintProgram + `
+func main() {
+    m := map[string]int{"\x6bey": 7}
+    fmt.Println(m["key"])
+}
+`,
+			fingerprint: "local map literal keys currently require unescaped quoted string literals",
+		},
+		{
+			name: "map_literal_does_not_admit_aliases",
+			source: goPrintProgram + `
+func main() {
+    m := map[string]int{"key": 7}
+    other := m
+    fmt.Println(other["key"])
+}
+`,
+			fingerprint: "map literal requires a fresh, non-escaping local",
+		},
+		{
+			name: "map_literal_cannot_rebind_the_owner",
+			source: goPrintProgram + `
+func main() {
+    m := map[string]int{"key": 7}
+    m = make(map[string]int)
+    fmt.Println(m["key"])
+}
+`,
+			fingerprint: "map literal requires a fresh, non-escaping local",
+		},
+		{
+			name: "map_literal_does_not_replace_an_existing_map",
+			source: goPrintProgram + `
+func main() {
+    m := make(map[string]int)
+    m["key"] = 6
+    m = map[string]int{"key": 7}
+    fmt.Println(m["key"])
+}
+`,
+			fingerprint: "composite literal of *types.Map not yet supported",
+		},
+		{
+			name: "map_literal_does_not_introduce_a_map_return_abi",
+			source: goPrintProgram + `
+func fresh() map[string]int { return map[string]int{"key": 7} }
+func main() { fmt.Println(fresh()["key"]) }
+`,
+			fingerprint: "composite literal of *types.Map not yet supported",
+		},
+		{
+			name: "map_literal_keeps_other_map_layouts_refused",
+			source: goPrintProgram + `
+func main() {
+    m := map[int]int{1: 7}
+    fmt.Println(m[1])
+}
+`,
+			fingerprint: "composite literal of *types.Map not yet supported",
+		},
+		{
+			name: "map_literal_keeps_nested_initialization_refused",
+			source: goPrintProgram + `
+func main() {
+    if true { m := map[string]int{"key": 7}; fmt.Println(m["key"]) }
+}
+`,
+			fingerprint: "declared directly in the function body",
+		},
+		{
+			name: "map_literal_keeps_var_initialization_refused",
+			source: goPrintProgram + `
+func main() {
+    var m = map[string]int{"key": 7}
+    fmt.Println(m["key"])
+}
+`,
+			fingerprint: "composite literal of *types.Map not yet supported",
+		},
+		{
 			name: "parallel_assignment_does_not_hoist_array_len_within_rhs",
 			source: goPrintProgram + `
 func dims() [2]int { fmt.Println(8); return [2]int{1,2} }
