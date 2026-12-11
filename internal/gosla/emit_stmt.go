@@ -442,6 +442,9 @@ func (e *emitter) assign(st *ast.AssignStmt) error {
 		if call, callee, sig := e.localScalarTupleCall(st.Rhs[0]); call != nil {
 			return e.assignScalarTuple(st, call, callee, sig)
 		}
+		if e.stringIntMapLookup(st) != nil {
+			return e.assignMapLookup(st)
+		}
 		if len(st.Lhs) > 1 && e.multiResultCall(st.Rhs[0]) != nil {
 			return e.refuse(st.Rhs[0].Pos(), "multiple assignment not yet supported except for a direct local two-scalar call")
 		}

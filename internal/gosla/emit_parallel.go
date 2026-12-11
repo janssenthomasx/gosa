@@ -92,6 +92,8 @@ func (e *emitter) prepareScalarLocals(file *ast.File) {
 			} else if len(st.Lhs) == 2 && len(st.Rhs) == 1 {
 				if call, _, _ := e.localScalarTupleCall(st.Rhs[0]); call != nil {
 					slots, _ = e.tupleAssignmentSlots(st)
+				} else if _, ok := e.mapCommaOKSites[st]; ok {
+					slots, _ = e.mapLookupSlots(st)
 				}
 			}
 		case *ast.IfStmt:

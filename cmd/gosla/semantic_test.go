@@ -900,6 +900,150 @@ func main() { var value struct { Count int }; fmt.Println(value.Count) }
 			fingerprint: "multiple assignment not yet supported",
 		},
 		{
+			name: "map_comma_ok_rejects_an_aliased_receiver",
+			source: goPrintProgram + `
+func main() {
+    m := make(map[string]int)
+    m["key"] = 0
+    alias := m
+    v,ok := m["key"]
+    fmt.Println(v);fmt.Println(ok);fmt.Println(alias["key"])
+}
+`,
+			fingerprint: "non-escaping local make(map[string]int)",
+		},
+		{
+			name: "map_comma_ok_rejects_a_rebound_local",
+			source: goPrintProgram + `
+func main() {
+    m := make(map[string]int)
+    m["key"] = 0
+    m = make(map[string]int)
+    v,ok := m["key"]
+    fmt.Println(v);fmt.Println(ok)
+}
+`,
+			fingerprint: "non-escaping local make(map[string]int)",
+		},
+		{
+			name: "map_comma_ok_does_not_lower_computed_keys",
+			source: goPrintProgram + `
+func key() string { fmt.Println(88); return "item" }
+func main() {
+    m := make(map[string]int)
+    m["item"] = 0
+    v,ok := m[key()]
+    fmt.Println(v);fmt.Println(ok)
+}
+`,
+			fingerprint: "plain literal keys",
+		},
+		{
+			name: "map_comma_ok_does_not_change_capacity_argument_evaluation",
+			source: goPrintProgram + `
+func hint() int { fmt.Println(88); return 2 }
+func main() {
+    m := make(map[string]int, hint())
+    m["item"] = 0
+    v,ok := m["item"]
+    fmt.Println(v);fmt.Println(ok)
+}
+`,
+			fingerprint: "non-escaping local make(map[string]int)",
+		},
+		{
+			name: "map_comma_ok_does_not_retype_computed_slot_writes",
+			source: goPrintProgram + `
+func main() {
+    m := make(map[string]int)
+    xs := []int{2,4}
+    m["item"] = len(xs)
+    v,ok := m["item"]
+    fmt.Println(v);fmt.Println(ok)
+}
+`,
+			fingerprint: "non-escaping local make(map[string]int)",
+		},
+		{
+			name: "map_comma_ok_does_not_mix_existing_targets",
+			source: goPrintProgram + `
+func main() {
+    m := make(map[string]int)
+    m["item"] = 7
+    v := 0
+    v,ok := m["item"]
+    fmt.Println(v);fmt.Println(ok)
+}
+`,
+			fingerprint: "map comma-ok lookup currently requires fresh int/bool targets",
+		},
+		{
+			name: "map_comma_ok_is_not_an_existing_assignment",
+			source: goPrintProgram + `
+func main() {
+    m := make(map[string]int)
+    m["item"] = 7
+    v := 0
+    ok := false
+    v,ok = m["item"]
+    fmt.Println(v);fmt.Println(ok)
+}
+`,
+			fingerprint: "ordinary short declaration",
+		},
+		{
+			name: "map_comma_ok_does_not_shadow_a_non_scalar_owner",
+			source: goPrintProgram + `
+func main() {
+    m := make(map[string]int)
+    m["item"] = 7
+    v := "outer"
+    { v,ok := m["item"]; fmt.Println(v);fmt.Println(ok) }
+    fmt.Println(v)
+}
+`,
+			fingerprint: "fresh int/bool targets or blanks without non-scalar shadowing",
+		},
+		{
+			name: "map_comma_ok_does_not_expand_selection_initializers",
+			source: goPrintProgram + `
+func main() {
+    m := make(map[string]int)
+    m["item"] = 7
+    if v,ok := m["item"]; ok { fmt.Println(v) }
+}
+`,
+			fingerprint: "if with init statement not yet supported",
+		},
+		{
+			name: "map_comma_ok_does_not_accept_a_captured_receiver",
+			source: goPrintProgram + `
+func main() {
+    m := make(map[string]int)
+    m["item"] = 7
+    v,ok := m["item"]
+    fmt.Println(v);fmt.Println(ok)
+    report := func() { fmt.Println(m["item"]) }
+    report()
+}
+`,
+			fingerprint: "non-escaping local make(map[string]int)",
+		},
+		{
+			name: "map_comma_ok_keeps_unprepared_owner_shadow_rejected",
+			source: goPrintProgram + `
+func main() {
+    m := make(map[string]int)
+    m["item"] = 7
+    v,ok := m["item"]
+    fmt.Println(v);fmt.Println(ok)
+    { m := 9; fmt.Println(m) }
+    fmt.Println(m["item"])
+}
+`,
+			fingerprint: "non-escaping local make(map[string]int)",
+		},
+		{
 			name: "parallel_assignment_does_not_hoist_array_len_within_rhs",
 			source: goPrintProgram + `
 func dims() [2]int { fmt.Println(8); return [2]int{1,2} }
