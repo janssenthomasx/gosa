@@ -487,6 +487,9 @@ func (e *emitter) assign(st *ast.AssignStmt) error {
 			return e.bindValue(lt.Name, rhs, true)
 		}
 		if st.Tok == token.ASSIGN {
+			if handled, err := e.assignOrderedIntLength(lt, rhs); handled {
+				return err
+			}
 			return e.bindValue(lt.Name, rhs, false)
 		}
 		// compound assignment on a plain variable

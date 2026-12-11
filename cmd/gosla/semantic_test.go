@@ -737,13 +737,55 @@ func main(){fmt.Println(value())}
 			fingerprint: "unsupported result type",
 		},
 		{
-			name: "named_result_assignment_does_not_use_return_only_staging",
+			name: "named_int_assignment_remains_fail_closed_for_division",
 			source: goPrintProgram + `
 func dims() [2]int { fmt.Println(7); return [2]int{3,4} }
-func value() (out int) { out = len(dims())+1; return }
+func value() (out int) { out = len(dims())/2; return }
+func main() { fmt.Println(value()) }
+`,
+			fingerprint: "nonconstant array len in a signed int assignment requires supported ordered int arithmetic",
+		},
+		{
+			name: "named_int_compound_assignment_does_not_use_plain_staging",
+			source: goPrintProgram + `
+func dims() [2]int { fmt.Println(7); return [2]int{3,4} }
+func value() (out int) { out += len(dims())+1; return }
 func main() { fmt.Println(value()) }
 `,
 			fingerprint: "nonconstant array len in a named int result must be the whole value",
+		},
+		{
+			name: "parallel_assignment_does_not_use_plain_nested_len_staging",
+			source: goPrintProgram + `
+func dims() [2]int { fmt.Println(7); return [2]int{3,4} }
+func value() (out int) {
+    ok:=false
+    out,ok=len(dims())+1,true
+    fmt.Println(ok)
+    return
+}
+func main() { fmt.Println(value()) }
+`,
+			fingerprint: "nonconstant array len in a parallel assignment must be a whole right-hand expression",
+		},
+		{
+			name: "named_int_assignment_does_not_hoist_lazy_call_argument",
+			source: goPrintProgram + `
+func dims() [2]int { fmt.Println(7); return [2]int{3,4} }
+func choose(b bool) int {fmt.Println(b);return 8}
+func value(take bool) (out int) {out=choose(take&&len(dims())==2);return}
+func main() { fmt.Println(value(false));fmt.Println(value(true)) }
+`,
+			fingerprint: "nonconstant array len in a signed int assignment requires supported ordered int arithmetic",
+		},
+		{
+			name: "ordered_signed_int_assignment_does_not_skip_live_channel_return_guard",
+			source: goPrintProgram + `
+func dims() [2]int { fmt.Println(7); return [2]int{3,4} }
+func value() (out int) {ch:=make(chan int,1);close(ch);out=len(dims())+1;return}
+func main() { fmt.Println(value()) }
+`,
+			fingerprint: "return with live goroutines/channels not yet supported",
 		},
 		{
 			name: "named_int_return_does_not_hoist_lazy_call_argument",

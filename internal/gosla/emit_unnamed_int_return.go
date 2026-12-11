@@ -10,13 +10,13 @@ const orderedUnnamedIntReturnMessage = "nonconstant array len in an unnamed int 
 
 // Keep the previous expression renderer for every unaffected return.
 func (e *emitter) unnamedIntReturnValue(x ast.Expr) (string, error) {
-	if call := e.firstReachableReturnArrayLen(x); call != nil {
-		return e.stageOrderedIntReturn(x, call.Pos(), orderedUnnamedIntReturnMessage)
+	if call := e.firstReachableArrayLen(x); call != nil {
+		return e.stageOrderedIntValue(x, call.Pos(), orderedUnnamedIntReturnMessage)
 	}
 	return e.expr(x)
 }
 
-func (e *emitter) firstReachableReturnArrayLen(x ast.Expr) *ast.CallExpr {
+func (e *emitter) firstReachableArrayLen(x ast.Expr) *ast.CallExpr {
 	var found *ast.CallExpr
 	ast.Inspect(x, func(n ast.Node) bool {
 		if found != nil {

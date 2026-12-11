@@ -13,13 +13,13 @@ const orderedNamedIntReturnMessage = "nonconstant array len in a named int resul
 func (e *emitter) namedReturnValue(x ast.Expr) (string, error) {
 	if e.fnNamedResult.annotation == "i64" && e.info.Types[x].Value == nil && e.nonconstantArrayLenOperand(x) == nil {
 		if call := e.firstNonconstantArrayLen(x); call != nil {
-			return e.stageOrderedIntReturn(x, call.Pos(), orderedNamedIntReturnMessage)
+			return e.stageOrderedIntValue(x, call.Pos(), orderedNamedIntReturnMessage)
 		}
 	}
 	return e.namedResultValue(x)
 }
 
-func (e *emitter) stageOrderedIntReturn(x ast.Expr, lenPos token.Pos, message string) (string, error) {
+func (e *emitter) stageOrderedIntValue(x ast.Expr, lenPos token.Pos, message string) (string, error) {
 	if parallelScalar(e.info.TypeOf(x)) != "i64" {
 		return "", e.refuse(lenPos, "%s", message)
 	}
@@ -49,7 +49,7 @@ func (e *emitter) stageOrderedIntReturn(x ast.Expr, lenPos token.Pos, message st
 			if ex.Op != token.SUB {
 				return "", e.refuse(lenPos, "%s", message)
 			}
-			operand, err := e.stageOrderedIntReturn(ex.X, lenPos, message)
+			operand, err := e.stageOrderedIntValue(ex.X, lenPos, message)
 			if err != nil {
 				return "", err
 			}
@@ -58,11 +58,11 @@ func (e *emitter) stageOrderedIntReturn(x ast.Expr, lenPos token.Pos, message st
 			if ex.Op != token.ADD && ex.Op != token.SUB && ex.Op != token.MUL {
 				return "", e.refuse(lenPos, "%s", message)
 			}
-			left, err := e.stageOrderedIntReturn(ex.X, lenPos, message)
+			left, err := e.stageOrderedIntValue(ex.X, lenPos, message)
 			if err != nil {
 				return "", err
 			}
-			right, err := e.stageOrderedIntReturn(ex.Y, lenPos, message)
+			right, err := e.stageOrderedIntValue(ex.Y, lenPos, message)
 			if err != nil {
 				return "", err
 			}
