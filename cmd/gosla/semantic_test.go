@@ -406,6 +406,20 @@ func main() { switch n:=2; n { case len(dims()): fmt.Println(7) } }
 			fingerprint: "multiple results not yet supported",
 		},
 		{
+			name:        "named_int_naked_return_does_not_skip_live_channel_guard",
+			source:      "package main\nfunc value() (n int) { ch:=make(chan int,1); close(ch); n=7; return }\nfunc main() { _=value() }\n",
+			fingerprint: "return with live goroutines/channels not yet supported",
+		},
+		{
+			name: "named_int_return_does_not_drop_nested_effectful_array_length",
+			source: goPrintProgram + `
+func dims() [2]int { fmt.Println(7); return [2]int{3,4} }
+func value() (out int) { return len(dims())+1 }
+func main() { fmt.Println(value()) }
+`,
+			fingerprint: "nonconstant array len in a named int result must be the whole value",
+		},
+		{
 			name:        "parallel_assignment_does_not_approximate_index_eval_order",
 			source:      "package main\nfunc main() { arr := [2]int{8,9}; i := 0; i,arr[i] = 1,7; _,_ = i,arr[0] }\n",
 			fingerprint: "parallel assignment targets must be plain int or bool names",

@@ -53,14 +53,31 @@ func (e *emitter) parallelSlots(st *ast.AssignStmt) ([]parallelSlot, error) {
 	return slots, nil
 }
 
-// Scalar assignment and initializer locals need distinct SLA names even
+// Prepared scalar locals and result slots need distinct SLA names even
 // when their Go names shadow each other. Resolve by object identity, not
 // spelling, and keep the checked identifier nodes and source positions.
 func (e *emitter) prepareScalarLocals(file *ast.File) {
 	names := make(map[types.Object]string)
+	reserve := func(obj types.Object) {
+		if obj == nil || names[obj] != "" {
+			return
+		}
+		name := e.tmp()
+		names[obj] = name
+		if parallelScalar(obj.Type()) == "i64" {
+			if e.signedLocalNames == nil {
+				e.signedLocalNames = make(map[string]bool)
+			}
+			e.signedLocalNames[name] = true
+		}
+	}
 	ast.Inspect(file, func(n ast.Node) bool {
 		var slots []parallelSlot
 		switch st := n.(type) {
+		case *ast.FuncDecl:
+			if id := e.namedIntResult(st); id != nil && id.Name != "_" {
+				reserve(e.info.Defs[id])
+			}
 		case *ast.AssignStmt:
 			if len(st.Lhs) >= 2 && len(st.Lhs) == len(st.Rhs) {
 				slots, _ = e.parallelSlots(st)
@@ -71,17 +88,7 @@ func (e *emitter) prepareScalarLocals(file *ast.File) {
 			slots, _ = e.selectionInitSlots(st.Init)
 		}
 		for _, slot := range slots {
-			if slot.obj == nil || names[slot.obj] != "" {
-				continue
-			}
-			name := e.tmp()
-			names[slot.obj] = name
-			if parallelScalar(slot.obj.Type()) == "i64" {
-				if e.signedLocalNames == nil {
-					e.signedLocalNames = make(map[string]bool)
-				}
-				e.signedLocalNames[name] = true
-			}
+			reserve(slot.obj)
 		}
 		return true
 	})
@@ -137,6 +144,10 @@ func (e *emitter) parallelAssignment(st *ast.AssignStmt) error {
 }
 
 func (e *emitter) parallelValue(x ast.Expr) (string, error) {
+	return e.signedScalarValue(x, "nonconstant array len in a parallel assignment must be a whole right-hand expression and use int or bool elements")
+}
+
+func (e *emitter) signedScalarValue(x ast.Expr, nestedLenMessage string) (string, error) {
 	if c := e.info.Types[x].Value; c != nil {
 		if text := c.ExactString(); text != "-9223372036854775808" {
 			return text, nil
@@ -144,14 +155,14 @@ func (e *emitter) parallelValue(x ast.Expr) (string, error) {
 		return "(-9223372036854775807 - 1)", nil
 	}
 	if e.nonconstantArrayLenOperand(x) != nil {
-		// The whole RHS is evaluated at its position, so it is safe to
+		// The whole value is evaluated at its position, so it is safe to
 		// stage the array operand here, but not from a nested len.
 		name := e.tmp()
 		_, err := e.bindArrayLen(name, x, true)
 		return name + " as i64", err
 	}
 	if lenCall := e.firstNonconstantArrayLen(x); lenCall != nil {
-		return "", e.refuse(lenCall.Pos(), "nonconstant array len in a parallel assignment must be a whole right-hand expression and use int or bool elements")
+		return "", e.refuse(lenCall.Pos(), "%s", nestedLenMessage)
 	}
 	return e.exprWithSignedInt(x)
 }

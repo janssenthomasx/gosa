@@ -170,6 +170,8 @@ func (e *emitter) stmt(s ast.Stmt) error {
 		if len(st.Results) == 0 {
 			if e.fnIsMain {
 				e.line("return 0;")
+			} else if e.fnNamedInt != "" {
+				e.line("return %s;", e.fnNamedInt)
 			} else {
 				e.line("return;")
 			}
@@ -185,7 +187,9 @@ func (e *emitter) stmt(s ast.Stmt) error {
 		// field-by-field copy for Vec<Str> elements).
 		var v string
 		var err error
-		if e.fnRetStr && e.isString(e.info.TypeOf(st.Results[0])) {
+		if e.fnNamedInt != "" {
+			v, err = e.namedIntValue(st.Results[0])
+		} else if e.fnRetStr && e.isString(e.info.TypeOf(st.Results[0])) {
 			v, err = e.strExpr(st.Results[0])
 		} else {
 			v, err = e.expr(st.Results[0])
@@ -339,7 +343,11 @@ func (e *emitter) emitSliceLit(name string, ex *ast.CompositeLit, define bool) e
 
 func (e *emitter) bindValue(name string, val ast.Expr, define bool) error {
 	if e.signedLocalNames[name] {
-		value, err := e.parallelValue(val)
+		render := e.parallelValue
+		if name == e.fnNamedInt {
+			render = e.namedIntValue
+		}
+		value, err := render(val)
 		if err != nil {
 			return err
 		}
@@ -483,7 +491,11 @@ func (e *emitter) assign(st *ast.AssignStmt) error {
 			e.line("%s = str_concat(%s, %s);", lt.Name, lv, rv)
 			return nil
 		}
-		v, err := e.expr(rhs)
+		render := e.expr
+		if lt.Name == e.fnNamedInt {
+			render = e.namedIntValue
+		}
+		v, err := render(rhs)
 		if err != nil {
 			return err
 		}
