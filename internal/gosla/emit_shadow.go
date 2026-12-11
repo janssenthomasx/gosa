@@ -51,7 +51,7 @@ func (e *emitter) prepareBareScalarShadows(file *ast.File, names map[types.Objec
 }
 
 // Match a single short declaration or an explicit, ungrouped typed var.
-// The caller uses the checked object to restrict these to int/bool.
+// The caller uses the checked object to restrict the admitted types.
 func bareScalarDeclIdent(stmt ast.Stmt) *ast.Ident {
 	switch st := stmt.(type) {
 	case *ast.AssignStmt:
