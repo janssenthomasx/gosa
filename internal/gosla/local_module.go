@@ -4,6 +4,7 @@ import (
 	"errors"
 	"go/ast"
 	"go/parser"
+	"go/token"
 	"go/types"
 	"io"
 	"io/fs"
@@ -14,11 +15,13 @@ import (
 )
 
 type projectLeaf struct {
-	pkg    *types.Package
-	file   *ast.File
-	decl   *ast.FuncDecl
-	fn     *types.Func
-	target string
+	pkg      *types.Package
+	file     *ast.File
+	decl     *ast.FuncDecl
+	fn       *types.Func
+	target   string
+	depInit  projectInitializer
+	mainInit projectInitializer
 }
 
 type projectLeafImporter struct {
@@ -141,16 +144,7 @@ func hasProjectDirective(file *ast.File) bool {
 	return false
 }
 
-func projectInit(file *ast.File) *ast.FuncDecl {
-	for _, decl := range file.Decls {
-		if fn, ok := decl.(*ast.FuncDecl); ok && fn.Recv == nil && fn.Name.Name == "init" {
-			return fn
-		}
-	}
-	return nil
-}
-
-func (e *emitter) loadProjectLeaf(mainFile *ast.File, path string) (*projectLeaf, error) {
+func (e *emitter) loadProjectLeaf(mainFile *ast.File, path string, fallback types.Importer) (*projectLeaf, error) {
 	// Do not look for a module beside ordinary unqualified std imports.
 	hasPath := false
 	for _, spec := range mainFile.Imports {
@@ -201,8 +195,9 @@ func (e *emitter) loadProjectLeaf(mainFile *ast.File, path string) (*projectLeaf
 		mainErr != nil || !mainInfo.Mode().IsRegular() {
 		return nil, e.refuse(pos, "local module profile requires one regular root main.go")
 	}
-	if init := projectInit(mainFile); init != nil {
-		return nil, e.refuse(init.Pos(), "init functions are outside the pure local module profile")
+	mainInit, err := e.projectInit(mainFile)
+	if err != nil {
+		return nil, err
 	}
 	if hasProjectDirective(mainFile) {
 		return nil, e.refuse(pos, "compiler directives are outside the pure local module profile")
@@ -227,19 +222,67 @@ func (e *emitter) loadProjectLeaf(mainFile *ast.File, path string) (*projectLeaf
 	if err != nil {
 		return nil, e.refuse(pos, "local package Go syntax: %v", err)
 	}
-	if init := projectInit(file); init != nil {
-		return nil, e.refuse(init.Pos(), "init functions are outside the pure local module profile")
+	depInit, err := e.projectInit(file)
+	if err != nil {
+		return nil, err
 	}
-	if file.Name.Name == "main" || len(file.Imports) != 0 || hasProjectDirective(file) || len(file.Decls) != 1 {
-		return nil, e.refuse(file.Pos(), "local module companion requires one pure scalar function, without imports, globals or compiler directives")
+	initProfile := mainInit != nil || depInit != nil
+	if initProfile {
+		for _, spec := range mainFile.Imports {
+			if spec != imported && !plainProjectFmt(spec) {
+				return nil, e.refuse(spec.Pos(), "local module init permits only the companion and ordinary fmt imports in main")
+			}
+		}
 	}
-	decl, ok := file.Decls[0].(*ast.FuncDecl)
-	if !ok || decl.Recv != nil || !ast.IsExported(decl.Name.Name) || decl.Type.TypeParams != nil ||
+	// Preserve the exact one-declaration pure companion profile when it
+	// has no initializer. Otherwise only fmt can accompany its init.
+	const shape = "local module companion requires one pure scalar function, without imports, globals or compiler directives"
+	badCompanion := func() error {
+		if depInit != nil {
+			return e.refuse(file.Pos(), "%s (except fmt for a supported init)", shape)
+		}
+		return e.refuse(file.Pos(), shape)
+	}
+	if file.Name.Name == "main" || hasProjectDirective(file) {
+		return nil, badCompanion()
+	}
+	var decl *ast.FuncDecl
+	if depInit == nil {
+		if len(file.Imports) != 0 || len(file.Decls) != 1 {
+			return nil, badCompanion()
+		}
+		var ok bool
+		decl, ok = file.Decls[0].(*ast.FuncDecl)
+		if !ok {
+			return nil, e.refuse(file.Decls[0].Pos(), "local module companion requires one exported plain int/bool function with a single return")
+		}
+	} else {
+		if len(file.Imports) > 1 || (len(file.Imports) == 1 && !plainProjectFmt(file.Imports[0])) {
+			return nil, badCompanion()
+		}
+		for _, d := range file.Decls {
+			if g, ok := d.(*ast.GenDecl); ok && g.Tok == token.IMPORT && len(g.Specs) == 1 {
+				continue
+			}
+			if d == depInit {
+				continue
+			}
+			fn, ok := d.(*ast.FuncDecl)
+			if !ok || decl != nil {
+				return nil, badCompanion()
+			}
+			decl = fn
+		}
+		if decl == nil {
+			return nil, badCompanion()
+		}
+	}
+	if decl.Recv != nil || !ast.IsExported(decl.Name.Name) || decl.Type.TypeParams != nil ||
 		decl.Body == nil || len(decl.Body.List) != 1 || decl.Type.Results == nil ||
 		len(decl.Type.Results.List) != 1 || len(decl.Type.Results.List[0].Names) != 0 {
-		return nil, e.refuse(file.Decls[0].Pos(), "local module companion requires one exported plain int/bool function with a single return")
+		return nil, e.refuse(decl.Pos(), "local module companion requires one exported plain int/bool function with a single return")
 	}
-	cfg := types.Config{}
+	cfg := types.Config{Importer: fallback}
 	pkg, err := cfg.Check(importPath, e.fset, []*ast.File{file}, e.info)
 	if err != nil {
 		return nil, e.refuse(file.Pos(), "go/types: %s", err)
@@ -259,7 +302,10 @@ func (e *emitter) loadProjectLeaf(mainFile *ast.File, path string) (*projectLeaf
 			}
 		}
 	}
-	return &projectLeaf{pkg: pkg, file: file, decl: decl, fn: e.info.Defs[decl.Name].(*types.Func)}, nil
+	return &projectLeaf{
+		pkg: pkg, file: file, decl: decl, fn: e.info.Defs[decl.Name].(*types.Func),
+		depInit: projectInitializer{decl: depInit}, mainInit: projectInitializer{decl: mainInit},
+	}, nil
 }
 
 func (e *emitter) localModuleSelector(sel *ast.SelectorExpr) bool {

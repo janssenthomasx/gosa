@@ -118,10 +118,6 @@ import ("fmt"; "example.test/gsa_c08/mathbox")
 		name, main, leaf, want, fingerprint string
 		moreFile                            bool
 	}{
-		{name: "main_init", main: head + "func init(){fmt.Println(8)}\nfunc main(){fmt.Println(mathbox.Score(7))}\n",
-			leaf: pure, want: "8\n7\n", fingerprint: "init functions are outside the pure local module profile"},
-		{name: "dependency_init", main: normal, leaf: "package mathbox\nimport \"fmt\"\nfunc init(){fmt.Println(8)}\nfunc Score(n int) int{return n}\n",
-			want: "8\n7\n", fingerprint: "init functions are outside the pure local module profile"},
 		{name: "dependency_global", main: normal, leaf: "package mathbox\nvar n = 7\nfunc Score(k int) int{return n+k}\n",
 			want: "14\n", fingerprint: "without imports, globals or compiler directives"},
 		{name: "dependency_build_directive", main: normal, leaf: "//go:build !ignore\n\n" + pure,
@@ -134,6 +130,24 @@ import ("fmt"; "example.test/gsa_c08/mathbox")
 			leaf: pure, want: "8\n7\n", fingerprint: "local module call arguments currently require pure int/bool expressions"},
 		{name: "unqualified_dot_import", main: "package main\nimport (\"fmt\"; . \"example.test/gsa_c08/mathbox\")\nfunc main(){fmt.Println(Score(7))}\n",
 			leaf: pure, want: "7\n", fingerprint: "local module package requires a named qualified import"},
+		{name: "multiple_main_initializers", main: head + "func init(){fmt.Println(8)}\nfunc init(){fmt.Println(9)}\nfunc main(){fmt.Println(mathbox.Score(7))}\n",
+			leaf: pure, want: "8\n9\n7\n", fingerprint: "at most one init per package"},
+		{name: "multiple_companion_initializers", main: normal,
+			leaf: "package mathbox\nimport \"fmt\"\nfunc init(){fmt.Println(8)}\nfunc Score(n int) int {return n}\nfunc init(){fmt.Println(9)}\n",
+			want: "8\n9\n7\n", fingerprint: "at most one init per package"},
+		{name: "computed_init_argument", main: head + "func mark() int{fmt.Println(8);return 9}\nfunc init(){fmt.Println(mark())}\nfunc main(){fmt.Println(mathbox.Score(7))}\n",
+			leaf: pure, want: "8\n9\n7\n", fingerprint: "init body requires only fmt.Println"},
+		{name: "wide_print_in_init", main: head + "func init(){fmt.Println(8,9)}\nfunc main(){fmt.Println(mathbox.Score(7))}\n",
+			leaf: pure, want: "8 9\n7\n", fingerprint: "init body requires only fmt.Println"},
+		{name: "referenced_entry_would_repeat_init", main: head + "func init(){fmt.Println(8)}\nfunc callback(){main()}\nfunc main(){fmt.Println(mathbox.Score(7))}\n",
+			leaf: pure, want: "8\n7\n", fingerprint: "source references to the main entry function"},
+		{name: "unresolved_additional_main_import", main: "package main\nimport (\"fmt\"; _ \"strings\"; \"example.test/gsa_c08/mathbox\")\nfunc init(){fmt.Println(8)}\nfunc main(){fmt.Println(mathbox.Score(7))}\n",
+			leaf: pure, want: "8\n7\n", fingerprint: "init permits only the companion and ordinary fmt imports"},
+		{name: "alias_of_standard_fmt_in_companion_init", main: normal,
+			leaf: "package mathbox\nimport f \"fmt\"\nfunc init(){f.Println(8)}\nfunc Score(n int) int{return n}\n",
+			want: "8\n7\n", fingerprint: "except fmt for a supported init"},
+		{name: "package_variable_initializer", main: head + "var score=mathbox.Score(7)\nfunc init(){fmt.Println(8)}\nfunc main(){fmt.Println(score)}\n",
+			leaf: pure, want: "8\n7\n", fingerprint: "top-level var declarations not yet supported"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

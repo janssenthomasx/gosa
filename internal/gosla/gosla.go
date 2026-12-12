@@ -104,12 +104,12 @@ func Transpile(path string) (string, error) {
 		sourceNames: make(map[string]bool),
 		funcDecls:   make(map[*types.Func]*ast.FuncDecl),
 	}
-	leaf, err := e.loadProjectLeaf(file, path)
+	conf := types.Config{Importer: importer.Default()}
+	leaf, err := e.loadProjectLeaf(file, path, conf.Importer)
 	if err != nil {
 		return "", err
 	}
 	e.projectLeaf = leaf
-	conf := types.Config{Importer: importer.Default()}
 	files := []*ast.File{file}
 	if leaf != nil {
 		conf.Importer = projectLeafImporter{leaf: leaf.pkg, fallback: conf.Importer}
@@ -133,6 +133,9 @@ func Transpile(path string) (string, error) {
 			return true
 		})
 	}
+	if err := e.validateProjectInitializers(file); err != nil {
+		return "", err
+	}
 	if err := e.refuseInterfaces(); err != nil {
 		return "", err
 	}
@@ -141,13 +144,25 @@ func Transpile(path string) (string, error) {
 	e.prepareScalarLocals(file)
 	if leaf != nil {
 		leaf.target = e.tmp()
-		if err := e.funcDecl(leaf.decl); err != nil {
+		if err := e.emitNamedFunction(leaf.decl, leaf.target); err != nil {
 			return "", err
+		}
+		for _, init := range leaf.initializers() {
+			if init.decl == nil {
+				continue
+			}
+			init.target = e.tmp()
+			if err := e.emitNamedFunction(init.decl, init.target); err != nil {
+				return "", err
+			}
 		}
 	}
 	for _, decl := range file.Decls {
 		switch d := decl.(type) {
 		case *ast.FuncDecl:
+			if leaf != nil && d == leaf.mainInit.decl {
+				continue // already emitted as a private helper
+			}
 			if err := e.funcDecl(d); err != nil {
 				return "", err
 			}
@@ -458,10 +473,10 @@ func (e *emitter) funcDecl(fn *ast.FuncDecl) error {
 	if fn.Recv != nil {
 		return e.emitValueMethod(fn)
 	}
-	name := fn.Name.Name
-	if e.projectLeaf != nil && fn == e.projectLeaf.decl {
-		name = e.projectLeaf.target
-	}
+	return e.emitNamedFunction(fn, fn.Name.Name)
+}
+
+func (e *emitter) emitNamedFunction(fn *ast.FuncDecl, name string) error {
 	// Str bookkeeping is per-function: fresh maps each time, so a Str local
 	// in one function never leaks into the next.
 	e.strVars = map[string]bool{}
@@ -532,6 +547,13 @@ func (e *emitter) funcDecl(fn *ast.FuncDecl) error {
 	e.ind++
 	e.fnBase = len(e.scopes)
 	e.pushScope()
+	if isMain && e.projectLeaf != nil {
+		for _, init := range e.projectLeaf.initializers() {
+			if init.target != "" {
+				e.line("%s();", init.target)
+			}
+		}
+	}
 	if named.ident != nil && named.ident.Name != "_" {
 		e.line("let %s: %s = %s;", named.ident.Name, named.annotation, named.zero)
 	}
