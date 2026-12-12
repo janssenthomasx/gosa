@@ -988,6 +988,7 @@ func (e *emitter) switchStmtBody(st *ast.SwitchStmt) error {
 	if st.Tag != nil && e.switchNeedsStr(st) {
 		return e.switchString(st)
 	}
+	from, next := e.simpleSwitchFallthrough(st)
 	tag, err := e.switchTag(st.Tag, st.Init != nil)
 	if err != nil {
 		return err
@@ -1008,8 +1009,19 @@ func (e *emitter) switchStmtBody(st *ast.SwitchStmt) error {
 			}
 			e.line("%s => {", v)
 			e.ind++
-			if err := e.caseBody(cc.Body); err != nil {
+			body := cc.Body
+			if cc == from {
+				body = body[:len(body)-1]
+			}
+			if err := e.caseBody(body); err != nil {
 				return err
+			}
+			if cc == from {
+				// The selected arm reaches the next lexical body, not
+				// its case expressions. Ordinary matches stay intact.
+				if err := e.caseBody(next.Body); err != nil {
+					return err
+				}
 			}
 			e.ind--
 			e.line("},")

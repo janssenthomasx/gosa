@@ -327,6 +327,97 @@ func main() {
 			fingerprint: "unsupported branch statement fallthrough",
 		},
 		{
+			name: "simple_fallthrough_keeps_source_arm_declarations_outside_profile",
+			source: goPrintProgram + `
+func main() {
+    switch 1 {
+    case 1: n:=7;fmt.Println(n);fallthrough
+    case 2: fmt.Println(8)
+    }
+}
+`,
+			fingerprint: "unsupported branch statement fallthrough",
+		},
+		{
+			name: "simple_fallthrough_keeps_destination_arm_declarations_outside_profile",
+			source: goPrintProgram + `
+func main() {
+    switch 1 {
+    case 1: fmt.Println(7);fallthrough
+    case 2: n:=8;fmt.Println(n)
+    }
+}
+`,
+			fingerprint: "unsupported branch statement fallthrough",
+		},
+		{
+			name: "simple_fallthrough_does_not_chain_edges",
+			source: goPrintProgram + `
+func main() {
+    switch 1 {
+    case 1: fmt.Println(7);fallthrough
+    case 2: fmt.Println(8);fallthrough
+    case 3: fmt.Println(9)
+    }
+}
+`,
+			fingerprint: "unsupported branch statement fallthrough",
+		},
+		{
+			name: "simple_fallthrough_does_not_approximate_guarded_early_break",
+			source: goPrintProgram + `
+func stop() bool {fmt.Println(7);return true}
+func main() {
+    switch 1 {
+    case 1: if stop() {break};fallthrough
+    case 2: fmt.Println(90)
+    }
+    fmt.Println(99)
+}
+`,
+			fingerprint: "unsupported branch statement fallthrough",
+		},
+		{
+			name: "simple_fallthrough_does_not_approximate_destination_continue",
+			source: goPrintProgram + `
+func main() {
+    for n:=0;n<2;n++ {
+        switch n {
+        case 0: fmt.Println(7);fallthrough
+        case 1: continue
+        }
+        fmt.Println(90)
+    }
+    fmt.Println(99)
+}
+`,
+			fingerprint: "unsupported branch statement fallthrough",
+		},
+		{
+			name: "simple_fallthrough_keeps_comma_labels_outside_profile",
+			source: goPrintProgram + `
+func main() {
+    switch 1 {
+    case 1,2: fmt.Println(7);fallthrough
+    case 3: fmt.Println(8)
+    }
+}
+`,
+			fingerprint: "unsupported branch statement fallthrough",
+		},
+		{
+			name: "simple_fallthrough_is_not_a_string_switch",
+			source: goPrintProgram + `
+func main() {
+    switch "a" {
+    case "a": fmt.Println(7);fallthrough
+    case "b": fmt.Println(8)
+    }
+}
+`,
+			fingerprint: "unsupported branch statement fallthrough",
+		},
+		{
 			name: "tagless_case_len_must_not_drop_or_hoist_its_effect",
 			source: goPrintProgram + `
 func dims() [3]int { fmt.Println(7); return [3]int{6,8,9} }
