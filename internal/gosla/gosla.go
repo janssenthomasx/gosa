@@ -60,6 +60,7 @@ type emitter struct {
 
 	valueMethods         map[*types.Func]*valueMethod
 	valueMethodReceivers map[*types.Var]bool
+	projectLeaf          *projectLeaf
 }
 
 func (e *emitter) refuse(pos token.Pos, format string, args ...any) *Refusal {
@@ -85,7 +86,7 @@ func (e *emitter) tmp() string {
 // Transpile reads a .go file and returns SLA source text.
 func Transpile(path string) (string, error) {
 	fset := token.NewFileSet()
-	file, err := parser.ParseFile(fset, path, nil, 0)
+	file, err := parser.ParseFile(fset, path, nil, parser.ParseComments)
 	if err != nil {
 		return "", err
 	}
@@ -98,34 +99,52 @@ func Transpile(path string) (string, error) {
 		Uses:       map[*ast.Ident]types.Object{},
 		Selections: map[*ast.SelectorExpr]*types.Selection{},
 	}
-	conf := types.Config{Importer: importer.Default()}
-	if _, err := conf.Check("main", fset, []*ast.File{file}, info); err != nil {
-		return "", &Refusal{Pos: fset.Position(file.Pos()), Msg: "go/types: " + err.Error()}
-	}
 	e := &emitter{
 		fset: fset, info: info,
 		sourceNames: make(map[string]bool),
 		funcDecls:   make(map[*types.Func]*ast.FuncDecl),
 	}
-	for _, d := range file.Decls {
-		if decl, ok := d.(*ast.FuncDecl); ok {
-			if fn, ok := info.Defs[decl.Name].(*types.Func); ok {
-				e.funcDecls[fn] = decl
+	leaf, err := e.loadProjectLeaf(file, path)
+	if err != nil {
+		return "", err
+	}
+	e.projectLeaf = leaf
+	conf := types.Config{Importer: importer.Default()}
+	files := []*ast.File{file}
+	if leaf != nil {
+		conf.Importer = projectLeafImporter{leaf: leaf.pkg, fallback: conf.Importer}
+		files = append(files, leaf.file)
+	}
+	if _, err := conf.Check("main", fset, []*ast.File{file}, info); err != nil {
+		return "", &Refusal{Pos: fset.Position(file.Pos()), Msg: "go/types: " + err.Error()}
+	}
+	for _, f := range files {
+		for _, d := range f.Decls {
+			if decl, ok := d.(*ast.FuncDecl); ok {
+				if fn, ok := info.Defs[decl.Name].(*types.Func); ok {
+					e.funcDecls[fn] = decl
+				}
 			}
 		}
+		ast.Inspect(f, func(n ast.Node) bool {
+			if id, ok := n.(*ast.Ident); ok && strings.HasPrefix(id.Name, "__t") {
+				e.sourceNames[id.Name] = true
+			}
+			return true
+		})
 	}
-	ast.Inspect(file, func(n ast.Node) bool {
-		if id, ok := n.(*ast.Ident); ok && strings.HasPrefix(id.Name, "__t") {
-			e.sourceNames[id.Name] = true
-		}
-		return true
-	})
 	if err := e.refuseInterfaces(); err != nil {
 		return "", err
 	}
 	e.prepareValueMethods(file)
 	e.prepareLocalMaps(file)
 	e.prepareScalarLocals(file)
+	if leaf != nil {
+		leaf.target = e.tmp()
+		if err := e.funcDecl(leaf.decl); err != nil {
+			return "", err
+		}
+	}
 	for _, decl := range file.Decls {
 		switch d := decl.(type) {
 		case *ast.FuncDecl:
@@ -440,6 +459,9 @@ func (e *emitter) funcDecl(fn *ast.FuncDecl) error {
 		return e.emitValueMethod(fn)
 	}
 	name := fn.Name.Name
+	if e.projectLeaf != nil && fn == e.projectLeaf.decl {
+		name = e.projectLeaf.target
+	}
 	// Str bookkeeping is per-function: fresh maps each time, so a Str local
 	// in one function never leaks into the next.
 	e.strVars = map[string]bool{}

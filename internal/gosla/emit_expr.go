@@ -161,6 +161,9 @@ func (e *emitter) exprText(x ast.Expr) (string, error) {
 	case *ast.SliceExpr:
 		return e.sliceExpr(ex)
 	case *ast.SelectorExpr:
+		if e.localModuleSelector(ex) {
+			return "", e.refuse(ex.Pos(), "local module function values are not yet supported; use a direct qualified call")
+		}
 		if member := e.info.Selections[ex]; member != nil && member.Kind() != types.FieldVal {
 			return "", e.refuse(ex.Pos(), "method values and expressions not yet supported; use a direct call")
 		}
@@ -341,6 +344,9 @@ func (e *emitter) compositeLit(ex *ast.CompositeLit) (string, error) {
 
 func (e *emitter) call(c *ast.CallExpr) (string, error) {
 	if sel, ok := ast.Unparen(c.Fun).(*ast.SelectorExpr); ok {
+		if e.localModuleSelector(sel) {
+			return e.callLocalModule(c, sel)
+		}
 		if member := e.info.Selections[sel]; member != nil && member.Kind() != types.FieldVal {
 			return e.callValueMethod(c, sel)
 		}
